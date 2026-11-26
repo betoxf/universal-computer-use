@@ -42,6 +42,8 @@ class FakeIslandProxy(WatchingProxy):
         self.passkey_events = []
         self.island_version = "fake-island 1"
         self.next_choice = None  # what the user answers when asked which of several: None is a notch app that can't ask
+        self.asking = False     # whether a prompt of some chat is waiting for the user
+        self.answered = None    # an Event that holds this chat's `approve` open until it is set
 
         sock_path = Path(self.home.name) / "Library/Application Support/ucu/island.sock"
         sock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -94,6 +96,10 @@ class FakeIslandProxy(WatchingProxy):
             return {"ok": True}
         if op == "agent_state":
             return {"ok": True}
+        if op == "asking":
+            return {"ok": True, "asking": self.asking}
+        if op == "approve" and self.answered:
+            self.answered.wait(10)
         if op == "auth_plan":
             domain = (req.get("domain") or "").lower()
             oauth = req.get("oauth") or []
@@ -261,12 +267,13 @@ class FakeIslandProxy(WatchingProxy):
                 link, _ = self.listener.accept()
             except OSError:
                 return
-            with link:
-                line = link.makefile().readline()
-                if not line:
-                    continue
-                reply = self._handle(json.loads(line))
-                link.sendall((json.dumps(reply) + "\n").encode())
+            threading.Thread(target=self._answer, args=(link,), daemon=True).start()  # as the daemon does
+
+    def _answer(self, link):
+        with link:
+            line = link.makefile().readline()
+            if line:
+                link.sendall((json.dumps(self._handle(json.loads(line))) + "\n").encode())
 
 
 class IslandApprovalAndPasskeyTest(unittest.TestCase):
@@ -370,6 +377,42 @@ class IslandApprovalAndPasskeyTest(unittest.TestCase):
         filled = json.loads(proxy.text(proxy.vault(op="fill", browser="chrome")))
         self.assertEqual(filled["decision"], "denied")  # the user was asked: nothing signed in by itself
         self.assertEqual(proxy.chrome_calls("click_auth_option"), [])
+
+    def test_keeps_the_real_pointer_away_while_the_notch_asks_the_user(self):
+        proxy = FakeIslandProxy(self)
+        proxy.look("Canvas")
+        click = {"app": "Canvas", "front": True, "user_requested": True, "steps": [{"do": "click", "xy": [5, 5]}]}
+        proxy.asking = True  # a prompt is open, this chat's or another's: it lies over every window
+        refused = proxy.call("act", **click)
+        self.assertTrue(refused["result"]["isError"])
+        self.assertIn("The notch is asking the user something", proxy.text(refused))
+        self.assertEqual(proxy.batched(), [])
+        proxy.asking = False
+        self.assertFalse(proxy.call("act", **click)["result"]["isError"])
+        self.assertEqual(proxy.batched(), [{"command": "mouse-click", "args": {"xy": "105,205"}}])
+
+    def test_keeps_the_real_pointer_away_while_its_own_prompt_is_open(self):
+        proxy = FakeIslandProxy(self)
+        proxy.look("Canvas")
+        proxy.answered = threading.Event()
+        asked = next(proxy.ids)
+        proxy.send({"id": asked, "method": "tools/call",
+                    "params": {"name": "ask_user", "arguments": {"title": "Send the report"}}})
+        proxy.wait_until(lambda: any(request["op"] == "approve" for request in proxy.island_requests))
+        click = {"app": "Canvas", "front": True, "user_requested": True, "steps": [{"do": "click", "xy": [5, 5]}]}
+        refused = proxy.call("act", **click)
+        self.assertTrue(refused["result"]["isError"])
+        self.assertIn("The notch is asking the user something", proxy.text(refused))
+        self.assertEqual(proxy.batched(), [])
+        proxy.answered.set()
+        self.assertEqual(proxy.receive()["id"], asked)
+        self.assertFalse(proxy.call("act", **click)["result"]["isError"])
+
+    def test_every_request_that_opens_a_prompt_at_the_notch_keeps_the_real_pointer_away(self):
+        source = (ROOT / "native/ucu-island.swift").read_text()
+        handled = re.split(r'\n            case "', source[source.index("private func handle(_ req"):])[1:]
+        opens = {case.split('"', 1)[0] for case in handled if "awaitUI(" in case}
+        self.assertEqual(opens, set(load_proxy().PROMPTS))
 
     def test_clicking_show_in_notch_brings_browser_tab_forward(self):
         proxy = FakeIslandProxy(self)

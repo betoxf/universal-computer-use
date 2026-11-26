@@ -279,6 +279,9 @@ SAFARI_PAINT = 0.45   # seconds Safari takes to paint a page that has been hidde
 ALERT_NOTE = ("[ucu: {} played an alert sound during your last actions, which usually means it rejected an input. "
               "Check the app before going on.]")
 DENIED = "{} is on the user's deny list, or the list can't be read. Don't switch tools; tell the user."
+NOTCH_ASKS = ("The notch is asking the user something, and a step with the real pointer lands on whatever is on top, "
+              "which the notch is. Wait for their answer. A step that needs no pointer, without `front`, still works.")
+PROMPTS = ("approve", "choose", "vault_request", "vault_resolve", "vault_delete")  # what can open a prompt at the notch
 OWN_APP = ("{} is ucu's own notch app, where the user answers what you ask them. No tool reads it or acts in it, "
            "whatever the deny list says. Wait for their answer.")
 OPENED_NOTE = ("[ucu: {} was closed, so ucu opened it {}, out of the user's sight. It works as usual. If the user asks "
@@ -914,6 +917,9 @@ class IslandClient:
         self.may_have_secrets = None
         self.banners, self.sending = collections.deque(), threading.Lock()
         self.states, self.telling = collections.deque(maxlen=64), threading.Lock()
+        # Held for a step with the real pointer, which is made only while no prompt is open: the notch's prompts are
+        # over every window, and only the user answers them. `prompts` counts this chat's calls that may open one.
+        self.pointer, self.prompts = threading.Lock(), 0
 
     def _connect_and_send(self, payload, timeout):
         with socket.socket(socket.AF_UNIX) as link:
@@ -958,6 +964,29 @@ class IslandClient:
         return False
 
     def call(self, request, timeout=ISLAND_TIMEOUT, start=True):
+        if request.get("op") not in PROMPTS:
+            return self.ask(request, timeout, start)
+        with self.pointer:  # a step with the real pointer ends first, so that no prompt opens under it
+            self.prompts += 1
+        try:
+            return self.ask(request, timeout, start)
+        finally:
+            with self.pointer:
+                self.prompts -= 1
+
+    def asking(self):
+        """Whether a prompt, this chat's or another's, is waiting at the notch for the user's answer. A daemon that
+        isn't running has none, and one from before it could say is taken to have none."""
+        if self.prompts:
+            return True
+        if not ISLAND_SOCKET.exists():
+            return False
+        try:
+            return bool(self._connect_and_send({"op": "asking"}, 2.0).get("asking"))
+        except (OSError, ValueError, RuntimeError, AttributeError):
+            return False
+
+    def ask(self, request, timeout, start):
         payload = {**self.identity(), **request, "who": self.who(), "color": self.color()}
         try:
             reply = self._connect_and_send(payload, timeout)
@@ -5813,9 +5842,12 @@ class Server:
             return frame["x"] + xy[0] / scale, frame["y"] + xy[1] / scale
         if front:  # the real pointer acts on whatever is there, so each place is checked first
             found = re.fullmatch(r"w-(\d+)", str(view.window))
-            for xy in (step["xy"], step["to"]) if kind == "drag" else (step["xy"],):
-                self.still_front(app, place(xy), int(found.group(1)) if found else None)
-            self.front_step(kind, place(step["xy"]), step, place)
+            with self.island.pointer:  # and no prompt of this chat opens at the notch until the step is made
+                if self.island.asking():
+                    raise ToolError(NOTCH_ASKS)
+                for xy in (step["xy"], step["to"]) if kind == "drag" else (step["xy"],):
+                    self.still_front(app, place(xy), int(found.group(1)) if found else None)
+                self.front_step(kind, place(step["xy"]), step, place)
         elif kind in ("scroll", "drag"):
             found = re.fullmatch(r"w-([1-9]\d*)", str(view.window))
             if not found:

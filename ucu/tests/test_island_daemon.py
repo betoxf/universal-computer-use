@@ -12,6 +12,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -155,6 +156,35 @@ class DaemonTest(unittest.TestCase):
         self.assertNotIn("secret", elsewhere)
         self.assertEqual(island.asked(), [])  # its own site needs no prompt, and nothing was drawn to ask
         self.assertEqual(island.restart().send(op="vault_list")["items"][0]["id"], "github")  # it was saved
+
+
+    def test_says_while_a_prompt_waits_for_the_users_answer(self):
+        island = Island(self).start()
+        self.assertIs(island.send(op="asking")["asking"], False)
+        prompt = threading.Thread(target=island.send, kwargs={"op": "approve", "title": "Send it", "timeout_seconds": 2})
+        prompt.start()
+        until = time.monotonic() + 1.5
+        while not island.send(op="asking")["asking"] and time.monotonic() < until:
+            time.sleep(0.02)
+        self.assertIs(island.send(op="asking")["asking"], True)
+        prompt.join()
+        self.assertIs(island.send(op="asking")["asking"], False)
+
+    def test_a_question_of_which_account_waits_for_the_user_too(self):
+        island = Island(self).start()
+        rows = [{"label": "beto@company.test"}, {"label": "team@company.test"}]
+        prompt = threading.Thread(target=island.send, kwargs={"op": "choose", "title": "Which account?",
+                                                              "options": rows, "timeout_seconds": 2})
+        prompt.start()
+        until = time.monotonic() + 1.5
+        while not island.send(op="asking")["asking"] and time.monotonic() < until:
+            time.sleep(0.02)
+        self.assertIs(island.send(op="asking")["asking"], True)
+        prompt.join()
+        island.answer("pick 1")
+        chosen = island.send(op="choose", title="Which account?", options=rows, timeout_seconds=2)
+        self.assertEqual((chosen["decision"], chosen["index"]), ("chosen", 1))
+        self.assertEqual(island.asked("choose")[-1]["options"], ["beto@company.test", "team@company.test"])
 
 
 class FileDestinationTest(unittest.TestCase):

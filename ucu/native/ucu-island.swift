@@ -4751,6 +4751,8 @@ final class IslandDaemon {
     private var lastActivity = Date()
     private let activityLock = NSLock()
     private var lockFd: Int32 = -1
+    private var waitingForUser = 0  // prompts that are waiting for the user's answer
+    private let waitingLock = NSLock()
 
     private func touch() {
         activityLock.lock()
@@ -4894,6 +4896,8 @@ final class IslandDaemon {
     }
 
     private func awaitUI(_ timeout: TimeInterval, enqueue: @escaping (@escaping (IslandDecision) -> Void) -> UUID) -> IslandDecision {
+        waitingLock.lock(); waitingForUser += 1; waitingLock.unlock()
+        defer { waitingLock.lock(); waitingForUser -= 1; waitingLock.unlock() }
         let sem = DispatchSemaphore(value: 0)
         var result: IslandDecision = .timeout
         var reqId: UUID?
@@ -4936,6 +4940,12 @@ final class IslandDaemon {
                     alive["vault_error"] = error.localizedDescription
                 }
                 return alive
+
+            case "asking":
+                // Whether a prompt is waiting for the user. The notch lies over every window, so a click with the
+                // real pointer would land on it: the server makes none meanwhile.
+                waitingLock.lock(); defer { waitingLock.unlock() }
+                return ["ok": true, "asking": waitingForUser > 0]
 
             case "passkey":
                 let active = (req["active"] as? Bool) ?? true
