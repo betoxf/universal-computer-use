@@ -35,6 +35,42 @@ let SESSIONS_DIR = APP_SUPPORT + "/sessions"
 let IDLE_EXIT_SECONDS: TimeInterval = 300
 let PERMISSIONS_STAY_SECONDS: TimeInterval = 12
 
+#if UCU_TESTING
+// Built only for the unit tests (`swiftc -D UCU_TESTING`): the daemon then draws nothing and never becomes an app, and
+// takes what a user would answer at the notch from a file. `ucu install` doesn't set the flag, so the installed
+// binary has none of this.
+enum TestSeam {
+    static let answersPath = ProcessInfo.processInfo.environment["UCU_ISLAND_TEST_ANSWERS"]
+    static let promptsPath = ProcessInfo.processInfo.environment["UCU_ISLAND_TEST_PROMPTS"]
+
+    // The next answer, one per line: allow, always, deny, show, `fill <username> <secret> [remember]`, or
+    // `pick <row>`. With none left the prompt waits, as it does for a user who is away.
+    static func nextAnswer() -> String? {
+        guard let answersPath, let text = try? String(contentsOfFile: answersPath, encoding: .utf8) else { return nil }
+        var lines = text.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
+        guard !lines.isEmpty else { return nil }
+        let answer = lines.removeFirst()
+        try? lines.joined(separator: "\n").write(toFile: answersPath, atomically: true, encoding: .utf8)
+        return answer
+    }
+
+    // What the notch would have shown, one JSON object per line.
+    static func record(_ prompt: [String: Any]) {
+        guard let promptsPath, var data = try? JSONSerialization.data(withJSONObject: prompt, options: [.sortedKeys]) else {
+            return
+        }
+        data.append(10)
+        if let handle = FileHandle(forWritingAtPath: promptsPath) {
+            handle.seekToEndOfFile()
+            handle.write(data)
+            handle.closeFile()
+        } else {
+            FileManager.default.createFile(atPath: promptsPath, contents: data)
+        }
+    }
+}
+#endif
+
 func fail(_ message: String, _ code: Int32 = 1) -> Never {
     FileHandle.standardError.write((message + "\n").data(using: .utf8)!)
     exit(code)
@@ -235,7 +271,12 @@ final class VaultStore {
 
     private static func runSecurity(stdin: String) -> (Int32, String) {
         let task = Process()
-        task.executableURL = URL(fileURLWithPath: "/usr/bin/security")
+        #if UCU_TESTING
+        let tool = ProcessInfo.processInfo.environment["UCU_SECURITY_TOOL"] ?? "/usr/bin/security"
+        #else
+        let tool = "/usr/bin/security"
+        #endif
+        task.executableURL = URL(fileURLWithPath: tool)
         task.arguments = ["-i"]
         let inputPipe = Pipe(), outputPipe = Pipe(), errorPipe = Pipe()
         task.standardInput = inputPipe
@@ -2330,6 +2371,9 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
 
     func setPasskey(active isActive: Bool, identity: AgentIdentity, prompt: String?, detail: String?,
                     timeout: TimeInterval, phase: TouchPhase = .ready, mark: String = "touch", label: String = "") {
+        #if UCU_TESTING
+        return
+        #else
         guard isActive else {
             // A banner goes only for what lit it: a dialog that went leaves a touch that is being asked for, and
             // a sheet that closed leaves the notice of a dialog.
@@ -2359,6 +2403,7 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
         toastTimer?.invalidate()
         toastTimer = nil
         showPasskey(banner, again: shown)
+        #endif
     }
 
     // A banner that is on the island already changes where it is: drawn anew for each thing it has to say, it came
@@ -2399,6 +2444,9 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
     }
 
     func showToast(identity: AgentIdentity, icon: String, text: String, duration: TimeInterval = 2.6) {
+        #if UCU_TESTING
+        TestSeam.record(["kind": "toast", "text": text])
+        #else
         // Never interrupt an active approval, credential form, or Touch ID prompt.
         guard active == nil, passkey == nil else { return }
         toastTimer?.invalidate()
@@ -2410,6 +2458,7 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
             guard self.active == nil, self.passkey == nil else { return }
             self.showIdleState()
         }
+        #endif
     }
 
     // MARK: Active Agent Cursor Pile & Compact Hover Preview
@@ -2417,6 +2466,9 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
     func updateAgent(sessionId: String, pid: pid_t?, identity: AgentIdentity, active isActive: Bool,
                      app: String?, windowTitle: String?, cgWindowId: CGWindowID?, action: String?,
                      cursorNorm: CGPoint?, page: PageHint = PageHint()) {
+        #if UCU_TESTING
+        return
+        #else
         var moved = false  // the agent went on to something new
         let namesApp = !(app ?? "").isEmpty
         if !isActive {
@@ -2484,6 +2536,7 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
                 wiggleCursor(sessionId: sessionId, subtle: true)
             }
         }
+        #endif
     }
 
     // Occasional organic micro-wiggle so piled cursors feel subtly alive while driving the Mac (not constant!).
@@ -2930,6 +2983,9 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
         toastTimer = nil
         let next = queue.removeFirst()
         active = next
+        #if UCU_TESTING
+        answerFromScript(next)
+        #else
         syncGlobalMouseMonitor()
         switch next.kind {
         case .approve:
@@ -2940,7 +2996,47 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
         case .choose:
             renderChoice(next)
         }
+        #endif
     }
+
+    #if UCU_TESTING
+    // Answer a prompt as the answers file says, through the same actions its buttons run, so that what a plain Allow
+    // remembers is what it remembers on screen. Touch ID is never asked for: a prompt that needs it is denied.
+    private func answerFromScript(_ request: InteractiveRequest) {
+        switch request.kind {
+        case let .approve(title, detail, badge, canShow, canRemember, rememberLabel, canRememberGlobal, globalLabel,
+                          requireTouchID, _):
+            TestSeam.record([
+                "kind": "approve", "title": title, "detail": detail, "badge": badge, "can_show": canShow,
+                "can_remember": canRemember, "remember_label": rememberLabel,
+                "can_remember_global": canRememberGlobal, "global_label": globalLabel, "touch_id": requireTouchID,
+            ])
+            guard let answer = TestSeam.nextAnswer() else { return }
+            if requireTouchID || answer == "deny" { return onDenyClicked() }
+            if answer == "show" { return onShowClicked() }
+            if answer == "always" { approvalAlwaysOn = true }  // what turning the prompt's switch on does
+            if answer == "always" || answer == "allow" { onApproveClicked() }
+        case let .credential(kind, title, _, badge, usernameHint, _, defaultRemember, rememberLabel, _, _):
+            TestSeam.record([
+                "kind": "credential", "secret_kind": kind, "title": title, "badge": badge,
+                "username_hint": usernameHint, "default_remember": defaultRemember, "remember_label": rememberLabel,
+            ])
+            guard let answer = TestSeam.nextAnswer() else { return }
+            let words = answer.split(separator: " ").map(String.init)
+            guard words.first == "fill", words.count >= 3 else { return onDenyClicked() }
+            finishActive(.filled(username: words[1] == "-" ? "" : words[1], secret: words[2],
+                                 remember: words.count > 3 && words[3] == "remember"))
+        case let .choose(title, badge, note, options):
+            TestSeam.record([
+                "kind": "choose", "title": title, "badge": badge, "note": note, "options": options.map(\.label),
+            ])
+            guard let answer = TestSeam.nextAnswer() else { return }
+            let words = answer.split(separator: " ").map(String.init)
+            guard words.first == "pick", words.count == 2, let row = Int(words[1]) else { return onDenyClicked() }
+            finishActive(.chose(index: row))
+        }
+    }
+    #endif
 
     private func finishActive(_ decision: IslandDecision) {
         let current = active
@@ -3618,6 +3714,9 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
     /// ended, or stopped reading, leaves no list at the notch.
     @discardableResult
     func setPermissions(_ card: PermissionCard, update: Bool) -> Bool {
+        #if UCU_TESTING
+        return false
+        #else
         if update, permissionCard?.sessionId != card.sessionId { return false }
         permissionCard = card
         permissionTimer?.invalidate()
@@ -3628,6 +3727,7 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
         }
         if active == nil, passkey == nil, !toastActive { showIdleState() }
         return true
+        #endif
     }
 
     /// Whether the user closed this chat's list themself, which puts off what is still missing.
@@ -4625,6 +4725,9 @@ final class IslandDaemon {
             exit(0)
         }
 
+        #if UCU_TESTING
+        RunLoop.main.run()
+        #else
         // macOS makes an app that has windows the active one as it starts, when the app in front started it: a chat's
         // server does, while the user is in that chat. Started that way this app took their keyboard 0.2 s later, in
         // 5 of 6 starts, and kept it. So it starts as a process without windows, which isn't activated, and becomes
@@ -4633,6 +4736,7 @@ final class IslandDaemon {
         NSApplication.shared.setActivationPolicy(.prohibited)
         island.giveStrayFrontBack()
         NSApplication.shared.run()
+        #endif
         exit(0)
     }
 
