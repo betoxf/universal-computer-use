@@ -258,8 +258,10 @@ asks to lend the foreground and pointer. UCU checks the window number before it 
 
 - UCU waits up to 8 seconds for a pause of 4 seconds after a key and 1.5 seconds after pointer activity.
   Holding a mouse button or a shortcut modifier also counts as activity.
-- Only one chat can borrow the foreground at a time. UCU checks the focused window between steps and the
-  window under each target point before sending real pointer input.
+- Only one chat can borrow the foreground at a time. UCU checks the focused window between steps.
+- UCU uses the real pointer at a place only if a click there would reach the window the step is for. Any other
+  window that would take the click stops the step, whatever app it belongs to and at any level, such as a floating
+  panel, the menu bar or the Dock. If UCU can't tell which window is on top there, it doesn't make the step.
 - If you resume typing, moving the pointer, clicking or scrolling, UCU gives up the foreground and stops
   before the next step. An event already sent can still take effect. If you switch apps, UCU leaves you there.
 - UCU returns control before a `wait` and at the end of the call. If the server stops responding, the window

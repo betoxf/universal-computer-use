@@ -827,7 +827,8 @@ final class AskLabel: NSObject {
 //   {"id": 5, "borrow": "Editor", "number": 14, "wait": 8}  bring a window forward on request once the
 //                                                       user has done nothing for a moment
 //   {"id": 6, "giveBack": true}                         those steps are done: the user's app comes back
-//   {"id": 7, "front": true, "at": [640, 480]}          say which app is in front, and whose window is at a place
+//   {"id": 7, "front": true, "at": [640, 480], "for": 41}  say which app is in front, and whether a click at a
+//                                                       place reaches that window
 //   {"id": 8, "atWork": "Safari"}                       say whether the user is typing or clicking in this app now
 //   {"ask": "Sign in", "app": "Safari", "window": "…"}  say on that window what the user must do ("": no more)
 //
@@ -1244,7 +1245,9 @@ final class Watcher {
                 reply[stopped.typed ? "typed" : "interrupted"] = true
             }
             if let at = command["at"] as? [Double], at.count == 2 {  // and which window a click at this place reaches
-                reply["top"] = Self.topWindow(at: CGPoint(x: at[0], y: at[1]))?.number ?? 0
+                let reached = Self.windowReached(at: CGPoint(x: at[0], y: at[1]))
+                reply["top"] = reached  // a server from before it named the step's window holds the number against it
+                if let wanted = command["for"] as? Int { reply["reaches"] = reached == wanted }
             }
             emit(reply)
         }
@@ -1569,9 +1572,22 @@ final class Watcher {
         }
     }
 
-    // The window at a place that a click there reaches: the one in front, of those that apps show in the usual way.
-    // An agent's cursor, this chat's or another's, is a window too, just above the one it works in: it takes no
-    // clicks, so it doesn't count.
+    // The window that a click at a place reaches: the one a mouse-down there would hit, of any app and at any level,
+    // as AppKit says it, or 0. The list of windows on screen can't tell. The Dock has a window over the whole screen
+    // at alpha 1, Siri an invisible one over the work area, and the pointer is a window too, so a place is under some
+    // window above the usual level all the time. And a panel with nothing drawn takes a click if its app says so.
+    // Measured with panels over a test window at levels 3 to 1000 and clicks posted as the engine posts them: the
+    // click landed where this says every time. It went to a panel wherever the panel was drawn or was told to take
+    // clicks, and through one that ignores the mouse, as an agent's cursor does, or that shows nothing at that place.
+    // Not settled: a system alert was read at one place only, near the edge of its window, and was not named there.
+    static func windowReached(at point: CGPoint) -> Int {
+        let height = NSScreen.screens.first?.frame.height ?? 0  // AppKit counts from the bottom of the main screen
+        return NSWindow.windowNumber(at: NSPoint(x: point.x, y: height - point.y), belowWindowWithWindowNumber: 0)
+    }
+
+    // The window in front at a place, of those that apps show in the usual way: whose window a click of the user's
+    // was on. An agent's cursor, this chat's or another's, is a window too, just above the one it works in: it takes
+    // no clicks, so it doesn't count.
     static func topWindow(at point: CGPoint) -> (number: Int, pid: pid_t)? {
         let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
             as? [[String: Any]] ?? []
