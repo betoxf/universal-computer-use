@@ -157,5 +157,101 @@ class DaemonTest(unittest.TestCase):
         self.assertEqual(island.restart().send(op="vault_list")["items"][0]["id"], "github")  # it was saved
 
 
+class VaultFailsClosedTest(unittest.TestCase):
+    """A vault that can't be read stays as it is: nothing is saved over it and no new key is made for it."""
+
+    def saved(self, island):
+        added = island.cli("add", "github", "--domain", "github.com", stdin="gh-password-1234")
+        self.assertEqual(added.returncode, 0, added.stderr)
+        return island.vault.read_bytes()
+
+    def test_a_vault_its_key_does_not_open_is_never_written_over(self):
+        island = Island(self)
+        before = self.saved(island)
+        island.use_key(OTHER_KEY)
+        island.start()
+        self.assertIn("vault_error", island.send(op="ping"))  # the question that used to hide the failure
+        stored = island.send(op="vault_store", id="new", secret="another-secret-99", toast=False)
+        self.assertFalse(stored["ok"], stored)
+        self.assertIn("vault.enc", stored["error"])
+        self.assertFalse(island.send(op="vault_list")["ok"])
+        self.assertFalse(island.send(op="vault_delete", id="github", confirm=False)["ok"])
+        self.assertEqual(island.vault.read_bytes(), before)
+        island.stop()
+        island.use_key(KEY)
+        self.assertEqual(island.listed(), ["github"])
+
+    def test_a_damaged_vault_file_is_never_written_over(self):
+        for damage in (lambda whole: whole[:20], lambda whole: b"", lambda whole: whole[:-1] + bytes([whole[-1] ^ 1])):
+            with self.subTest(damage=damage(b"0123456789" * 9)):
+                island = Island(self)
+                damaged = damage(self.saved(island))
+                island.vault.write_bytes(damaged)
+                island.start()
+                island.send(op="ping")
+                self.assertFalse(island.send(op="vault_store", id="new", secret="another-secret-99", toast=False)["ok"])
+                self.assertEqual(island.vault.read_bytes(), damaged)
+                self.assertNotEqual(island.cli("add", "other", stdin="x-secret-123456").returncode, 0)
+                self.assertEqual(island.vault.read_bytes(), damaged)
+
+    def test_makes_a_key_only_for_a_vault_that_does_not_exist_yet(self):
+        island = Island(self, key=None)
+        before = self.saved(island)  # the first secret: there is no vault, so its key is made
+        key = (island.keychain / "key").read_text()
+        self.assertEqual(len(key), 64)
+        self.assertIn("add-generic-password -s -a -w", (island.keychain / "log").read_text())  # never with -U
+        self.assertEqual(island.listed(), ["github"])
+
+        (island.keychain / "key").unlink()  # the key is gone from the Keychain
+        refused = island.cli("add", "other", stdin="x-secret-123456")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("Keychain", refused.stderr)
+        self.assertFalse((island.keychain / "key").exists())  # a new one would leave the vault unreadable for good
+        self.assertEqual(island.vault.read_bytes(), before)
+
+    def test_a_key_that_could_not_be_read_is_not_replaced(self):
+        island = Island(self, key=None)
+        before = self.saved(island)
+        key = (island.keychain / "key").read_text()
+        (island.keychain / "mode").write_text("read-fails")
+        refused = island.cli("add", "other", stdin="x-secret-123456")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertEqual((island.keychain / "key").read_text(), key)
+        self.assertEqual(island.vault.read_bytes(), before)
+        (island.keychain / "mode").unlink()
+        self.assertEqual(island.listed(), ["github"])
+
+    def test_a_test_key_that_is_no_key_is_refused_before_the_keychain_is_asked(self):
+        island = Island(self, key="not-a-key")
+        self.assertNotEqual(island.cli("add", "github", stdin="gh-password-1234").returncode, 0)
+        self.assertFalse((island.keychain / "log").exists())
+        self.assertFalse(island.vault.exists())
+
+    def test_keeps_the_vault_as_it_was_before_a_secret_was_removed_or_replaced(self):
+        island = Island(self)
+        self.saved(island)
+        self.assertEqual(island.cli("add", "stripe", "--kind", "api_key", stdin="sk_live_secretvalue999").returncode, 0)
+        backup = Path(f"{island.vault}.bak")
+        self.assertFalse(backup.exists())  # adding loses nothing
+        whole = island.vault.read_bytes()
+        self.assertEqual(island.cli("remove", "github").returncode, 0)
+        self.assertEqual(backup.read_bytes(), whole)
+        self.assertEqual(os.stat(backup).st_mode & 0o777, 0o600)
+        self.assertEqual(island.cli("add", "openai", "--kind", "api_key", stdin="sk-proj-supersecret987654").returncode, 0)
+        self.assertEqual(backup.read_bytes(), whole)  # still the vault before the last loss
+        self.assertEqual(island.cli("add", "stripe", "--kind", "api_key", stdin="sk-proj-rotated9999").returncode, 0)
+        self.assertNotEqual(backup.read_bytes(), whole)
+        island.vault.write_bytes(backup.read_bytes())  # the backup is a vault: put back, it opens
+        self.assertEqual(island.listed(), ["openai", "stripe"])
+
+    def test_a_use_is_not_recorded_over_a_vault_that_changed_meanwhile(self):
+        island = Island(self).start()
+        island.store("github", "gh-password-1234", kind="login", domains=["github.com"])
+        island.resolve("github", target_domain="github.com")
+        self.assertEqual(island.cli("add", "stripe", "--kind", "api_key", stdin="sk_live_secretvalue999").returncode, 0)
+        island.resolve("github", target_domain="github.com")  # records the use, which saves the vault
+        self.assertEqual(island.listed(), ["github", "stripe"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -219,40 +219,85 @@ struct VaultFile: Codable {
     var entries: [VaultEntry] = []
 }
 
+// A vault that can't be read or saved says why, and that it was left as it is.
+func vaultError(_ code: Int, _ message: String) -> NSError {
+    NSError(domain: "ucu-island", code: code, userInfo: [NSLocalizedDescriptionKey: message])
+}
+
 final class VaultStore {
+    private enum KeychainRead {
+        case found(String)
+        case missing
+        case failed(Int32)
+    }
+
     private let lock = NSLock()
     private var entries: [String: VaultEntry] = [:]
     private var rememberedKeys = Set<String>()
     private var loadedStamp: String?
     private var cachedKey: SymmetricKey?
+    // The secrets in the vault file as this process last read or wrote it, to tell a save that loses one.
+    private var savedSecrets: [String: String] = [:]
+    private var keyFailure: (at: Date, error: NSError)?
 
-    // Read or create the 32-byte AES-256 master key in macOS Keychain via `security -i`
-    // (stdin pipe, never argv) so rebuilding `ucu-island` never triggers Keychain signature prompts.
+    // Read the 32-byte AES-256 master key from macOS Keychain via `security -i` (stdin pipe, never argv) so
+    // rebuilding `ucu-island` never triggers Keychain signature prompts. A key is made only for a vault that doesn't
+    // exist yet and only when the Keychain says it has none: a vault file is sealed with its key, so a new key for
+    // one that exists, or for one whose key just couldn't be read, would leave it unreadable for good.
     private func masterKey() throws -> SymmetricKey {
         if let cachedKey { return cachedKey }
-        if let envHex = ProcessInfo.processInfo.environment["UCU_VAULT_TEST_KEY"],
-           let bytes = Self.decodeHex(envHex), bytes.count == 32 {
+        if let envHex = ProcessInfo.processInfo.environment["UCU_VAULT_TEST_KEY"] {
+            guard let bytes = Self.decodeHex(envHex), bytes.count == 32 else {
+                throw vaultError(5, "UCU_VAULT_TEST_KEY is not a key of 64 hex characters.")
+            }
             let key = SymmetricKey(data: bytes)
             cachedKey = key
             return key
         }
-        if let existing = Self.readKeychainSecret(service: KEYCHAIN_SERVICE, account: KEYCHAIN_ACCOUNT),
-           let bytes = Self.decodeHex(existing), bytes.count == 32 {
-            let key = SymmetricKey(data: bytes)
+        // A Keychain that can't be read is asked again after a moment, not at every call.
+        if let keyFailure, -keyFailure.at.timeIntervalSinceNow < 5 { throw keyFailure.error }
+        do {
+            let key = try keychainKey()
             cachedKey = key
+            keyFailure = nil
             return key
+        } catch let error as NSError {
+            keyFailure = (Date(), error)
+            throw error
+        }
+    }
+
+    private func keychainKey() throws -> SymmetricKey {
+        let item = "the Keychain item \(KEYCHAIN_SERVICE)"
+        switch Self.readKeychainSecret(service: KEYCHAIN_SERVICE, account: KEYCHAIN_ACCOUNT) {
+        case .found(let hex):
+            guard let bytes = Self.decodeHex(hex), bytes.count == 32 else {
+                throw vaultError(2, "The vault key in \(item) is not a 32-byte key. Nothing was changed.")
+            }
+            return SymmetricKey(data: bytes)
+        case .failed(let status):
+            throw vaultError(2, "The vault key could not be read from \(item) (security exited with \(status)). "
+                + "Nothing was changed.")
+        case .missing:
+            guard !FileManager.default.fileExists(atPath: VAULT_PATH) else {
+                throw vaultError(2, "\(VAULT_PATH) exists, but its key is not in \(item), so it can't be read. "
+                    + "Nothing was changed: restore the key, or move the file away to start an empty vault.")
+            }
         }
         var raw = [UInt8](repeating: 0, count: 32)
         guard SecRandomCopyBytes(kSecRandomDefault, raw.count, &raw) == errSecSuccess else {
-            throw NSError(domain: "ucu-island", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to generate random key"])
+            throw vaultError(1, "Failed to generate random key")
         }
         let hex = raw.map { String(format: "%02x", $0) }.joined()
-        guard Self.writeKeychainSecret(service: KEYCHAIN_SERVICE, account: KEYCHAIN_ACCOUNT, secret: hex) else {
-            throw NSError(domain: "ucu-island", code: 2, userInfo: [NSLocalizedDescriptionKey: "Could not store vault master key in macOS Keychain"])
+        if Self.writeKeychainSecret(service: KEYCHAIN_SERVICE, account: KEYCHAIN_ACCOUNT, secret: hex) {
+            return SymmetricKey(data: Data(raw))
         }
-        let key = SymmetricKey(data: Data(raw))
-        cachedKey = key
-        return key
+        // Another ucu-island may have made the key in the same moment: then that one is the vault's.
+        if case .found(let other) = Self.readKeychainSecret(service: KEYCHAIN_SERVICE, account: KEYCHAIN_ACCOUNT),
+           let bytes = Self.decodeHex(other), bytes.count == 32 {
+            return SymmetricKey(data: bytes)
+        }
+        throw vaultError(2, "Could not store the vault key in \(item).")
     }
 
     private static func decodeHex(_ hex: String) -> Data? {
@@ -296,16 +341,19 @@ final class VaultStore {
         return (task.terminationStatus, String(data: outData, encoding: .utf8) ?? "")
     }
 
-    private static func readKeychainSecret(service: String, account: String) -> String? {
+    // `security` exits with 44 (errSecItemNotFound) when the Keychain has no such item. Any other failure, such as a
+    // locked Keychain, says nothing about whether the key exists.
+    private static func readKeychainSecret(service: String, account: String) -> KeychainRead {
         let cmd = "find-generic-password -s \(service) -a \(account) -w\n"
         let (status, out) = runSecurity(stdin: cmd)
-        guard status == 0 else { return nil }
+        if status == 44 { return .missing }
         let value = out.trimmingCharacters(in: .whitespacesAndNewlines)
-        return value.isEmpty ? nil : value
+        return status == 0 && !value.isEmpty ? .found(value) : .failed(status)
     }
 
+    // Without -U, so that a key that is there is never written over.
     private static func writeKeychainSecret(service: String, account: String, secret: String) -> Bool {
-        let cmd = "add-generic-password -U -s \(service) -a \(account) -w \(secret)\n"
+        let cmd = "add-generic-password -s \(service) -a \(account) -w \(secret)\n"
         let (status, _) = runSecurity(stdin: cmd)
         return status == 0
     }
@@ -316,50 +364,91 @@ final class VaultStore {
         return "\(st.st_ino)-\(st.st_size)-\(st.st_mtimespec.tv_sec)-\(st.st_mtimespec.tv_nsec)"
     }
 
+    private static func open(_ cipher: Data, with key: SymmetricKey) throws -> [VaultEntry] {
+        let plain = try AES.GCM.open(try AES.GCM.SealedBox(combined: cipher), using: key)
+        return try JSONDecoder().decode(VaultFile.self, from: plain).entries
+    }
+
+    // What is in memory is replaced, and the file counted as read, only once the file has opened. A file that
+    // didn't open is tried again at the next call, which fails the same way, so nothing is ever saved over it.
     private func ensureLoadedLocked() throws {
         let current = diskStamp()
         if current == loadedStamp { return }
-        loadedStamp = current
+        var persisted: [VaultEntry] = []
+        if current != nil {
+            let cipher: Data
+            do {
+                cipher = try Data(contentsOf: URL(fileURLWithPath: VAULT_PATH))
+            } catch {
+                throw vaultError(6, "\(VAULT_PATH) could not be read (\(error.localizedDescription)). "
+                    + "Nothing was changed.")
+            }
+            let key = try masterKey()
+            do {
+                persisted = try Self.open(cipher, with: key)
+            } catch {
+                throw vaultError(6, "\(VAULT_PATH) does not open with the vault key: the file is damaged, or it "
+                    + "was sealed with another key. Nothing was changed. \(VAULT_PATH).bak, if there is one, is the "
+                    + "vault as it was before a secret was last removed or replaced.")
+            }
+        }
         // Keep in-memory ephemeral entries; refresh persisted entries from disk.
         entries = entries.filter { $0.value.ephemeral }
-        guard current != nil else { return }
-        let url = URL(fileURLWithPath: VAULT_PATH)
-        let cipher = try Data(contentsOf: url)
-        guard !cipher.isEmpty else { return }
-        let key = try masterKey()
-        let box = try AES.GCM.SealedBox(combined: cipher)
-        let plain = try AES.GCM.open(box, using: key)
-        let file = try JSONDecoder().decode(VaultFile.self, from: plain)
-        for entry in file.entries {
+        for entry in persisted {
             entries[entry.id] = entry
         }
+        savedSecrets = Dictionary(persisted.map { ($0.id, $0.secret) }, uniquingKeysWith: { _, last in last })
+        loadedStamp = current
     }
 
     private func persistLocked() throws {
+        // Only the vault this process read is replaced: what is in memory is not what another file holds.
+        guard diskStamp() == loadedStamp else {
+            throw vaultError(4, "\(VAULT_PATH) changed while it was being saved, so nothing was saved. Try again.")
+        }
         let persisted = entries.values.filter { !$0.ephemeral }.sorted { $0.id < $1.id }
         let file = VaultFile(version: 1, entries: persisted)
         let plain = try JSONEncoder().encode(file)
         let key = try masterKey()
         let sealed = try AES.GCM.seal(plain, using: key)
         guard let combined = sealed.combined else {
-            throw NSError(domain: "ucu-island", code: 3, userInfo: [NSLocalizedDescriptionKey: "AES-GCM seal failed"])
+            throw vaultError(3, "AES-GCM seal failed")
         }
         let dir = (VAULT_PATH as NSString).deletingLastPathComponent
         try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
         let tmp = VAULT_PATH + ".tmp-\(ProcessInfo.processInfo.processIdentifier)"
-        FileManager.default.createFile(atPath: tmp, contents: combined, attributes: [.posixPermissions: 0o600])
-        _ = chmod(tmp, 0o600)
+        _ = unlink(tmp)
+        // The file that takes the vault's place has to be whole and has to open, which a full disk can prevent.
+        guard FileManager.default.createFile(atPath: tmp, contents: combined, attributes: [.posixPermissions: 0o600]),
+              chmod(tmp, 0o600) == 0,
+              let written = try? Data(contentsOf: URL(fileURLWithPath: tmp)),
+              (try? Self.open(written, with: key))?.count == persisted.count else {
+            _ = unlink(tmp)
+            throw vaultError(4, "The new vault file could not be written, so \(VAULT_PATH) was left as it is.")
+        }
+        // A save that removes or replaces a secret keeps the vault as it was, beside it.
+        let saving = Dictionary(uniqueKeysWithValues: persisted.map { ($0.id, $0.secret) })
+        if savedSecrets.contains(where: { saving[$0.key] != $0.value }) {
+            let backup = VAULT_PATH + ".bak", linked = backup + ".tmp-\(ProcessInfo.processInfo.processIdentifier)"
+            _ = unlink(linked)
+            guard link(VAULT_PATH, linked) == 0, rename(linked, backup) == 0 else {
+                _ = unlink(linked)
+                _ = unlink(tmp)
+                throw vaultError(4, "\(VAULT_PATH) could not be kept as \(backup), so nothing was saved.")
+            }
+        }
         if rename(tmp, VAULT_PATH) != 0 {
-            try? FileManager.default.removeItem(atPath: tmp)
-            throw NSError(domain: "ucu-island", code: 4, userInfo: [NSLocalizedDescriptionKey: "Failed to save vault file"])
+            _ = unlink(tmp)
+            throw vaultError(4, "Failed to save vault file")
         }
         _ = chmod(VAULT_PATH, 0o600)
+        savedSecrets = saving
         loadedStamp = diskStamp()
     }
 
-    func hasSecrets() -> Bool {
+    func hasSecrets() throws -> Bool {
         lock.lock(); defer { lock.unlock() }
-        try? ensureLoadedLocked()
+        try ensureLoadedLocked()
         return !entries.isEmpty
     }
 
@@ -446,7 +535,7 @@ final class VaultStore {
 
     func recordUse(id: String, addDestination: String? = nil) {
         lock.lock(); defer { lock.unlock() }
-        guard var entry = entries[id] else { return }
+        guard (try? ensureLoadedLocked()) != nil, var entry = entries[id] else { return }
         entry.lastUsedAt = Date().timeIntervalSince1970
         if let addDestination, !addDestination.isEmpty, !entry.allowedDestinations.contains(addDestination) {
             entry.allowedDestinations.append(addDestination)
@@ -4824,7 +4913,15 @@ final class IslandDaemon {
                 let ctx = LAContext()
                 var err: NSError?
                 let bio = ctx.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &err)
-                return ["ok": true, "version": VERSION, "biometrics": bio, "has_secrets": vault.hasSecrets()]
+                // A vault that can't be read doesn't stop the daemon: the caller is told, and so is every call
+                // that needs the vault.
+                var alive: [String: Any] = ["ok": true, "version": VERSION, "biometrics": bio]
+                do {
+                    alive["has_secrets"] = try vault.hasSecrets()
+                } catch {
+                    alive["vault_error"] = error.localizedDescription
+                }
+                return alive
 
             case "passkey":
                 let active = (req["active"] as? Bool) ?? true
@@ -5088,7 +5185,7 @@ final class IslandDaemon {
                     app: req["app"] as? String,
                     kind: req["kind"] as? String
                 )
-                return ["ok": true, "items": items, "has_secrets": vault.hasSecrets()]
+                return ["ok": true, "items": items, "has_secrets": try vault.hasSecrets()]
 
             case "vault_store":
                 guard let secret = req["secret"] as? String, !secret.isEmpty else {
