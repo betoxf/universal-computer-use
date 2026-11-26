@@ -1926,15 +1926,23 @@ final class InteractiveRequest {
     // A prompt that releases a secret always shows which one and where it goes: it opens with its second line,
     // which holds the destination, and is never drawn as a provider's logo alone.
     let releasesSecret: Bool
+    // The provider of the sign-in that this prompt offers to allow always, which is the logo it then shows.
+    let signInProvider: String?
     let completion: (IslandDecision) -> Void
     var resolved = false
 
-    init(identity: AgentIdentity, kind: Kind, releasesSecret: Bool = false,
+    init(identity: AgentIdentity, kind: Kind, releasesSecret: Bool = false, signInProvider: String? = nil,
          completion: @escaping (IslandDecision) -> Void) {
         self.identity = identity
         self.kind = kind
         self.releasesSecret = releasesSecret
+        self.signInProvider = signInProvider
         self.completion = completion
+    }
+
+    // The provider's logo a prompt shows in place of its title, if any.
+    func logoProvider(title: String, detail: String) -> String? {
+        releasesSecret ? nil : (signInProvider ?? ProviderLogoView.detect(from: "\(title) \(detail)"))
     }
 
     func finish(_ decision: IslandDecision) {
@@ -3115,6 +3123,7 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
                 "can_remember": canRemember, "remember_label": rememberLabel,
                 "can_remember_global": canRememberGlobal, "global_label": globalLabel, "touch_id": requireTouchID,
                 "releases_secret": request.releasesSecret,
+                "logo": request.logoProvider(title: title, detail: detail) ?? "",
             ])
             guard let answer = TestSeam.nextAnswer() else { return }
             if requireTouchID || answer == "deny" { return onDenyClicked() }
@@ -4060,7 +4069,7 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
         let geo = NotchGeometry.detect()
         let (_, _, host) = ensurePanel()
         guard case let .approve(title, detail, _, canShow, canRemember, _, canRememberGlobal, _, requireTouchID, _) = request.kind else { return }
-        let provider = request.releasesSecret ? nil : ProviderLogoView.detect(from: "\(title) \(detail)")
+        let provider = request.logoProvider(title: title, detail: detail)
         let size = populateApproval(in: host, request: request, queueExtra: queue.count, geo: geo, expanded: expanded)
         if !expanded && provider != nil && geo.hasNotch {
             let hasExtra = canRememberGlobal || canRemember || canShow
@@ -4119,7 +4128,7 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
 
         let ear: CGFloat = geo.hasNotch ? 12 : 0
         let topH = max(geo.notchHeight, 36) + 4
-        let provider = request.releasesSecret ? nil : ProviderLogoView.detect(from: "\(title) \(detail)")
+        let provider = request.logoProvider(title: title, detail: detail)
         let hasExtraOptions = canRememberGlobal || canRemember || canShow
         let drawerH: CGFloat = (expanded && hasExtraOptions) ? 40 : 0
         let totalH = topH + drawerH
@@ -5071,6 +5080,7 @@ final class IslandDaemon {
                             requireTouchID: touchID,
                             icon: icon
                         ),
+                        signInProvider: provider,
                         completion: done
                     )
                     self.island.enqueue(item)

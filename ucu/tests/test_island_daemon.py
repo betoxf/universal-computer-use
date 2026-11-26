@@ -309,6 +309,13 @@ class ApprovalTest(unittest.TestCase):
         self.assertEqual(island.send(op="auth_plan", domain="stripe.com", oauth=["Google"])["source"], "global_oauth")
         self.assertEqual(island.send(op="auth_plan", domain="stripe.com", oauth=["GitHub"])["action"], "ask")
 
+    def test_the_logo_on_a_sign_in_prompt_is_the_provider_that_always_would_remember(self):
+        island = Island(self).start()
+        island.answer("always")
+        island.send(op="approve", title="Sign in with GitHub", detail="with your google account", domain="a.test")
+        self.assertEqual(island.asked()[-1]["logo"], "github")  # the title's, whatever is written under it
+        self.assertEqual(island.remembered(), ["oauth:github"])
+
     def test_what_a_caller_writes_under_the_title_grants_nothing(self):
         island = Island(self).start()
         island.answer("always")
