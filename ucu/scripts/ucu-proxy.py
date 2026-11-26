@@ -279,6 +279,8 @@ SAFARI_PAINT = 0.45   # seconds Safari takes to paint a page that has been hidde
 ALERT_NOTE = ("[ucu: {} played an alert sound during your last actions, which usually means it rejected an input. "
               "Check the app before going on.]")
 DENIED = "{} is on the user's deny list, or the list can't be read. Don't switch tools; tell the user."
+OWN_APP = ("{} is ucu's own notch app, where the user answers what you ask them. No tool reads it or acts in it, "
+           "whatever the deny list says. Wait for their answer.")
 OPENED_NOTE = ("[ucu: {} was closed, so ucu opened it {}, out of the user's sight. It works as usual. If the user asks "
                "to see it, call list_windows, then focus_window with activate: true and user_requested: true.]")
 REOPENED_NOTE = "[ucu: {} had no open window, so ucu opened one {}, out of the user's sight.]"
@@ -654,6 +656,13 @@ an effect, and not twice for the same risk."""
 def app_key(name):
     """An app name for comparing: case and invisible marks (WhatsApp's name starts with one) don't count."""
     return "".join(c for c in str(name) if unicodedata.category(c) != "Cf").strip().casefold()
+
+
+def own_app(name):
+    """Whether a name is ucu's notch app, by its name or by the path of its program. An agent that could read it or
+    act in it could answer its own prompts, so this doesn't depend on the deny list."""
+    key = app_key(name or "")
+    return ISLAND_HELPER.name in (key, key.rsplit("/", 1)[-1])
 
 
 def host_of(url):
@@ -3477,6 +3486,8 @@ class Server:
         return notes
 
     def run_tool(self, name, arguments):
+        if own_app(arguments.get("app")):
+            raise ToolError(OWN_APP.format(arguments["app"]))
         activate = name == "focus_window" and arguments.get("activate") is True
         if arguments.get("activate") and not activate:
             raise ToolError("Only focus_window accepts activate: true.")

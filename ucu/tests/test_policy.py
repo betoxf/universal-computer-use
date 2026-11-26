@@ -32,6 +32,20 @@ class PolicyTest(unittest.TestCase):
         server = self.server(deny=["\u200eWhatsApp"])
         self.assertTrue(server.look(app="whatsapp")["result"]["isError"])
 
+    def test_never_reads_or_touches_its_own_notch_app_whatever_the_policy_says(self):
+        server = self.server(deny=[])
+        server.window_helper()
+        for name in ("ucu-island", "UCU-Island", "\u200eucu-island", "/Users/me/.local/bin/ucu-island"):
+            for reply in (server.look(app=name), server.act({"do": "click", "on": 1}, app=name),
+                          server.call("focus_window", app=name, title="Allow", activate=True),
+                          server.call("list_windows", app=name), server.call("move_to_desktop", app=name),
+                          server.call("vault", op="capture", **{"from": "app"}, app=name, label="x")):
+                self.assertTrue(reply["result"]["isError"], (name, server.text(reply)))
+                self.assertIn("ucu's own notch app", server.text(reply))
+        self.assertEqual(server.engine_calls(), [])
+        self.assertEqual(server.approvals(), [])  # it was never a question for the deny list
+        self.assertFalse(server.look(app="Island")["result"]["isError"])  # another app's name is its own
+
     def test_refuses_every_app_when_the_policy_cannot_be_read(self):
         server = Proxy(self, policy=False)
         server.initialize()
