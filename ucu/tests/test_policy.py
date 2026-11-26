@@ -46,6 +46,18 @@ class PolicyTest(unittest.TestCase):
         self.assertEqual(server.approvals(), [])  # it was never a question for the deny list
         self.assertFalse(server.look(app="Island")["result"]["isError"])  # another app's name is its own
 
+    def test_never_presses_the_keys_that_answer_a_prompt_at_the_notch(self):
+        server = self.server(deny=[])
+        server.window_helper()
+        for keys in ("ctrl+alt+Return", "Control+Option+Enter", "option+ctrl+escape", "alt+control+Esc",
+                     "ctrl + opt + return"):
+            reply = server.act({"do": "click", "on": 1}, {"do": "press", "keys": keys})
+            self.assertTrue(reply["result"]["isError"], keys)
+            self.assertIn("how the user answers a prompt at the notch", server.text(reply))
+        self.assertEqual(server.engine_calls("batch"), [])  # nor the step before it
+        for keys in ("ctrl+alt+shift+Return", "ctrl+Return", "Return"):  # other keys are the app's
+            self.assertFalse(server.act({"do": "press", "keys": keys})["result"]["isError"], keys)
+
     def test_refuses_every_app_when_the_policy_cannot_be_read(self):
         server = Proxy(self, policy=False)
         server.initialize()

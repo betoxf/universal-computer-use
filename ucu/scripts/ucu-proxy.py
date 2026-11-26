@@ -282,6 +282,8 @@ DENIED = "{} is on the user's deny list, or the list can't be read. Don't switch
 NOTCH_ASKS = ("The notch is asking the user something, and a step with the real pointer lands on whatever is on top, "
               "which the notch is. Wait for their answer. A step that needs no pointer, without `front`, still works.")
 PROMPTS = ("approve", "choose", "vault_request", "vault_resolve", "vault_delete")  # what can open a prompt at the notch
+NOTCH_KEYS = ("{} is how the user answers a prompt at the notch (Control-Option-Return allows, Control-Option-Escape "
+              "denies), so no step presses it.")
 OWN_APP = ("{} is ucu's own notch app, where the user answers what you ask them. No tool reads it or acts in it, "
            "whatever the deny list says. Wait for their answer.")
 OPENED_NOTE = ("[ucu: {} was closed, so ucu opened it {}, out of the user's sight. It works as usual. If the user asks "
@@ -666,6 +668,13 @@ def own_app(name):
     act in it could answer its own prompts, so this doesn't depend on the deny list."""
     key = app_key(name or "")
     return ISLAND_HELPER.name in (key, key.rsplit("/", 1)[-1])
+
+
+def answers_notch(keys):
+    """Whether a shortcut is one the notch takes as the user's answer to a prompt, whichever app it is pressed in."""
+    *held, key = [part.strip().casefold() for part in str(keys or "").split("+")]
+    names = {"ctrl": "control", "alt": "option", "opt": "option"}
+    return {names.get(name, name) for name in held} == {"control", "option"} and key in ("return", "enter", "escape", "esc")
 
 
 def host_of(url):
@@ -5297,6 +5306,9 @@ class Server:
         title, steps = arguments.get("window"), arguments.get("steps")
         if not isinstance(steps, list) or not steps:
             raise ToolError("Pass at least one step.")
+        for step in steps:
+            if isinstance(step, dict) and step.get("do") == "press" and answers_notch(step.get("keys")):
+                raise ToolError(NOTCH_KEYS.format(step["keys"]))
         if any(isinstance(step, dict) and step.get("do") == "open-file" for step in steps):
             return self.open_file(arguments, steps)
         if arguments.get("front") and (arguments["front"] is not True or arguments.get("user_requested") is not True):
