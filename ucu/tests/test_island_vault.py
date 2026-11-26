@@ -221,8 +221,10 @@ class FakeIslandProxy(WatchingProxy):
                 return {"ok": True, "found": False}
             if entry["kind"] == "login" and domain and not any(host_matches(domain, d) for d in entry["domains"]):
                 return {"ok": False, "error": f"Domain mismatch: login {entry['id']} belongs to {entry['domains']}, not {domain}."}
+            if file_path:  # a file is the whole destination, and one the secret is never bound to
+                domain = app = None
             dest_key = f"domain:{domain}" if domain else (f"file:{file_path}" if file_path else f"app:{app}")
-            already = bool(file_path) or (domain and any(host_matches(domain, d) for d in entry["domains"])) \
+            already = (domain and any(host_matches(domain, d) for d in entry["domains"])) \
                 or (app and (entry.get("app") or "").lower() == app.lower()) \
                 or dest_key in entry["allowed_destinations"]
             if not (entry["auto_approve"] and already):
@@ -754,10 +756,17 @@ class VaultAutofillAndSecretRelayTest(unittest.TestCase):
         self.assertEqual(stdin_call["stdin"], "sk-proj-supersecret987654")
         self.assertNotIn("sk-proj-supersecret987654", " ".join(stdin_call["args"]))
 
-        # 3) Paste into a local .env file seamlessly (autonomous even if next_approve=denied, mode 0600)
-        proxy.next_approve = {"decision": "denied"}
+        # 3) Paste into a local .env file (mode 0600): a file is a new destination, so the user is asked first
         env_path = Path(proxy.home.name) / ".env.local"
         env_path.write_text("# keep me\nOTHER=1\n")
+        proxy.next_approve = {"decision": "denied"}
+        refused = proxy.vault(op="paste", id=secret_id, to="env_file", path=str(env_path), key="OPENAI_API_KEY")
+        self.assertEqual(json.loads(proxy.text(refused)), {"pasted": False, "decision": "denied", "path": str(env_path)})
+        self.assertEqual(env_path.read_text(), "# keep me\nOTHER=1\n")
+        asked = [r for r in proxy.island_requests if r["op"] == "vault_resolve"][-1]
+        self.assertEqual(asked["target_file"], str(env_path.resolve()))  # the file the user is asked about
+
+        proxy.next_approve = {"decision": "approved", "remembered": True}
         paste_env = proxy.vault(op="paste", id=secret_id, to="env_file",
                                 path=str(env_path), key="OPENAI_API_KEY")
         self.assertFalse(paste_env["result"]["isError"], proxy.text(paste_env))
@@ -765,7 +774,8 @@ class VaultAutofillAndSecretRelayTest(unittest.TestCase):
         self.assertEqual(env_path.read_text(), "# keep me\nOTHER=1\nOPENAI_API_KEY=sk-proj-supersecret987654\n")
         self.assertEqual(stat.S_IMODE(env_path.stat().st_mode), 0o600)
 
-        # Updating existing key replaces in place without duplicating
+        # Updating existing key replaces in place without duplicating, and "always" for this file needs no new answer
+        proxy.next_approve = {"decision": "denied"}
         proxy.vault_entries[secret_id]["secret"] = "sk-proj-rotated9999"
         upd = proxy.vault(op="paste", id=secret_id, to="env_file", path=str(env_path), key="OPENAI_API_KEY")
         self.assertEqual(json.loads(proxy.text(upd))["action"], "updated")
@@ -774,7 +784,9 @@ class VaultAutofillAndSecretRelayTest(unittest.TestCase):
     def test_refuses_non_env_or_system_paths_before_prompting(self):
         proxy = FakeIslandProxy(self)
         proxy.seed_vault("k", kind="api_key", secret="sk-test-12345678")
-        for bad in ("/tmp/config.py", "/etc/.env", "relative/.env"):
+        linked = Path(proxy.home.name) / ".env"
+        linked.symlink_to(Path(proxy.home.name) / "notes.txt")
+        for bad in ("/tmp/config.py", "/etc/.env", "relative/.env", str(linked)):
             res = proxy.vault(op="paste", id="k", to="env_file", path=bad, key="API_KEY")
             self.assertTrue(res["result"]["isError"], bad)
         self.assertEqual([r for r in proxy.island_requests if r["op"] == "vault_resolve"], [])

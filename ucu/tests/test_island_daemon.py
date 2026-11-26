@@ -157,6 +157,56 @@ class DaemonTest(unittest.TestCase):
         self.assertEqual(island.restart().send(op="vault_list")["items"][0]["id"], "github")  # it was saved
 
 
+class FileDestinationTest(unittest.TestCase):
+    """A file is a destination like any other: a secret goes there once the user has allowed it at the notch."""
+
+    def test_asks_before_a_secret_goes_to_a_file(self):
+        island = Island(self).start()
+        island.store("openai", "sk-proj-supersecret987654", kind="api_key")
+        unanswered = island.resolve("openai", target_file="/tmp/project/.env")
+        self.assertEqual(unanswered["decision"], "timeout")
+        self.assertNotIn("secret", unanswered)
+        asked = island.asked()
+        self.assertEqual(len(asked), 1)
+        self.assertIn("project/.env", asked[0]["title"])
+        self.assertTrue(asked[0]["badge"].endswith("/tmp/project/.env"), asked[0])  # the whole path is on the prompt
+        island.answer("deny")
+        denied = island.resolve("openai", target_file="/tmp/project/.env")
+        self.assertEqual(denied["decision"], "denied")
+        self.assertNotIn("secret", denied)
+
+    def test_remembers_a_file_for_one_secret_when_the_user_says_always(self):
+        island = Island(self).start()
+        island.store("openai", "sk-proj-supersecret987654", kind="api_key")
+        island.store("stripe", "sk_live_secretvalue999", kind="api_key")
+        island.answer("always")
+        allowed = island.resolve("openai", target_file="/tmp/project/.env")
+        self.assertEqual((allowed["decision"], allowed["secret"]), ("approved", "sk-proj-supersecret987654"))
+        again = island.resolve("openai", target_file="/tmp/project/.env")
+        self.assertEqual((again["decision"], again["secret"]), ("approved", "sk-proj-supersecret987654"))
+        self.assertEqual(len(island.asked()), 1)  # the second time nothing is asked
+        self.assertEqual(island.resolve("openai", target_file="/tmp/other/.env")["decision"], "timeout")
+        self.assertEqual(island.resolve("stripe", target_file="/tmp/project/.env")["decision"], "timeout")
+        self.assertEqual(island.resolve("openai", target_file="/tmp/project/../project/.env")["decision"], "approved")
+
+    def test_a_login_does_not_go_to_a_file_by_naming_its_site_too(self):
+        island = Island(self).start()
+        island.store("github", "gh-password-1234", kind="login", domains=["github.com"])
+        for target in ({"target_file": "/tmp/project/.env"},
+                       {"target_file": "/tmp/project/.env", "target_domain": "github.com"}):
+            refused = island.resolve("github", **target)
+            self.assertFalse(refused["ok"], refused)
+            self.assertNotIn("secret", refused)
+        self.assertEqual(island.asked(), [])
+
+    def test_a_file_is_named_by_its_whole_path(self):
+        island = Island(self).start()
+        island.store("openai", "sk-proj-supersecret987654", kind="api_key")
+        refused = island.resolve("openai", target_file=".env")
+        self.assertFalse(refused["ok"], refused)
+        self.assertNotIn("secret", refused)
+
+
 class VaultFailsClosedTest(unittest.TestCase):
     """A vault that can't be read stays as it is: nothing is saved over it and no new key is made for it."""
 

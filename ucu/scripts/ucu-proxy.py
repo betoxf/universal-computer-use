@@ -371,7 +371,7 @@ site is filled once the user touches the sensor, which the notch asks for. Of se
 which, and the site keeps it. If you get the names as `accounts` instead, call it again with `account`. `vault` (op: "capture") reads a newly created API key blindly (or \
 intercepts a Copy button without \
 touching the user's clipboard) and returns only an id; `vault` (op: "paste") puts that id into a browser field, a \
-native app field, or a `.env` file.
+native app field, or a `.env` file, and the user is asked at the notch about a destination that is new for it.
 - ucu opens a closed app out of the user's sight. Never use `open`, AppleScript or System Events on apps.
 - For Safari and Chrome, use the `safari` and `chrome` tools: they work in tabs of your own while the user is in \
 theirs. Put what belongs together in one call's `steps`.
@@ -4879,6 +4879,7 @@ class Server:
             path_str = str(arguments.get("path") or "").strip()
             env_key = str(arguments.get("key") or "").strip()
             target, resolved_path = validate_env_target(path_str, env_key)
+            validate_env_target(str(resolved_path), env_key)  # a link leads elsewhere: refused before the user is asked
             resolved = self.island.call({
                 "op": "vault_resolve",
                 "id": entry_id,
@@ -4892,7 +4893,7 @@ class Server:
             decision = resolved.get("decision") or "denied"
             if decision != "approved":
                 return [{"type": "text", "text": json.dumps({"pasted": False, "decision": decision, "path": path_str})}]
-            action = write_env_secret(path_str, env_key, resolved.get("secret") or "")
+            action = write_env_secret(str(resolved_path), env_key, resolved.get("secret") or "")
             return [{"type": "text", "text": json.dumps({
                 "pasted": True, "id": entry_id, "to": "env_file", "path": path_str, "key": env_key, "action": action,
             }, ensure_ascii=False)}]

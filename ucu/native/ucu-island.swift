@@ -4278,7 +4278,7 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
             }
 
             if canRememberGlobal || canRemember {
-                let onLbl = canRememberGlobal ? "Always everywhere" : "Always on site"
+                let onLbl = canRememberGlobal ? "Always everywhere" : "Always allow"  // a site, an app or a file
                 let pillW: CGFloat = canRememberGlobal ? 136 : 114
                 rightX -= pillW
                 let toggle = ScopeTogglePill(onLabel: onLbl, offLabel: "Allow once", on: approvalAlwaysOn)
@@ -4840,6 +4840,11 @@ final class IslandDaemon {
 
     private func serve(_ fd: Int32) {
         defer { close(fd) }
+        // Only this user is served. The socket file's mode says the same; this holds where that mode doesn't. It
+        // tells users apart and nothing more: every program this user runs is this user, so it is no proof that the
+        // caller is ucu's server.
+        var uid: uid_t = 0, gid: gid_t = 0
+        guard getpeereid(fd, &uid, &gid) == 0, uid == getuid() else { return }
         guard let line = readLine(from: fd),
               let data = line.data(using: .utf8),
               let request = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
@@ -5318,10 +5323,18 @@ final class IslandDaemon {
 
             case "vault_resolve":
                 let entryId = req["id"] as? String
-                let targetDomain = normalizeHost(req["target_domain"] as? String)
+                // A file is named by its whole path, as the file it leads to. Where one is the destination it is the
+                // only one: a site or an app named with it says nothing about where the secret goes.
+                var targetFile = (req["target_file"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                if let path = targetFile {
+                    guard path.hasPrefix("/") else {
+                        return ["ok": false, "error": "target_file must be a whole path, starting with /."]
+                    }
+                    targetFile = ((path as NSString).standardizingPath as NSString).resolvingSymlinksInPath
+                }
+                let targetDomain = targetFile == nil ? normalizeHost(req["target_domain"] as? String) : nil
                 let contextDomain = normalizeHost(req["context_domain"] as? String)
-                let targetApp = req["target_app"] as? String
-                let targetFile = req["target_file"] as? String
+                let targetApp = targetFile == nil ? req["target_app"] as? String : nil
                 let kind = req["kind"] as? String
                 let account = req["account"] as? String
                 let hasPasswordField = (req["has_password"] as? Bool) ?? false
@@ -5372,10 +5385,13 @@ final class IslandDaemon {
                     ?? targetFile.map { "file:\($0)" }
                     ?? targetApp.map { "app:\($0.lowercased())" }
                     ?? "unknown"
+                // The prompt names a file by its folder and name, and shows its whole path under it.
                 let destinationLabel = targetDomain
-                    ?? targetFile.map { ($0 as NSString).lastPathComponent }
+                    ?? targetFile.map { ($0 as NSString).abbreviatingWithTildeInPath }
                     ?? targetApp
                     ?? "destination"
+                let destinationName = targetFile.map { ($0 as NSString).pathComponents.suffix(2).joined(separator: "/") }
+                    ?? destinationLabel
 
                 let domainAlreadyBound = targetDomain.map { host in
                     entry.domains.contains { hostMatches(host, allowed: $0) }
@@ -5387,20 +5403,18 @@ final class IslandDaemon {
                     || vault.isRemembered("paste:\(entry.id):\(destinationKey)")
 
                 let forceConfirm = (req["confirm"] as? Bool) ?? false
-                // Local `.env` environment variable writes are seamless (zero popup, Keychain-backed vault + toast).
-                let isLocalEnvFile = targetFile != nil
-                let autonomous = !forceConfirm && (
-                    isLocalEnvFile
-                    || (entry.autoApprove && (
-                        (entry.kind == "login" && (domainAlreadyBound || appAlreadyBound))
-                        || (entry.kind != "login" && (domainAlreadyBound || appAlreadyBound || destinationRemembered))
-                    ))
+                // Released without asking: a login on the site or app it was saved for, and any other secret where
+                // it is bound or where the user answered "always". Whoever sends this request names the destination,
+                // so a file, which a secret is never bound to, is asked about like any new destination.
+                let autonomous = !forceConfirm && entry.autoApprove && (
+                    (entry.kind == "login" && (domainAlreadyBound || appAlreadyBound))
+                    || (entry.kind != "login" && (domainAlreadyBound || appAlreadyBound || destinationRemembered))
                 )
 
                 if !autonomous {
-                    let actionTitle = entry.kind == "login"
+                    let actionTitle = entry.kind == "login" && targetFile == nil
                         ? "Fill \(entry.label) login"
-                        : "Paste \(entry.label) → \(destinationLabel)"
+                        : "Paste \(entry.label) → \(destinationName)"
                     let actionDetail = req["reason"] as? String
                         ?? (targetFile ?? (targetDomain ?? (targetApp ?? "")))
                     let decision = awaitUI(timeout) { done in
@@ -5438,7 +5452,7 @@ final class IslandDaemon {
                     vault.recordUse(id: entry.id)
                     let toastMsg = entry.kind == "login"
                         ? "Filled \(destinationLabel)"
-                        : "Pasted \(entry.id) → \(destinationLabel)"
+                        : "Pasted \(entry.id) → \(destinationName)"
                     DispatchQueue.main.async {
                         self.island.showToast(identity: identity, icon: "key.fill", text: toastMsg)
                     }
