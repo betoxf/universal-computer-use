@@ -199,7 +199,8 @@ class FileDestinationTest(unittest.TestCase):
         asked = island.asked()
         self.assertEqual(len(asked), 1)
         self.assertIn("project/.env", asked[0]["title"])
-        self.assertTrue(asked[0]["badge"].endswith("/tmp/project/.env"), asked[0])  # the whole path is on the prompt
+        self.assertTrue(asked[0]["badge"].endswith("/tmp/project/.env"), asked[0])  # the path is on the prompt,
+        self.assertIs(asked[0]["releases_secret"], True)  # which opens with it and is never a logo alone
         island.answer("deny")
         denied = island.resolve("openai", target_file="/tmp/project/.env")
         self.assertEqual(denied["decision"], "denied")
@@ -246,6 +247,7 @@ class ApprovalTest(unittest.TestCase):
         asking = {"op": "approve", "title": "Send the report", "remember_key": "report", "global_key": "reports"}
         first = island.send(**asking)
         self.assertEqual((first["decision"], first["scope"], first["remembered"]), ("approved", "once", False))
+        self.assertIs(island.asked()[0]["releases_secret"], False)
         self.assertEqual(island.send(**asking)["decision"], "denied")  # it was asked again
         self.assertEqual(island.remembered(), [])
 

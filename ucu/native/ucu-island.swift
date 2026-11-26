@@ -1923,12 +1923,17 @@ final class InteractiveRequest {
     let id = UUID()
     let identity: AgentIdentity
     let kind: Kind
+    // A prompt that releases a secret always shows which one and where it goes: it opens with its second line,
+    // which holds the destination, and is never drawn as a provider's logo alone.
+    let releasesSecret: Bool
     let completion: (IslandDecision) -> Void
     var resolved = false
 
-    init(identity: AgentIdentity, kind: Kind, completion: @escaping (IslandDecision) -> Void) {
+    init(identity: AgentIdentity, kind: Kind, releasesSecret: Bool = false,
+         completion: @escaping (IslandDecision) -> Void) {
         self.identity = identity
         self.kind = kind
+        self.releasesSecret = releasesSecret
         self.completion = completion
     }
 
@@ -3087,7 +3092,8 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
         syncGlobalMouseMonitor()
         switch next.kind {
         case .approve:
-            renderApproval(next, expanded: false)
+            approvalExpanded = next.releasesSecret
+            renderApproval(next, expanded: approvalExpanded)
             installHotkeyMonitor()
         case .credential:
             renderCredential(next, expanded: false)
@@ -3108,6 +3114,7 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
                 "kind": "approve", "title": title, "detail": detail, "badge": badge, "can_show": canShow,
                 "can_remember": canRemember, "remember_label": rememberLabel,
                 "can_remember_global": canRememberGlobal, "global_label": globalLabel, "touch_id": requireTouchID,
+                "releases_secret": request.releasesSecret,
             ])
             guard let answer = TestSeam.nextAnswer() else { return }
             if requireTouchID || answer == "deny" { return onDenyClicked() }
@@ -3153,7 +3160,7 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
     private func refreshQueueBadge() {
         guard let active else { return }
         if case .approve = active.kind {
-            renderApproval(active)
+            renderApproval(active, expanded: approvalExpanded)
         }
     }
 
@@ -4053,7 +4060,7 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
         let geo = NotchGeometry.detect()
         let (_, _, host) = ensurePanel()
         guard case let .approve(title, detail, _, canShow, canRemember, _, canRememberGlobal, _, requireTouchID, _) = request.kind else { return }
-        let provider = ProviderLogoView.detect(from: "\(title) \(detail)")
+        let provider = request.releasesSecret ? nil : ProviderLogoView.detect(from: "\(title) \(detail)")
         let size = populateApproval(in: host, request: request, queueExtra: queue.count, geo: geo, expanded: expanded)
         if !expanded && provider != nil && geo.hasNotch {
             let hasExtra = canRememberGlobal || canRemember || canShow
@@ -4112,7 +4119,7 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
 
         let ear: CGFloat = geo.hasNotch ? 12 : 0
         let topH = max(geo.notchHeight, 36) + 4
-        let provider = ProviderLogoView.detect(from: "\(title) \(detail)")
+        let provider = request.releasesSecret ? nil : ProviderLogoView.detect(from: "\(title) \(detail)")
         let hasExtraOptions = canRememberGlobal || canRemember || canShow
         let drawerH: CGFloat = (expanded && hasExtraOptions) ? 40 : 0
         let totalH = topH + drawerH
@@ -4302,7 +4309,8 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
 
             let ctxText = badge.isEmpty ? request.identity.harness : badge
             let ctxLabel = makeLabel(ctxText, size: 11.5, weight: .medium, color: NSColor(white: 1.0, alpha: 0.68))
-            ctxLabel.lineBreakMode = .byTruncatingTail
+            // A file's path is cut at its start when it is long: its folder and name are what tell it apart.
+            ctxLabel.lineBreakMode = request.releasesSecret ? .byTruncatingHead : .byTruncatingTail
             ctxLabel.frame = NSRect(x: ear + 40, y: round((drawerH - 15) / 2),
                                     width: max(60, rightX - (ear + 40)), height: 15)
             host.addSubview(ctxLabel)
@@ -5468,6 +5476,7 @@ final class IslandDaemon {
                                 requireTouchID: (req["touch_id"] as? Bool) ?? false,
                                 icon: "key.fill"
                             ),
+                            releasesSecret: true,
                             completion: done
                         )
                         self.island.enqueue(item)
@@ -6246,6 +6255,25 @@ func renderPreview(to outputPath: String) -> Never {
         ) { _ in }
         return controller.populateApproval(in: host, request: req, queueExtra: 0, geo: fakeGeo, expanded: true)
     }
+    let s2Secret = makeCentered { host in
+        let req = InteractiveRequest(
+            identity: demoAgents[0].identity,
+            kind: .approve(
+                title: "Paste GitHub token → my-app/.env",
+                detail: "Write GITHUB_TOKEN to .env",
+                badge: "~/Projects/Shared-Tools/Universal-Computer-Use/Code/my-app/.env",
+                canShow: false,
+                canRemember: true,
+                rememberLabel: "Always allow for ~/Projects/Shared-Tools/Universal-Computer-Use/Code/my-app/.env",
+                canRememberGlobal: false,
+                globalLabel: "",
+                requireTouchID: false,
+                icon: "key.fill"
+            ),
+            releasesSecret: true
+        ) { _ in }
+        return controller.populateApproval(in: host, request: req, queueExtra: 0, geo: fakeGeo, expanded: true)
+    }
     let s3Compact = makeCentered { host in
         let req = InteractiveRequest(
             identity: demoAgents[1].identity,
@@ -6366,6 +6394,9 @@ func renderPreview(to outputPath: String) -> Never {
         ("4b. Quick Approval (Clicked ⌄) — Opens ∞ Always Everywhere + 👁 View Drawer",
          "Explicit click toggle (no accidental hover drops); toggle Always/Once or click View for frontmost tab",
          .centered(s2Hover.0, s2Hover.1, s2Hover.2), 166),
+        ("4c. Secret to a New Destination: Names the Secret, Shows Where It Goes",
+         "Opens with its second line and never as a logo alone; a long path is cut at its start",
+         .centered(s2Secret.0, s2Secret.1, s2Secret.2), 166),
         ("5a. Compact Login Pill (Default) — Harness Logo on left, [Site Logo] Sign in ⌄ on right",
          "Takes zero vertical space over your app until you hover or click to expand",
          .asymmetric(52, s3Compact.0, s3Compact.1, s3Compact.2), 126),
