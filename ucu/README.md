@@ -666,8 +666,9 @@ While an agent works through UCU's tools, the vault holds to these:
   that was saved for neither is asked about every time.
 - A secret that isn't a login goes unasked to the site or app it is bound to, such as the site a key was captured
   on. Every other destination is asked about at the notch, a `.env` file included. That prompt is made from the vault
-  itself: it names the secret and shows where it goes, with a long path cut at its start so that the folder and file
-  name stay. A destination is remembered for one secret, and only when you answer **Always**.
+  itself: its second line begins with the secret's name and ends with where it goes. Where the two don't fit, a
+  long name is cut at its end and a long path at its start, so that the folder and file name stay. A destination is
+  remembered for one secret, and only when you answer **Always**.
 - The title of an `ask_user` prompt is the agent's wording, and a key the agent passes with it is kept apart from
   what the vault and sign-in remember, so such a prompt never stands for one of those. Among approval prompts,
   **Always** for a sign-in is offered only by one whose own title asks for it, such as `"Continue with Google"`. The

@@ -216,6 +216,19 @@ class FileDestinationTest(unittest.TestCase):
         self.assertEqual(denied["decision"], "denied")
         self.assertNotIn("secret", denied)
 
+    def test_the_prompt_is_given_the_secrets_name_for_its_second_line(self):
+        island = Island(self).start()
+        name = "OpenAI key of the billing service in production"
+        island.store("openai", "sk-proj-supersecret987654", kind="api_key", label=name)
+        island.resolve("openai", target_file="/tmp/project/.env")
+        # The title beside the notch has room for a dozen letters of a name. How much of it the second line draws
+        # is not seen here: this is what the prompt is given.
+        asked = island.asked()[0]
+        self.assertEqual((asked["secret_name"], asked["releases_secret"]), (name, True))
+        self.assertTrue(asked["badge"].endswith("/tmp/project/.env"), asked)
+        island.send(op="approve", title="Create the key", detail=name, timeout_seconds=1)
+        self.assertEqual(island.asked()[1]["secret_name"], "")  # a prompt of a caller's own has no such line
+
     def test_remembers_a_file_for_one_secret_when_the_user_says_always(self):
         island = Island(self).start()
         island.store("openai", "sk-proj-supersecret987654", kind="api_key")

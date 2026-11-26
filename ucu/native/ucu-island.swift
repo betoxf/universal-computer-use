@@ -1924,18 +1924,20 @@ final class InteractiveRequest {
     let identity: AgentIdentity
     let kind: Kind
     // A prompt that releases a secret always shows which one and where it goes: it opens with its second line,
-    // which holds the destination, and is never drawn as a provider's logo alone.
-    let releasesSecret: Bool
+    // which begins with the secret's name and ends with the destination, and is never drawn as a provider's logo
+    // alone. The title beside the notch has room for about a dozen letters of a name.
+    let secretName: String?
+    var releasesSecret: Bool { secretName != nil }
     // The provider of the sign-in that this prompt offers to allow always, which is the logo it then shows.
     let signInProvider: String?
     let completion: (IslandDecision) -> Void
     var resolved = false
 
-    init(identity: AgentIdentity, kind: Kind, releasesSecret: Bool = false, signInProvider: String? = nil,
+    init(identity: AgentIdentity, kind: Kind, secretName: String? = nil, signInProvider: String? = nil,
          completion: @escaping (IslandDecision) -> Void) {
         self.identity = identity
         self.kind = kind
-        self.releasesSecret = releasesSecret
+        self.secretName = secretName
         self.signInProvider = signInProvider
         self.completion = completion
     }
@@ -3122,7 +3124,7 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
                 "kind": "approve", "title": title, "detail": detail, "badge": badge, "can_show": canShow,
                 "can_remember": canRemember, "remember_label": rememberLabel,
                 "can_remember_global": canRememberGlobal, "global_label": globalLabel, "touch_id": requireTouchID,
-                "releases_secret": request.releasesSecret,
+                "releases_secret": request.releasesSecret, "secret_name": request.secretName ?? "",
                 "logo": request.logoProvider(title: title, detail: detail) ?? "",
             ])
             guard let answer = TestSeam.nextAnswer() else { return }
@@ -4316,12 +4318,26 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
                 rightX -= 8
             }
 
+            var ctxX = ear + 40
+            let ctxEnd = max(ctxX + 60, rightX)
+            if let name = request.secretName {
+                // The secret's name comes first, in up to three fifths of the line and cut at its end past that,
+                // then where it goes.
+                let nameLabel = makeLabel(name, size: 11.5, weight: .semibold, color: NSColor(white: 1.0, alpha: 0.92))
+                nameLabel.lineBreakMode = .byTruncatingTail
+                let nameW = min(ceil(nameLabel.intrinsicContentSize.width) + 4, floor((ctxEnd - ctxX) * 0.6))
+                nameLabel.frame = NSRect(x: ctxX, y: round((drawerH - 15) / 2), width: nameW, height: 15)
+                host.addSubview(nameLabel)
+                let arrow = makeLabel("→", size: 11.5, weight: .medium, color: NSColor(white: 1.0, alpha: 0.5))
+                arrow.frame = NSRect(x: ctxX + nameW + 1, y: round((drawerH - 15) / 2), width: 16, height: 15)
+                host.addSubview(arrow)
+                ctxX += nameW + 19
+            }
             let ctxText = badge.isEmpty ? request.identity.harness : badge
             let ctxLabel = makeLabel(ctxText, size: 11.5, weight: .medium, color: NSColor(white: 1.0, alpha: 0.68))
             // A file's path is cut at its start when it is long: its folder and name are what tell it apart.
             ctxLabel.lineBreakMode = request.releasesSecret ? .byTruncatingHead : .byTruncatingTail
-            ctxLabel.frame = NSRect(x: ear + 40, y: round((drawerH - 15) / 2),
-                                    width: max(60, rightX - (ear + 40)), height: 15)
+            ctxLabel.frame = NSRect(x: ctxX, y: round((drawerH - 15) / 2), width: ctxEnd - ctxX, height: 15)
             host.addSubview(ctxLabel)
         }
 
@@ -5486,7 +5502,7 @@ final class IslandDaemon {
                                 requireTouchID: (req["touch_id"] as? Bool) ?? false,
                                 icon: "key.fill"
                             ),
-                            releasesSecret: true,
+                            secretName: entry.label.isEmpty ? entry.id : entry.label,
                             completion: done
                         )
                         self.island.enqueue(item)
@@ -6269,7 +6285,7 @@ func renderPreview(to outputPath: String) -> Never {
         let req = InteractiveRequest(
             identity: demoAgents[0].identity,
             kind: .approve(
-                title: "Paste GitHub token → my-app/.env",
+                title: "Paste GitHub token of the deploy bot → my-app/.env",
                 detail: "Write GITHUB_TOKEN to .env",
                 badge: "~/Projects/Shared-Tools/Universal-Computer-Use/Code/my-app/.env",
                 canShow: false,
@@ -6280,7 +6296,7 @@ func renderPreview(to outputPath: String) -> Never {
                 requireTouchID: false,
                 icon: "key.fill"
             ),
-            releasesSecret: true
+            secretName: "GitHub token of the deploy bot"
         ) { _ in }
         return controller.populateApproval(in: host, request: req, queueExtra: 0, geo: fakeGeo, expanded: true)
     }
@@ -6405,7 +6421,7 @@ func renderPreview(to outputPath: String) -> Never {
          "Explicit click toggle (no accidental hover drops); toggle Always/Once or click View for frontmost tab",
          .centered(s2Hover.0, s2Hover.1, s2Hover.2), 166),
         ("4c. Secret to a New Destination: Names the Secret, Shows Where It Goes",
-         "Opens with its second line and never as a logo alone; a long path is cut at its start",
+         "Opens with its second line, the name and the path, and never as a logo alone",
          .centered(s2Secret.0, s2Secret.1, s2Secret.2), 166),
         ("5a. Compact Login Pill (Default) — Harness Logo on left, [Site Logo] Sign in ⌄ on right",
          "Takes zero vertical space over your app until you hover or click to expand",
