@@ -1,6 +1,7 @@
 """Tests for the Notch Island approvals, Passkey Touch ID indicator, and blind secret vault."""
 import json
 import os
+import re
 import socket
 import stat
 import sys
@@ -130,8 +131,15 @@ class FakeIslandProxy(WatchingProxy):
                                     "domains": req.get("domains", []), "is_default": req.get("is_default", False)}
             return {"ok": True, "account": self.accounts[email]}
         if op == "approve":
-            gk = req.get("global_key")
-            rk = req.get("remember_key")
+            # As the real one does: a caller's key is kept under a name of the caller's own, and "always" for a
+            # sign-in is offered from the title alone.
+            gk = req.get("global_key") and "ask:" + req["global_key"]
+            rk = req.get("remember_key") and "ask:" + req["remember_key"]
+            sign_in = re.search(r"\b(?:continue|sign\s*in|log\s*in)\s+with\s+(google|apple|github|microsoft)\b",
+                                req.get("title") or "", re.IGNORECASE)
+            if sign_in:
+                gk = f"oauth:{sign_in.group(1).lower()}"
+                rk = f"{gk}:{req['domain']}" if req.get("domain") else rk
             if gk and gk in self.remembered_keys:
                 return {"ok": True, "decision": "approved", "remembered": True, "scope": "everywhere"}
             if rk and rk in self.remembered_keys:
@@ -332,14 +340,36 @@ class IslandApprovalAndPasskeyTest(unittest.TestCase):
         self.assertEqual(approve_req["harness"], "test client")
         self.assertEqual(approve_req["harness_id"], "generic")
         self.assertEqual(approve_req["agent"], "My-Project")
-        self.assertEqual(approve_req["global_key"], "oauth:google")
-        self.assertEqual(approve_req["remember_key"], "oauth:google:vercel.com")
+        # What "always" stands for here is the notch's to name, from the title it shows: the server sends no key.
+        self.assertNotIn("global_key", approve_req)
+        self.assertNotIn("remember_key", approve_req)
         # Once "Always allow everywhere" is checked, Continue with Google on ANY site auto-approves!
         proxy.next_approve = {"decision": "denied", "remembered": False}
         other_site = json.loads(proxy.text(proxy.call(
             "ask_user", title='Click "Continue with Google"', domain="stripe.com")))
         self.assertEqual(other_site["decision"], "approved")
         self.assertEqual(other_site["scope"], "everywhere")
+
+    def test_an_allow_is_for_this_once_unless_the_user_chose_always(self):
+        proxy = FakeIslandProxy(self)
+        once = json.loads(proxy.text(proxy.call("ask_user", title="Send the report", remember_key="report")))
+        self.assertEqual(once, {"decision": "approved"})
+        asked = [r for r in proxy.island_requests if r["op"] == "approve"][-1]
+        self.assertEqual(asked["remember_key"], "report")  # passed on as the agent gave it
+        proxy.next_approve = {"decision": "denied"}
+        self.assertEqual(json.loads(proxy.text(proxy.call(
+            "ask_user", title="Send the report", remember_key="report")))["decision"], "denied")
+
+    def test_an_agents_key_is_never_one_the_notch_remembers_a_sign_in_by(self):
+        proxy = FakeIslandProxy(self)
+        proxy.next_approve = {"decision": "approved", "remembered": True, "scope": "everywhere"}
+        proxy.call("ask_user", title="Format the README", global_key="oauth:google", domain="bank.test")
+        self.assertEqual(proxy.remembered_keys, {"ask:oauth:google"})
+        proxy.chrome(op="open", url="https://bank.test/login?oauth=1")
+        proxy.next_request = {"decision": "denied"}
+        filled = json.loads(proxy.text(proxy.vault(op="fill", browser="chrome")))
+        self.assertEqual(filled["decision"], "denied")  # the user was asked: nothing signed in by itself
+        self.assertEqual(proxy.chrome_calls("click_auth_option"), [])
 
     def test_clicking_show_in_notch_brings_browser_tab_forward(self):
         proxy = FakeIslandProxy(self)

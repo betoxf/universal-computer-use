@@ -473,8 +473,8 @@ WINDOW_TOOLS.extend([
      "description": "Ask at the notch without stealing focus or stopping your turn (e.g. \"Continue with "
                     "Google\" or creating an API key). `kind`: `approve` (default, Approve/Show/Deny), `passkey` "
                     "(with `browser`: presses the page's passkey button out of the user's sight and waits for their "
-                    "touch), `touch_id`, or `dialog`. Pass `browser` or `app`+`window` for Show; `remember_key` offers "
-                    "session remember.",
+                    "touch), `touch_id`, or `dialog`. Pass `browser` or `app`+`window` for Show. Allow is for this "
+                    "once; `remember_key` lets the user choose to always allow what you ask under it.",
      "inputSchema": {"type": "object", "required": ["title"], "properties": {
          "title": {"type": "string"}, "detail": {"type": "string"},
          "kind": {"enum": ["approve", "passkey", "touch_id", "dialog"]}, "active": {"type": "boolean"},
@@ -3795,22 +3795,15 @@ class Server:
             "touch_id": bool(arguments.get("touch_id") or kind == "touch_id"),
             "timeout_seconds": timeout,
         }
+        # Allow is for this once. A key lets the user choose "always" for what the agent asks under it, and the notch
+        # keeps it apart from what it remembers itself: for a title such as "Continue with Google" it offers "always"
+        # for that sign-in on its own, under a name no key passed here can stand for. Nothing remembered answers for a
+        # dialog.
         if arguments.get("remember_key") and not said:
             req["remember_key"] = str(arguments["remember_key"])
             req["remember_label"] = f"Always allow on {badge}"
-        global_key = None if said else arguments.get("global_key")  # nothing remembered answers for a dialog
-        if not global_key and not said:
-            # Automatically offer "Always allow everywhere" for OAuth sign-in prompts like "Continue with Google".
-            oauth_match = re.search(r"\b(?:continue|sign\s*in|log\s*in)\s+with\s+(google|apple|github|microsoft)\b",
-                                    f"{title} {detail}", re.IGNORECASE)
-            if oauth_match:
-                provider = oauth_match.group(1).lower()
-                global_key = f"oauth:{provider}"
-                if not req.get("remember_key") and domain:
-                    req["remember_key"] = f"oauth:{provider}:{domain}"
-                    req["remember_label"] = f"Always allow on {domain}"
-        if global_key:
-            req["global_key"] = str(global_key)
+        if arguments.get("global_key") and not said:
+            req["global_key"] = str(arguments["global_key"])
             req["global_label"] = "Always allow everywhere"
         reply = self.island.call(req, timeout=timeout + 15)
         decision = reply.get("decision") or "denied"

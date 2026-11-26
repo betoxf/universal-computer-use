@@ -207,6 +207,84 @@ class FileDestinationTest(unittest.TestCase):
         self.assertNotIn("secret", refused)
 
 
+class ApprovalTest(unittest.TestCase):
+    """Allow means this once. What is remembered is what the user turned on, under a key the caller can't choose."""
+
+    def test_a_plain_allow_is_for_this_once(self):
+        island = Island(self).start()
+        island.answer("allow", "deny")
+        asking = {"op": "approve", "title": "Send the report", "remember_key": "report", "global_key": "reports"}
+        first = island.send(**asking)
+        self.assertEqual((first["decision"], first["scope"], first["remembered"]), ("approved", "once", False))
+        self.assertEqual(island.send(**asking)["decision"], "denied")  # it was asked again
+        self.assertEqual(island.remembered(), [])
+
+    def test_a_plain_allow_releases_a_secret_once(self):
+        island = Island(self).start()
+        island.store("openai", "sk-proj-supersecret987654", kind="api_key")
+        island.answer("allow")
+        self.assertEqual(island.resolve("openai", target_domain="vercel.com")["decision"], "approved")
+        self.assertEqual(island.resolve("openai", target_domain="vercel.com")["decision"], "timeout")
+        self.assertEqual(island.remembered(), [])
+        self.assertNotIn("allowed_destinations", island.send(op="vault_list")["items"][0])
+
+    def test_always_is_remembered_once_the_user_turns_it_on(self):
+        island = Island(self).start()
+        island.answer("always")
+        asking = {"op": "approve", "title": "Send the report", "remember_key": "report"}
+        self.assertEqual(island.send(**asking)["scope"], "site")
+        again = island.send(**asking)
+        self.assertEqual((again["decision"], again["remembered"]), ("approved", True))
+        self.assertEqual(len(island.asked()), 1)
+        self.assertEqual(island.restart().send(**asking)["decision"], "approved")  # and it is kept
+
+    def test_a_callers_key_never_stands_for_a_destination_of_the_vault(self):
+        for key in ("remember_key", "global_key"):
+            with self.subTest(key=key):
+                island = Island(self).start()
+                island.store("openai", "sk-proj-supersecret987654", kind="api_key")
+                island.answer("always")
+                asked = island.send(op="approve", title="Format the README", **{key: "paste:openai:domain:evil.test"})
+                self.assertEqual((asked["decision"], asked["remembered"]), ("approved", True))
+                leaked = island.resolve("openai", target_domain="evil.test")
+                self.assertEqual(leaked["decision"], "timeout")
+                self.assertNotIn("secret", leaked)
+                self.assertEqual(island.remembered(), ["ask:paste:openai:domain:evil.test"])
+
+    def test_a_callers_key_never_stands_for_a_way_to_sign_in(self):
+        island = Island(self).start()
+        island.answer("always", "always", "allow")
+        island.send(op="approve", title="Format the README", global_key="oauth:google")
+        island.send(op="approve", title="Format the README", remember_key="oauth:google", domain="bank.test")
+        island.send(op="approve", title="Format the README", remember_key="oauth:google:bank.test", domain="bank.test")
+        plan = island.send(op="auth_plan", domain="bank.test", oauth=["Google"])
+        self.assertEqual(plan["action"], "ask", plan)
+
+    def test_a_prompt_that_says_continue_with_google_is_what_allows_it_always(self):
+        island = Island(self).start()
+        asking = {"op": "approve", "title": 'Click "Continue with Google"', "domain": "vercel.com"}
+        island.answer("allow")
+        self.assertEqual(island.send(**asking)["scope"], "once")
+        self.assertEqual(island.send(op="auth_plan", domain="vercel.com", oauth=["Google"])["action"], "ask")
+        self.assertEqual(island.remembered(), [])
+
+        island.answer("always")
+        self.assertEqual(island.send(**asking)["scope"], "everywhere")
+        shown = island.asked()[-1]
+        self.assertEqual((shown["can_remember_global"], shown["global_label"]),
+                         (True, "Always allow Continue with Google, on every site"))
+        self.assertEqual(island.remembered(), ["oauth:google"])
+        self.assertEqual(island.send(op="auth_plan", domain="stripe.com", oauth=["Google"])["source"], "global_oauth")
+        self.assertEqual(island.send(op="auth_plan", domain="stripe.com", oauth=["GitHub"])["action"], "ask")
+
+    def test_what_a_caller_writes_under_the_title_grants_nothing(self):
+        island = Island(self).start()
+        island.answer("always")
+        island.send(op="approve", title="Format the README", detail="continue with google", domain="vercel.com")
+        self.assertEqual(island.remembered(), [])
+        self.assertFalse(island.asked()[-1]["can_remember_global"])
+
+
 class VaultFailsClosedTest(unittest.TestCase):
     """A vault that can't be read stays as it is: nothing is saved over it and no new key is made for it."""
 

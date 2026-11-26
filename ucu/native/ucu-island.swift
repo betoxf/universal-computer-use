@@ -129,6 +129,15 @@ func slugify(_ text: String) -> String {
     return trimmed.isEmpty ? "secret-\(Int(Date().timeIntervalSince1970))" : String(trimmed.prefix(48))
 }
 
+// The provider a prompt asks to sign in with, when its title is one such as `Click "Continue with Google"`.
+func oauthProvider(inTitle title: String) -> String? {
+    let pattern = #"\b(?:continue|sign\s*in|log\s*in)\s+with\s+(google|apple|github|microsoft)\b"#
+    guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
+          let match = regex.firstMatch(in: title, range: NSRange(title.startIndex..., in: title)),
+          let found = Range(match.range(at: 1), in: title) else { return nil }
+    return title[found].lowercased()
+}
+
 func maskedPreview(_ secret: String, kind: String) -> String {
     if kind == "login" || secret.count <= 8 {
         return "••••••••"
@@ -1103,14 +1112,14 @@ final class PillButton: NSButton {
     }
 }
 
-// Compact toggle pill for single-line notch approval ("Always" ON by default, click to switch to "Once").
+// Compact toggle pill for single-line notch approval ("Once" by default, click to switch to "Always").
 final class ScopeTogglePill: NSButton {
     private let onLabel: String
     private let offLabel: String
     private var tracking: NSTrackingArea?
     private var hovered = false
 
-    init(onLabel: String, offLabel: String = "Once", on: Bool = true) {
+    init(onLabel: String, offLabel: String = "Once", on: Bool = false) {
         self.onLabel = onLabel
         self.offLabel = offLabel
         super.init(frame: .zero)
@@ -2330,7 +2339,7 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
     private var secretField: ClickableSecureField?
     private var rememberCheck: NSButton?
     private var globalRememberCheck: NSButton?
-    private var approvalAlwaysOn = true
+    private var approvalAlwaysOn = false  // Allow is for this once until the user turns the prompt's switch on
     private var approvalExpanded = false
     private var credentialExpanded = false
     private var credentialPinned = false
@@ -3045,7 +3054,7 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
         secretField = nil
         rememberCheck = nil
         globalRememberCheck = nil
-        approvalAlwaysOn = true
+        approvalAlwaysOn = false
         approvalExpanded = false
         credentialExpanded = false
         credentialPinned = false
@@ -4038,7 +4047,7 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
     }
 
     // 3. Ultra-Minimal Quick Approval Pill (like Touch ID!).
-    //    Collapsed: [G] provider logo on left  |  notch  |  [✓ Allow] [✕] on right (Always everywhere ON by default!)
+    //    Collapsed: [G] provider logo on left  |  notch  |  [✓ Allow] [✕] on right (Allow is for this once)
     //    Hovered on middle: drops a compact 38pt drawer below with [∞ Always] toggle, [👁 View], and site/harness context.
     private func renderApproval(_ request: InteractiveRequest, expanded: Bool = false) {
         let geo = NotchGeometry.detect()
@@ -4131,7 +4140,7 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
                 fill: .white, hover: NSColor(white: 0.90, alpha: 1.0), text: .black,
                 target: self, action: #selector(onApproveClicked)
             )
-            approveBtn.toolTip = approvalAlwaysOn ? "Allow (saves Always allow everywhere)" : "Allow once"
+            approveBtn.toolTip = "Allow (⌃⌥↵)"
             approveBtn.layer?.cornerRadius = 12
             approveBtn.frame = NSRect(x: rightWingStart, y: btnY, width: approveW, height: btnH)
             host.addSubview(approveBtn)
@@ -4213,7 +4222,7 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
             target: self,
             action: #selector(onApproveClicked)
         )
-        approveBtn.toolTip = approvalAlwaysOn ? "Allow (saves Always allow everywhere)" : "Allow once"
+        approveBtn.toolTip = "Allow (⌃⌥↵)"
         approveBtn.layer?.cornerRadius = 12
         approveBtn.frame = NSRect(x: rightWingStart, y: btnY, width: approveW, height: btnH)
         host.addSubview(approveBtn)
@@ -4994,16 +5003,35 @@ final class IslandDaemon {
                 let canShow = (req["can_show"] as? Bool) ?? false
                 let touchID = (req["touch_id"] as? Bool) ?? false
                 let icon = req["icon"] as? String ?? "hand.raised.fill"
-                let rememberKey = req["remember_key"] as? String
-                let globalKey = req["global_key"] as? String
-                if let globalKey, !globalKey.isEmpty, vault.isRemembered(globalKey) {
+                // What is remembered is kept under two kinds of name. One a caller asks for is the caller's own
+                // ("ask:..."), and never one the vault or sign-in reads. A lasting approval of a sign-in is offered
+                // only by a prompt whose own title asks for that sign-in, under a name made here from that title, so
+                // that what the user reads is what they allow.
+                let domain = normalizeHost(req["domain"] as? String)
+                let provider = oauthProvider(inTitle: title)
+                let signIn = provider.map { ["google": "Google", "apple": "Apple", "github": "GitHub",
+                                             "microsoft": "Microsoft"][$0] ?? $0 }.map { "Continue with \($0)" }
+                let askedSite = (req["remember_key"] as? String).flatMap { $0.isEmpty ? nil : "ask:" + $0 }
+                let askedGlobal = (req["global_key"] as? String).flatMap { $0.isEmpty ? nil : "ask:" + $0 }
+                var rememberKey = askedSite, globalKey = askedGlobal
+                var rememberLabel = req["remember_label"] as? String ?? "Always allow on \(badge)"
+                var globalLabel = req["global_label"] as? String ?? "Always allow everywhere"
+                if let provider, let signIn {
+                    globalKey = "oauth:\(provider)"
+                    globalLabel = "Always allow \(signIn), on every site"
+                    if let domain {
+                        rememberKey = "oauth:\(provider):\(domain)"
+                        rememberLabel = "Always allow \(signIn) on \(domain)"
+                    }
+                }
+                if let globalKey, vault.isRemembered(globalKey) {
                     DispatchQueue.main.async {
                         self.island.showToast(identity: identity, icon: "checkmark.circle.fill",
                                               text: title, duration: 2.2)
                     }
                     return ["ok": true, "decision": "approved", "remembered": true, "scope": "everywhere"]
                 }
-                if let rememberKey, !rememberKey.isEmpty, vault.isRemembered(rememberKey) {
+                if let rememberKey, vault.isRemembered(rememberKey) {
                     DispatchQueue.main.async {
                         self.island.showToast(identity: identity, icon: "checkmark.circle.fill",
                                               text: title, duration: 2.2)
@@ -5018,10 +5046,10 @@ final class IslandDaemon {
                             detail: detail,
                             badge: badge,
                             canShow: canShow,
-                            canRemember: rememberKey != nil && !rememberKey!.isEmpty,
-                            rememberLabel: req["remember_label"] as? String ?? "Always allow on \(badge)",
-                            canRememberGlobal: globalKey != nil && !globalKey!.isEmpty,
-                            globalLabel: req["global_label"] as? String ?? "Always allow everywhere",
+                            canRemember: rememberKey != nil,
+                            rememberLabel: rememberLabel,
+                            canRememberGlobal: globalKey != nil,
+                            globalLabel: globalLabel,
                             requireTouchID: touchID,
                             icon: icon
                         ),
@@ -5032,18 +5060,16 @@ final class IslandDaemon {
                 }
                 switch decision {
                 case .approved(let remembered, let global):
-                    if global, let globalKey, !globalKey.isEmpty {
+                    if global, let globalKey {
                         vault.rememberApproval(globalKey, persist: true)
-                    } else if remembered, let rememberKey, !rememberKey.isEmpty {
+                    } else if remembered, let rememberKey {
                         vault.rememberApproval(rememberKey, persist: true)
                     }
-                    // Automatically learn this site's preferred sign-in method (e.g. github.com -> oauth:google)!
-                    if let dom = req["domain"] as? String, !dom.isEmpty {
-                        let keyProbe = (globalKey ?? rememberKey ?? "").lowercased()
-                        if keyProbe.hasPrefix("oauth:") {
-                            let prov = String(keyProbe.dropFirst(6)).split(separator: ":").first.map(String.init)
-                            vault.setAuthPref(domain: dom, method: "oauth", provider: prov, account: req["account"] as? String)
-                        }
+                    // A site's way to sign in is learned from an approval the user made lasting (e.g. github.com ->
+                    // oauth:google), not from one Allow: from then on it is used there without asking.
+                    if remembered, let provider, let domain {
+                        vault.setAuthPref(domain: domain, method: "oauth", provider: provider,
+                                          account: req["account"] as? String)
                     }
                     return ["ok": true, "decision": "approved", "remembered": remembered,
                             "scope": global ? "everywhere" : (remembered ? "site" : "once")]
@@ -6325,7 +6351,7 @@ func renderPreview(to outputPath: String) -> Never {
         ("3e. A dialog of macOS's that only the user can answer", "It stays until the dialog is gone, then closes",
          .centered(d0.0, d0.1, d0.2), 126),
         ("4a. Quick Approval (Resting) — ONLY Google G logo on left, [✓ Allow] [✕] [⌄] on right",
-         "Ultra-minimal single-liner; Always allow everywhere is ON by default; click ⌄ to toggle options",
+         "Ultra-minimal single-liner; Allow is for this once; click ⌄ for Always and View",
          .asymmetric(54, s2.0, s2.1, s2.2), 126),
         ("4b. Quick Approval (Clicked ⌄) — Opens ∞ Always Everywhere + 👁 View Drawer",
          "Explicit click toggle (no accidental hover drops); toggle Always/Once or click View for frontmost tab",
