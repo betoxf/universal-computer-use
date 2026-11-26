@@ -394,9 +394,8 @@ class WatchTest(unittest.TestCase):
 
     def test_missing_window_or_input_confirmation_never_allows_a_global_step(self):
         proxy = WatchingProxy(self)
-        for name in ("No Top", "No Loan"):
-            reply = proxy.call("act", app=name, front=True, user_requested=True, steps=[{"do": "click", "xy": [5, 5]}])
-            self.assertIn("Couldn't verify", proxy.text(reply))
+        reply = proxy.call("act", app="No Loan", front=True, user_requested=True, steps=[{"do": "click", "xy": [5, 5]}])
+        self.assertIn("Couldn't verify", proxy.text(reply))
         self.assertEqual(proxy.batched(), [])
         (Path(proxy.home.name) / "no-input-state").touch()
         reply = proxy.call("focus_window", app="Canvas", title="Window", activate=True, user_requested=True)
@@ -496,6 +495,37 @@ class WatchTest(unittest.TestCase):
         self.assertIn("Another window is over that place in Covered App", proxy.text(reply))
         self.assertEqual(proxy.batched(), [])
         self.assertTrue(proxy.commands("giveBack"))
+
+    def test_makes_no_click_with_the_real_pointer_under_a_window_above_the_usual_level(self):
+        proxy = WatchingProxy(self)
+        proxy.look("Dialog App")
+        reply = proxy.call("act", app="Dialog App", front=True, user_requested=True,
+                           steps=[{"do": "click", "xy": [10, 20]}])
+        self.assertTrue(reply["result"]["isError"])
+        self.assertIn("Another window is over that place in Dialog App", proxy.text(reply))
+        self.assertEqual(proxy.batched(), [])
+        places = [command for command in proxy.commands("front") if isinstance(command["at"], list)]
+        self.assertEqual([(command["at"], command["for"]) for command in places], [([110, 220], 1)])
+        self.assertTrue(proxy.commands("giveBack"))
+
+    def test_makes_no_step_with_the_real_pointer_when_the_helper_says_nothing_of_its_place(self):
+        proxy = WatchingProxy(self)
+        proxy.look("Silent App")
+        reply = proxy.call("act", app="Silent App", front=True, user_requested=True,
+                           steps=[{"do": "click", "xy": [10, 20]}])
+        self.assertTrue(reply["result"]["isError"])
+        self.assertIn("couldn't check that a click at that place in Silent App reaches its window", proxy.text(reply))
+        self.assertEqual(proxy.batched(), [])
+        self.assertTrue(proxy.commands("giveBack"))
+
+    def test_makes_no_step_with_the_real_pointer_in_a_window_that_has_no_number(self):
+        proxy = WatchingProxy(self)
+        proxy.look("Numberless App")
+        reply = proxy.call("act", app="Numberless App", front=True, user_requested=True,
+                           steps=[{"do": "click", "xy": [10, 20]}])
+        self.assertTrue(reply["result"]["isError"])
+        self.assertIn("Can't verify which window to bring forward", proxy.text(reply))
+        self.assertEqual(proxy.batched(), [])
 
     def test_works_with_the_user_in_a_window_they_are_in_already(self):
         proxy = WatchingProxy(self)

@@ -211,7 +211,12 @@ FRONT_DWELL = 0.25    # seconds an app stays in front after the last step, which
 POINTER_MISSED = ("The pointer didn't get to that place, so the step was not made: the user may be moving it. Try "
                   "again in a moment.")
 COVERED = ("Another window is over that place in {}, so the step was not made: it would have landed in that one. "
-           "`look` with screenshot shows the window as it is.")
+           "It can be another app's or the system's, such as a dialog that asks the user something, and then a "
+           "`look` at this window shows nothing of it.")
+PLACE_UNSEEN = ("ucu couldn't check that a click at that place in {} reaches its window, so the step was not made: "
+                "the real pointer acts on whatever is on top there. Try once more. If it is refused again, the "
+                "ucu-window on this Mac is from before it could say, and `ucu install` builds one that can. A step "
+                "that needs no pointer, without `front`, still works.")
 BORROWED_NOTE = ("{} was in front for the steps that can't be made behind, and the user's app is back in front "
                  "now.")
 TOOK_OVER_NOTE = "The user took over {} during your steps, so it stays where they have it."
@@ -5591,19 +5596,29 @@ class Server:
             self.windows.note(TOOK_OVER_NOTE.format(app))
 
     def still_front(self, app, at=None, number=None):
-        """Verify the borrowed window still has focus and a pointer step would reach that exact window."""
-        asked = {"front": True, **({"at": [round(at[0]), round(at[1])]} if at else {})}
+        """Verify that the borrowed window still has focus and that a step with the real pointer reaches it. The pointer
+        acts on whatever window is on top at its place: any app's, at any level, a dialog of the system's as well as a
+        window of the usual kind. So a step at a place is made only when ucu-window says that a click there reaches the
+        window it is for: `number` is the window server's number for that one. Without that answer, or without a number
+        to hold it against, the step isn't made either: nothing then says where it would land."""
+        asked = {"front": True}
+        if at:
+            asked["at"] = [round(at[0]), round(at[1])]
+        if at and number is not None:
+            asked["for"] = number
         reply = self.windows.ask(asked, 5) or {}
         front = reply.get("front")
         if reply.get("typed"):
             raise ToolError(USER_TYPED.format(app))
         if reply.get("interrupted"):
             raise ToolError("The user resumed working. Stopped before the next step.")
-        if not front or reply.get("held") is not True or (at and (not number or "top" not in reply)):
+        if not front or reply.get("held") is not True:
             raise ToolError("Couldn't verify the foreground window. Stopped before the next step.")
         if app_key(front) != app_key(app) and not self.same_app(front, app):
             raise ToolError(LEFT_FRONT.format(front, app))
-        if at and reply["top"] != number:
+        if at and (number is None or not isinstance(reply.get("reaches"), bool)):
+            raise ToolError(PLACE_UNSEEN.format(app))
+        if at and not reply["reaches"]:
             raise ToolError(COVERED.format(app))
 
     @staticmethod
