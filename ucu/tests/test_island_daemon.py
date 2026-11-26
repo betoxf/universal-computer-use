@@ -158,6 +158,16 @@ class DaemonTest(unittest.TestCase):
         self.assertEqual(island.restart().send(op="vault_list")["items"][0]["id"], "github")  # it was saved
 
 
+    def test_what_needs_no_prompt_goes_to_whoever_names_the_place(self):
+        # The daemon knows its caller's user and not which program it is, so this is as far as it protects a secret
+        # from another program of the user's: the README says so.
+        island = Island(self).start()
+        island.store("openai", "sk-proj-supersecret987654", kind="api_key", domains=["platform.openai.com"])
+        bound = island.resolve("openai", target_domain="platform.openai.com")
+        self.assertEqual((bound["decision"], bound["secret"]), ("approved", "sk-proj-supersecret987654"))
+        self.assertEqual(island.asked(), [])
+        self.assertEqual(island.resolve("openai", target_domain="vercel.com")["decision"], "timeout")
+
     def test_says_while_a_prompt_waits_for_the_users_answer(self):
         island = Island(self).start()
         self.assertIs(island.send(op="asking")["asking"], False)

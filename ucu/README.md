@@ -165,6 +165,8 @@ Changes apply at the next call, with no restart. Names match regardless of case,
 `com.apple.mail` works too. The list is in `~/Library/Application Support/ucu/policy.json`. If that file is missing or
 broken, no app is used, so a denied app can't slip through.
 
+UCU's own notch app, `ucu-island`, is never one of them, whatever the list says: its prompts are yours to answer.
+
 The first use of each app by a chat, and every refusal, goes to `~/Library/Logs/ucu/approve.log`:
 
 ```
@@ -197,7 +199,8 @@ The first use of each app by a chat, and every refusal, goes to `~/Library/Logs/
 - `safari {op, ...}` and `chrome {op, ...}`: work in Safari and Google Chrome in the agent's own tabs.
 - `ask_user {title, detail?, kind?, browser?, app?, window?, domain?, touch_id?, remember_key?}`: drops a non-activating
   black pill out of the MacBook notch so you can approve sensitive clicks (like "Continue with Google" or creating an API
-  key) without switching apps or stopping the agent's turn. With `kind: "passkey"` and `browser`, it signs in with your
+  key) without switching apps or stopping the agent's turn. Allow is for this once; with `remember_key` the prompt also
+  offers to always allow what the agent asks under that key. With `kind: "passkey"` and `browser`, it signs in with your
   passkey the way `vault` `fill` does: see "Passkey sign-in without the page" below.
 - `vault {op, ...}`: encrypted Keychain-backed credential and secret vault whose raw values never enter chat or process
   arguments. `list` returns metadata only; `fill` autofills saved logins autonomously on matching domains, in Safari
@@ -206,7 +209,8 @@ The first use of each app by a chat, and every refusal, goes to `~/Library/Logs/
   `capture` blindly captures a newly
   created API key from a page element (or intercepts a Copy button's clipboard write without touching your clipboard) or a
   native app and returns only its id and masked preview; `paste` injects a vault id into a browser field, native app field
-  (via `--stdin`), or local `.env` file. Known vault secrets are also scrubbed from `look` and browser `read` output.
+  (via `--stdin`), or local `.env` file, once you have allowed that destination for it. Known vault secrets are also
+  scrubbed from `look` and browser `read` output.
 
 ### Open a local document
 
@@ -636,7 +640,9 @@ Sensitive actions don't need to interrupt your window or put passwords and API k
   only the name as filled: an empty password field gives its placeholder as its value, which read as filled
   already. With that reading corrected, a third touch reported the name and the password as filled.
 - **Quick notch approvals:** for actions such as clicking `"Continue with Google"` or pasting a secret to a new target,
-  the notch expands quietly without stealing focus (`Approve` / `Show` / `Deny`, or `⌃⌥↵` / `⌃⌥⎋`).
+  the notch expands quietly without stealing focus (`Allow` / `View` / `Deny`, or `⌃⌥↵` / `⌃⌥⎋`). **Allow** is for
+  this once. To stop being asked, open the prompt's options (`⌄`) and switch **Allow once** to **Always**: for a
+  sign-in that is on every site, for a secret it is that secret at that destination.
 - **Remembered logins & blind API keys:** logins and captured secrets live in an AES-256-GCM encrypted vault
   (`~/Library/Application Support/ucu/vault.enc`) whose master key is kept in macOS Keychain. Saved logins fill
   autonomously on their matching domain (strictly refusing mismatched domains) with a brief notch toast; missing logins
@@ -649,6 +655,48 @@ Sensitive actions don't need to interrupt your window or put passwords and API k
 ./ucu island demo passkey   # preview passkey, approve, login, or toast live
 ~/.local/bin/ucu-island self-test   # checks how the island answers a run of agent steps, with nothing on screen
 ```
+
+#### What the vault protects, and what it doesn't
+
+While an agent works through UCU's tools, the vault holds to these:
+
+- The tools return an id and a masked preview. The server types the secret into the page, the app or the file, and
+  removes it from what `look` and the browser tools return, wherever it appears as it is.
+- A saved login is typed unasked only on the site, or in the app, it was saved for, and never on another site. One
+  that was saved for neither is asked about every time.
+- A secret that isn't a login goes unasked to the site or app it is bound to, such as the site a key was captured
+  on. Every other destination is asked about at the notch, a `.env` file included. That prompt is made from the vault
+  itself: it names the secret and shows where it goes, with a long path cut at its start so that the folder and file
+  name stay. A destination is remembered for one secret, and only when you answer **Always**.
+- The title of an `ask_user` prompt is the agent's wording, and a key the agent passes with it is kept apart from
+  what the vault and sign-in remember, so such a prompt never stands for one of those. Among approval prompts,
+  **Always** for a sign-in is offered only by one whose own title asks for it, such as `"Continue with Google"`. The
+  login form remembers a site's way to sign in too: one pick there, such as Google or a passkey, is used on that site
+  without asking from then on, unless you clear the form's **Remember** box first.
+- An agent can't answer its own prompt through UCU's tools. None reads or acts in `ucu-island`, presses the keys
+  that answer a prompt, or uses the real pointer while a prompt is waiting for you.
+- The vault, what UCU remembers and the daemon's socket are files of yours alone (mode `600`), and the daemon serves
+  only your user.
+- A vault file that can't be read is left as it is. `ucu-island` makes no new key for it and saves nothing over it,
+  and a call that reads or changes the vault says so. `vault.enc.bak` is the vault as it was before a secret was last
+  removed or replaced, so a secret you remove stays in that file until the next one is.
+
+It doesn't protect a secret from an agent that sets out to get it:
+
+- Through UCU's tools, a secret is as safe as the place it was typed into. A `.env` file holds it as plain text, and
+  a page can read its own fields: a script that returns a filled field in another form, such as reversed, gets it
+  past the removal.
+- With a shell, an agent is a program that runs as you. Such a program can read the vault's key with
+  `/usr/bin/security`, as `ucu-island` does, and open `vault.enc` with it.
+- Such a program can also ask the daemon the way UCU's server does. The daemon knows which user is asking, not which
+  program, so it gives any of them what it gives without asking: a saved login for the site that is named, a secret
+  at a site or app it is bound to, and a secret at a destination you answered **Always** for. It can save or replace
+  a secret and set a site's way to sign in as well, which nothing asks you about.
+
+`approvals.json` holds what you answered **Always** for and `auth-prefs.json` holds each site's way to sign in. Both
+are beside the vault. To make UCU forget them, quit the daemon with `pkill -x ucu-island` and delete the files: the
+next call starts the daemon again. A destination remembered inside a secret shows as `allowed_destinations` in
+`./ucu vault list`, and goes when you remove the secret and add it again.
 
 ### Several agents
 
@@ -702,9 +750,13 @@ Without a turn hook, UCU treats 2 minutes without a tool call as the end of the 
 ## Update
 
 UCU keeps itself up to date. As a chat starts, its server looks for new commits on the branch this clone follows, at most
-every 10 minutes and in the background. It fast-forwards the clone and rebuilds the engine or `ucu-window` when their
-code changed, and the next chat runs the new version. It leaves a clone with local changes or commits of its own alone,
-and undoes an update whose engine doesn't build. What it did is in `~/Library/Logs/ucu/update.log`.
+every 10 minutes and in the background. It fast-forwards the clone and rebuilds the engine, `ucu-window` or
+`ucu-island` when their code changed, and the next chat runs the new version. It leaves a clone with local changes or
+commits of its own alone, and undoes an update whose engine doesn't build. What it did is in
+`~/Library/Logs/ucu/update.log`.
+
+A `ucu-island` that is running keeps its old build until every chat that uses UCU has ended and it has been idle for
+five minutes. To run the new one at once, quit it with `pkill -x ucu-island`: the next call starts it again.
 
 Run `./ucu update` to update now. With `./ucu update --client codex`, UCU first checks that Codex uses this
 checkout. All clients that use the checkout share the update.
@@ -747,7 +799,9 @@ python3 -m unittest discover -s tests
 ```
 
 These run the real server and installer against a fake engine in a temporary `HOME`, with fake `claude`, `swiftc` and
-`cargo`.
+`cargo`. `tests/test_island_daemon.py` runs the real `ucu-island`: it builds `native/ucu-island.swift` with
+`swiftc -D UCU_TESTING`, which makes a daemon that draws nothing, never becomes an app and takes your answers at the
+notch from a file, and gives it a vault, a key and a socket of its own. Without `swiftc` those tests are skipped.
 
 ## Credits
 
