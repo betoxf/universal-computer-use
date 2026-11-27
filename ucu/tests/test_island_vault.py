@@ -344,6 +344,17 @@ class IslandApprovalAndPasskeyTest(unittest.TestCase):
         proxy.wait_until(lambda: any(said.get("app") == "Calculator" for said in proxy.island_requests))
         self.assertEqual(self.page_states(proxy, "Calculator"), [])  # an app's own window is pictured as before
 
+    def test_a_yes_for_one_steps_dialogs_doesnt_reach_a_vault_step_after_it(self):
+        proxy = FakeIslandProxy(self)
+        proxy.safari(op="open", url="https://a.test/sign-in")
+        proxy.safari(op="click", selector="#go", dialogs="accept")
+        self.assertEqual(proxy.safari_calls("click")[-1]["answer"], {"accept": True})
+        before = len(proxy.safari_calls())
+        proxy.vault(op="fill", browser="safari")
+        later = [call for call in proxy.safari_calls()[before:] if call.get("calm")]
+        self.assertTrue(later)
+        self.assertEqual({json.dumps(call.get("answer")) for call in later}, {"null"})
+
     def test_tells_the_notch_where_the_chats_chrome_window_lies(self):
         proxy = FakeIslandProxy(self)
         proxy.chrome(op="open", url="https://a.test")

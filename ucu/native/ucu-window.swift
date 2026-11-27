@@ -1871,9 +1871,12 @@ final class Watcher {
     // itself, which can hold thousands of elements and things it calls dialogs, or another window of the app that is
     // a dialog and lies over this one.
     func dialog(over window: AXUIElement, of app: NSRunningApplication) -> AXUIElement? {
+        // A browser that holds a dialog is slow to answer, and this runs where a click on the Dock is heard too.
+        let until = Date() + 1.5
+        AXUIElementSetMessagingTimeout(window, 0.5)
         if let sheets: [AXUIElement] = attribute(window, "AXSheets"), let sheet = sheets.first { return sheet }
         var queue = [window], visited = 0
-        while visited < queue.count, visited < 400 {
+        while visited < queue.count, visited < 400, Date() < until {
             let element = queue[visited]
             visited += 1
             let role: String = attribute(element, kAXRoleAttribute) ?? ""

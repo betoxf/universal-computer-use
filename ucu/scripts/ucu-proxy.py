@@ -946,7 +946,6 @@ class BrowserWorkspace:
         self.coming = False  # the user asked for the window, and it is on its way to their screen
         self.known = None    # what told its tabs apart when the chat last looked, while it is shared
         self.answer = None   # what the step that is running says its page's confirms and prompts get: yes, or no
-        self.deaf = False    # the helper didn't answer when asked for a dialog: one from before it knew the question
         self.raised = []     # the dialogs the chat's pages raised and got answers to, which the agent hasn't heard of
         self.lock = threading.Lock()
 
@@ -997,12 +996,14 @@ class BrowserWorkspace:
         except RuntimeError:
             return None
 
-    def dialog_over(self, number, **more):
-        """What the helper says of a dialog over a window on the agent's desktop, and of a press on its button. A
-        helper from before it knew the question says nothing, and isn't asked again while a step waits."""
-        reply = self.server.windows.ask({"dialog": self.app, "window": number, **more}, 2)
-        self.deaf = reply is None
-        return reply or {}
+    NO_ANSWER = ("ucu-window didn't say {}: {} may be busy, so try `dialog` again. If it never answers, this Mac's "
+                 "ucu-window is older than this server: tell the user to run `ucu update`.")
+
+    def dialog_over(self, number, wait=2, **more):
+        """What the helper says of a dialog over a window on the agent's desktop, and of a press on its button, or
+        None when it didn't answer in time: a browser that holds a dialog is slow to say what it shows, and a
+        helper from before it knew the question never answers."""
+        return self.server.windows.ask({"dialog": self.app, "window": number, **more}, wait)
 
     def backend(self, request, timeout, secret):
         """Run a step in the page backend. A dialog over a window of the chat's own holds the step until someone
@@ -1011,15 +1012,17 @@ class BrowserWorkspace:
         argv = ["osascript", "-l", "JavaScript", str(BROWSER_BACKEND), "stdin" if secret else json.dumps(request)]
         process = subprocess.Popen(argv, stdin=subprocess.PIPE if secret else subprocess.DEVNULL,
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        given, until = (json.dumps(request) if secret else None), time.monotonic() + timeout
+        given, until, unheard = (json.dumps(request) if secret else None), time.monotonic() + timeout, 0
         while True:
             try:
                 out, err = process.communicate(given, timeout=max(0.05, min(until - time.monotonic(), DIALOG_LOOK)))
                 return subprocess.CompletedProcess(argv, process.returncode, out, err)
             except subprocess.TimeoutExpired:
                 given = None  # it was sent
-                number = None if self.deaf or time.monotonic() >= until else self.out_of_sight(request)
-                found = self.dialog_over(number).get("dialog") if number else None
+                number = None if unheard >= 3 or time.monotonic() >= until else self.out_of_sight(request)
+                said = self.dialog_over(number) if number else {}
+                unheard += said is None  # after three looks without an answer, the step is left to its time
+                found = (said or {}).get("dialog")
                 if not found and time.monotonic() < until:
                     continue
                 process.kill()
@@ -1040,10 +1043,10 @@ class BrowserWorkspace:
     def dialog_step(self, arguments):
         """Say what dialog holds the chat's page, or press the button the agent names."""
         number = self.dialog_window(arguments)
-        found, answer = self.dialog_over(number).get("dialog"), arguments.get("answer")
-        if self.deaf:
-            raise RuntimeError("This Mac's ucu-window can't read a dialog: it is older than this server. Tell the "
-                               "user to run `ucu update`.")
+        said, answer = self.dialog_over(number, wait=6), arguments.get("answer")
+        if said is None:
+            raise RuntimeError(self.NO_ANSWER.format("whether a dialog is up", self.app))
+        found = said.get("dialog")
         if not found:
             result = {"dialog": None, "note": self.NO_DIALOG}
         elif answer is None:
@@ -1053,7 +1056,9 @@ class BrowserWorkspace:
                                + json.dumps(found.get("buttons") or [], ensure_ascii=False) + ".")
         else:
             text = arguments.get("text")
-            said = self.dialog_over(number, press=answer, **({"type": str(text)} if text is not None else {}))
+            said = self.dialog_over(number, wait=8, press=answer, **({"type": str(text)} if text is not None else {}))
+            if said is None:
+                raise RuntimeError(self.NO_ANSWER.format("whether the button was pressed", self.app))
             if not said.get("pressed"):
                 raise RuntimeError(f"The dialog's button {json.dumps(answer, ensure_ascii=False)} could not be "
                                    "pressed. `dialog` without `answer` says whether it is still up.")
@@ -1314,7 +1319,10 @@ class BrowserWorkspace:
         steps = arguments.get("steps")
         if steps is None:
             self.answer = self.answers(arguments)
-            return self.with_dialogs(self.run_one(arguments))
+            try:
+                return self.with_dialogs(self.run_one(arguments))
+            finally:
+                self.answer = None  # a yes holds for its step alone: not for a vault step or the turn's end
         if not isinstance(steps, list) or not steps or not all(isinstance(step, dict) for step in steps):
             raise RuntimeError("`steps` is a list of operations, each like a call of its own: {op, ...}.")
         shared = {key: value for key, value in arguments.items() if key not in ("steps", "op")}
@@ -1325,6 +1333,8 @@ class BrowserWorkspace:
                 content = self.with_dialogs(self.run_one({**shared, **step}))
             except (RuntimeError, ToolError) as error:
                 raise RuntimeError("\n".join([*said, f"Step {number} failed: {error}"])) from None
+            finally:
+                self.answer = None
             said += [f"{number} {step.get('op')}: {item['text']}" for item in content if item["type"] == "text"]
             pictures += [item for item in content if item["type"] != "text"]
         return [{"type": "text", "text": "\n".join(said)}, *pictures]
@@ -2020,6 +2030,12 @@ class SafariWorkspace(BrowserWorkspace):
                     self.come_back(page)
                 except RuntimeError:
                     self.pages.remove(page)
+            # The chat's tabs stay in the user's window, and their pages' dialogs are for the user from here on.
+            for page in [page for page in self.pages if not page.get("away") and not page.get("shown")]:
+                try:
+                    self.call({"op": "rest", "own": {**page, "shown": True}}, timeout=15)
+                except RuntimeError:
+                    pass
 
 
 class WindowWatcher:

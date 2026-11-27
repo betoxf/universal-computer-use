@@ -161,6 +161,15 @@ class PageDialogTest(unittest.TestCase):
         read = proxy.safari_calls("read")[-1]
         self.assertEqual((read.get("plain"), read.get("calm")), (True, None))
 
+    def test_takes_the_switch_out_of_its_tabs_when_the_turn_ends(self):
+        proxy = WatchingProxy(self)
+        proxy.safari(op="open", url="https://a.test")
+        mark = proxy.safari_calls("open_tab")[0]["mark"]
+        proxy.end_turn()
+        proxy.wait_until(lambda: proxy.safari_calls("rest"))
+        rest = proxy.safari_calls("rest")[-1]
+        self.assertEqual((rest.get("plain"), rest.get("calm"), rest["own"]["mark"]), (True, None, mark))
+
     def test_a_tab_of_the_users_is_left_as_it_is(self):
         proxy = WatchingProxy(self)
         proxy.safari(op="read", window_id=51, tab_index=1)
@@ -270,23 +279,31 @@ class PageSwitchTest(unittest.TestCase):
 
     HARNESS = """
 const IN = eval("(" + (%s) + ")"), OUT = eval("(" + (%s) + ")");
-const heard = [];
-const window = { alert: "the page's alert", confirm: "the page's confirm", prompt: "the page's prompt",
-  addEventListener: (type, listener, capture) => heard.push(["add", type, capture]),
+const heard = [], own = (name) => function () { return name + "(" + Array.from(arguments).join(",") + ")"; };
+const window = { alert: own("alert"), confirm: own("confirm"), prompt: own("prompt"),
+  addEventListener: (type, listener, capture) => heard.push(["add", type, capture, listener]),
   removeEventListener: (type, listener, capture) => heard.push(["remove", type, capture]) };
-this.window = window; this.sessionStorage = { getItem: () => "mark-1" };
+this.window = window; this.sessionStorage = { getItem: () => "mark-1" }; this.document = { visibilityState: "hidden" };
+const stopped = () => { let was = false; heard[0][3]({ stopImmediatePropagation: () => { was = true; } }); return was; };
 const said = {};
-said.another = IN({ key: "k", storage: "s", mark: "another", set: true, answer: null });
-said.untouched = window.alert;
-said.first = IN({ key: "k", storage: "s", mark: "mark-1", set: true, answer: null });
+said.another = IN({ key: "k", storage: "s", mark: "another", answer: null });
+said.untouched = window.alert("x");
+said.first = IN({ key: "k", storage: "s", mark: "mark-1", answer: null });
 said.unanswered = [window.alert("hi"), window.confirm("sure?"), window.prompt("name?", "kept")];
-said.raised = IN({ key: "k", storage: "s", mark: "mark-1", set: true, answer: { accept: true, text: "typed" } });
+said.raised = IN({ key: "k", storage: "s", mark: "mark-1", answer: { accept: true, text: "typed" } });
 said.accepted = [window.confirm("again?"), window.prompt("name?", "kept")];
-said.kept = IN({ key: "k", storage: "s", mark: "mark-1", set: true, answer: { accept: true } });
+said.kept = IN({ key: "k", storage: "s", mark: "mark-1", answer: { accept: true } });
 said.default = window.prompt("name?", "kept");
+said.next = IN({ key: "k", storage: "s", mark: "mark-1", answer: null });
+said.cleared = window.confirm("later?");
+said.leaves = stopped();
+document.visibilityState = "visible";  // the user went to the tab: it is in their own window
+said.theirs = [window.alert("hi"), window.confirm("sure?"), window.prompt("name?", "kept"), stopped()];
+said.away = IN({ key: "k", storage: "s", mark: null, answer: null });  // in a window of the chat's own it is in sight too
+said.own = [window.confirm("sure?"), stopped()];
 said.left = OUT({ key: "k" });
-said.restored = [window.alert, window.confirm, window.prompt];
-said.heard = heard;
+said.restored = [window.alert("x"), window.confirm("y"), window.prompt("z")];
+said.heard = heard.map((entry) => entry.slice(0, 3));
 JSON.stringify(said);
 """
 
@@ -302,15 +319,18 @@ JSON.stringify(said);
         done = subprocess.run(["/usr/bin/osascript", "-l", "JavaScript", "-e", script], capture_output=True, text=True)
         self.assertEqual(done.returncode, 0, done.stderr)
         said = json.loads(done.stdout)
-        self.assertEqual((said["another"], said["untouched"]), (None, "the page's alert"))  # not the chat's tab
+        self.assertEqual((said["another"], said["untouched"]), (None, "alert(x)"))  # not the chat's tab
         self.assertEqual(said["first"], [])
         self.assertEqual(said["unanswered"], [None, False, None])  # an alert returns; a confirm and a prompt get no
         self.assertEqual(said["raised"], [{"kind": "alert", "text": "hi"},
                                           {"kind": "confirm", "text": "sure?", "answered": False},
                                           {"kind": "prompt", "text": "name?", "answered": None}])
         self.assertEqual((said["accepted"], said["default"]), ([True, "typed"], "kept"))
-        self.assertEqual(said["left"], [{"kind": "prompt", "text": "name?", "answered": "kept"}])
-        self.assertEqual(said["restored"], ["the page's alert", "the page's confirm", "the page's prompt"])
+        self.assertEqual((said["cleared"], said["leaves"]), (False, True))  # a yes holds for its step alone
+        # In the tab the user's window shows, the page asks them, and warns them about leaving, as ever.
+        self.assertEqual(said["theirs"], ["alert(hi)", "confirm(sure?)", "prompt(name?,kept)", False])
+        self.assertEqual(said["own"], [False, True])
+        self.assertEqual(said["restored"], ["alert(x)", "confirm(y)", "prompt(z)"])
         self.assertEqual(said["heard"], [["add", "beforeunload", True], ["remove", "beforeunload", True]])
 
 

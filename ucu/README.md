@@ -374,9 +374,10 @@ opens out of everyone's sight and holds the page until someone goes to that tab.
 leave this page?" comes up over the window when the agent goes on to another page. In its own tab the agent gets
 neither. An alert returns at once. A confirm or a prompt is cancelled, unless the agent said for that step to accept
 it, with `dialogs: "accept"`. The agent is told what the page asked and what it got, as the page's text and not as an
-instruction. The page's warning about leaving is switched off, so the agent can go to another page or close the tab. A
-tab you are looking at keeps its dialogs, since those ask you. This covers what a page raises once the agent has
-taken a step in it, in Safari and Chrome.
+instruction. The page's warning about leaving is switched off, so the agent can go to another page or close the tab.
+An "accept" holds for its step alone. Wherever you can see the page, its dialogs are yours as ever: in the tab your
+window shows, in a page the agent showed you, and in every tab that stays with you once the agent's turn ends. This
+covers what a page raises once the agent has taken a step in it, in Safari and Chrome.
 
 A dialog that a page raises as it loads still comes up, and so does a prompt of the browser itself, such as one for
 the camera. Over a window the agent has on its private desktop, its step ends within about two seconds with what the

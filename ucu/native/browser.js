@@ -182,21 +182,25 @@ function tabUrls(win) {
 // chat's own page the page's dialogs answer at once: an alert returns, and a confirm or a prompt gets what the agent
 // said for the step that raises it, which is no unless it said yes. What the page asked is kept for the reply. The
 // page's warning about leaving is stopped before its own handlers hear of it: in Safari 27.2 a capturing listener
-// does that whether it or the page's handler was set first. A page the user is looking at keeps its dialogs, and
-// gets them back when it comes to them.
+// does that whether it or the page's handler was set first. A page the user is looking at keeps its dialogs: one
+// that is shown to them gets them back, a tab among theirs raises them as ever whenever it is the tab its window
+// shows, and when the turn ends the switch comes out of every tab that stays with them. An answer holds for its
+// step alone.
 const CALM = MARK + "-calm";
 const CALM_IN = "function(a){var w=window,s=w[a.key];"
   + "if(a.mark){var m=null;try{m=sessionStorage.getItem(a.storage)}catch(e){}if(m!==a.mark)return null}"
-  + "if(!s){s=w[a.key]={seen:[],answer:null,alert:w.alert,confirm:w.confirm,prompt:w.prompt,"
-  + "leave:function(e){e.stopImmediatePropagation()}};w.addEventListener(\"beforeunload\",s.leave,true);"
+  + "if(!s){s=w[a.key]={seen:[],answer:null,alert:w.alert,confirm:w.confirm,prompt:w.prompt};"
+  + "var theirs=function(){return s.tab&&document.visibilityState===\"visible\"};"
+  + "s.leave=function(e){if(!theirs())e.stopImmediatePropagation()};"
+  + "w.addEventListener(\"beforeunload\",s.leave,true);"
   + "var cut=function(m){return String(m===undefined?\"\":m).slice(0,300)};"
-  + "w.alert=function(m){s.seen.push({kind:\"alert\",text:cut(m)})};"
-  + "w.confirm=function(m){var yes=!!(s.answer&&s.answer.accept);"
+  + "w.alert=function(m){if(theirs())return s.alert.apply(w,arguments);s.seen.push({kind:\"alert\",text:cut(m)})};"
+  + "w.confirm=function(m){if(theirs())return s.confirm.apply(w,arguments);var yes=!!(s.answer&&s.answer.accept);"
   + "s.seen.push({kind:\"confirm\",text:cut(m),answered:yes});return yes};"
-  + "w.prompt=function(m,d){var v=s.answer&&s.answer.accept"
+  + "w.prompt=function(m,d){if(theirs())return s.prompt.apply(w,arguments);var v=s.answer&&s.answer.accept"
   + "?(s.answer.text!=null?String(s.answer.text):(d==null?\"\":String(d))):null;"
   + "s.seen.push({kind:\"prompt\",text:cut(m),answered:v});return v}}"
-  + "if(a.set)s.answer=a.answer;return s.seen.splice(0)}";
+  + "s.tab=!!a.mark;s.answer=a.answer;return s.seen.splice(0)}";
 const CALM_OUT = "function(a){var w=window,s=w[a.key];if(!s)return [];"
   + "w.removeEventListener(\"beforeunload\",s.leave,true);w.alert=s.alert;w.confirm=s.confirm;w.prompt=s.prompt;"
   + "delete w[a.key];return s.seen}";
@@ -208,7 +212,7 @@ function calm(request, before) {
   try {
     const { tab } = tabOf(request);
     if (request.plain) return page(tab, CALM_OUT, { key: CALM }) || [];
-    return page(tab, CALM_IN, { key: CALM, storage: MARK, mark: request.own ? request.own.mark : null, set: before,
+    return page(tab, CALM_IN, { key: CALM, storage: MARK, mark: request.own ? request.own.mark : null,
       answer: before ? request.answer || null : null }) || [];
   } catch (e) {
     return [];  // no tab yet, one the step closed, or a page that runs no script
@@ -551,6 +555,11 @@ const OPS = {
     tab.url = req.url;
     const done = req.wait === false ? null : loaded(tab, previous === req.url ? null : previous, req.timeout_seconds);
     return arrived(win, tab, req.tab_index, done);
+  },
+
+  // Nothing but what every step does to a page the user has: with `plain`, the switch comes out of it.
+  rest() {
+    return { rested: true };
   },
 
   // The agent's window outlives its last tab: making another shows for a moment, and brings Chrome forward.
