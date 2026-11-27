@@ -1199,6 +1199,10 @@ final class Watcher {
         if let name = command["touch"] as? String, let id = command["id"] {
             beginTouch(name, number: command["window"] as? Int ?? 0, wait: command["wait"] as? Double ?? 8, id: id)
         }
+        if let name = command["dialog"] as? String, let id = command["id"] {
+            answerDialog(name, number: command["window"] as? Int ?? 0, press: command["press"] as? String,
+                         type: command["type"] as? String, id: id)
+        }
         if command["touchWatch"] != nil, let id = command["id"] {
             watchTouch(open: command["opens"] as? Double ?? 3, limit: command["limit"] as? Double ?? 90, id: id)
         }
@@ -1858,6 +1862,85 @@ final class Watcher {
         if let app = known[key(query)], !app.isTerminated { return app }
         known[key(query)] = matching(query)
         return known[key(query)]
+    }
+
+    // MARK: a dialog over a window the user can't see
+
+    // A page's dialog, or its browser's, that came up over a window the chat has out of the user's sight, where no
+    // one sees it. It is a sheet of the window, a part of the window that says it is a dialog, outside the page
+    // itself, which can hold thousands of elements and things it calls dialogs, or another window of the app that is
+    // a dialog and lies over this one.
+    func dialog(over window: AXUIElement, of app: NSRunningApplication) -> AXUIElement? {
+        if let sheets: [AXUIElement] = attribute(window, "AXSheets"), let sheet = sheets.first { return sheet }
+        var queue = [window], visited = 0
+        while visited < queue.count, visited < 400 {
+            let element = queue[visited]
+            visited += 1
+            let role: String = attribute(element, kAXRoleAttribute) ?? ""
+            if role == "AXWebArea" { continue }
+            if visited > 1, (attribute(element, kAXSubroleAttribute) as String?) == kAXDialogSubrole { return element }
+            queue += attribute(element, kAXChildrenAttribute) as [AXUIElement]? ?? []
+        }
+        guard let frame = Self.frame(of: window) else { return nil }
+        let others: [AXUIElement] = attribute(appElement(app.processIdentifier), kAXWindowsAttribute) ?? []
+        return others.first { other in
+            guard !CFEqual(other, window), let lies = Self.frame(of: other),
+                  [kAXDialogSubrole, kAXSystemDialogSubrole].contains(attribute(other, kAXSubroleAttribute) ?? "")
+            else { return false }
+            return frame.contains(CGPoint(x: lies.midX, y: lies.midY))
+        }
+    }
+
+    // What the dialog says, the buttons that answer it, and the field a prompt has for an answer.
+    func parts(of dialog: AXUIElement) -> (text: String, buttons: [(name: String, element: AXUIElement)],
+                                           field: AXUIElement?) {
+        let controls: Set<String> = [kAXCloseButtonSubrole, kAXMinimizeButtonSubrole, kAXZoomButtonSubrole,
+                                     kAXFullScreenButtonSubrole]
+        var texts = [String](), buttons = [(name: String, element: AXUIElement)](), field: AXUIElement?
+        var queue = [dialog], visited = 0
+        while visited < queue.count, visited < 150 {
+            let element = queue[visited]
+            visited += 1
+            let role: String = attribute(element, kAXRoleAttribute) ?? ""
+            if role == kAXStaticTextRole || role == kAXTextAreaRole {
+                if let value: String = attribute(element, kAXValueAttribute), !value.isEmpty, !texts.contains(value) {
+                    texts.append(value)
+                }
+            } else if role == kAXTextFieldRole {
+                field = field ?? element
+            } else if role == kAXButtonRole, let name: String = attribute(element, kAXTitleAttribute), !name.isEmpty,
+                      !controls.contains(attribute(element, kAXSubroleAttribute) ?? "") {
+                buttons.append((name, element))
+            }
+            queue += attribute(element, kAXChildrenAttribute) as [AXUIElement]? ?? []
+        }
+        return (String(texts.joined(separator: " ").prefix(400)), Array(buttons.prefix(6)), field)
+    }
+
+    // Says what dialog is over the window, and presses one of its buttons when asked to, after typing into its field.
+    // Only over a window on an agent's desktop: a dialog before the user is theirs to answer.
+    func answerDialog(_ query: String, number: Int, press: String?, type: String?, id: Any) {
+        guard let app = running(query), let window = window(of: app, numbered: number) else {
+            return emit(["id": id, "dialog": NSNull(), "state": "unknown"])
+        }
+        guard Self.isOnAgentDesktop(window) else { return emit(["id": id, "dialog": NSNull(), "state": "inSight"]) }
+        guard let dialog = dialog(over: window, of: app) else { return emit(["id": id, "dialog": NSNull()]) }
+        let found = parts(of: dialog)
+        var reply: [String: Any] = ["id": id, "dialog": ["text": found.text, "buttons": found.buttons.map(\.name),
+                                                         "field": found.field != nil]]
+        if let press {
+            if let type, let field = found.field {
+                AXUIElementSetAttributeValue(field, kAXValueAttribute as CFString, type as CFString)
+            }
+            let button = found.buttons.first { $0.name == press }
+            reply["pressed"] = button.map {
+                AXUIElementPerformAction($0.element, kAXPressAction as CFString) == .success
+            } ?? false
+            if reply["pressed"] as? Bool == true {
+                log("pressed \"\(press)\" in a dialog of \(app.localizedName ?? "?") over a window on the agent's desktop")
+            }
+        }
+        emit(reply)
     }
 
     // MARK: quiet launches

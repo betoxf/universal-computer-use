@@ -132,6 +132,15 @@ def answer(command):
             time.sleep(0.3)
         send({"id": command["id"], "state": "armed"})
         send({"event": "touch", "armed": True})
+    elif "dialog" in command:  # $HOME/dialog-up holds what a dialog over the chat's window says, until it is pressed
+        said = os.path.join(os.environ["HOME"], "dialog-up")
+        found = json.load(open(said)) if os.path.exists(said) else None
+        reply = {"id": command["id"], "dialog": found}
+        if found and "press" in command:
+            reply["pressed"] = command["press"] in found["buttons"]
+            if reply["pressed"]:
+                os.remove(said)
+        send(reply)
     elif "touchWatch" in command:
         plan = touch_plan()
         watched.append(command)

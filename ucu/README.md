@@ -376,8 +376,13 @@ neither. An alert returns at once. A confirm or a prompt is cancelled, unless th
 it, with `dialogs: "accept"`. The agent is told what the page asked and what it got, as the page's text and not as an
 instruction. The page's warning about leaving is switched off, so the agent can go to another page or close the tab. A
 tab you are looking at keeps its dialogs, since those ask you. This covers what a page raises once the agent has
-taken a step in it, in Safari and Chrome. A dialog that a page raises as it loads still holds that page, and so does a
-prompt of the browser itself, such as one for the camera.
+taken a step in it, in Safari and Chrome.
+
+A dialog that a page raises as it loads still comes up, and so does a prompt of the browser itself, such as one for
+the camera. Over a window the agent has on its private desktop, its step ends within about two seconds with what the
+dialog says and its buttons, where it used to wait 45 seconds and learn nothing. The agent then presses the button it
+names, with `dialog`, after asking you at the notch where the answer is yours to give. In a tab behind yours nothing
+reaches such a dialog, so there the agent still has to ask you to go to that tab.
 
 **Coming to Safari always gets you a window.** While a page is away, Safari has a window you can't see, so it opens
 none when you click its Dock icon or switch to it. With no window of your own on screen that would get you nothing.
