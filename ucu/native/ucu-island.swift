@@ -1832,6 +1832,35 @@ struct ActiveAgent {
     var action: String
     var cursorNorm: CGPoint?
     var updatedAt: Date
+    // What the chat's server says of a page in a browser: that no window shows it, with a line on where it is, or
+    // where the chat's own window lies when the window server's number for it isn't known.
+    var unpictured = false
+    var note = ""
+    var windowPlace: CGPoint? = nil
+
+    // A browser step says where the chat's page is. In no window of its own, nothing is pictured, least of all the
+    // user's own window in its place, and the number kept from before goes. A step that says nothing of it, in
+    // another app or from an older server, is pictured as it always was.
+    mutating func take(_ page: PageHint, namesApp: Bool) {
+        guard page.pictured != nil || namesApp else { return }
+        unpictured = page.pictured == false
+        windowPlace = page.pictured == true ? page.place : nil
+        if unpictured || windowPlace != nil { cgWindowId = nil }
+        note = page.note ?? ""
+    }
+
+    // Which window a picture of this agent's work is of. A picture taken of another one isn't shown for it.
+    var pictureTarget: String {
+        "\(app)|\(unpictured)|\(cgWindowId ?? 0)|\(windowPlace.map { "\($0.x),\($0.y)" } ?? "-")"
+    }
+}
+
+// Where a browser page of a chat's is, as its server says with the agent's state. `pictured` is nil when the server
+// says nothing of it: an older server, or a step in another app.
+struct PageHint {
+    var pictured: Bool? = nil
+    var note: String? = nil
+    var place: CGPoint? = nil
 }
 
 // The exact same rounded dart cursor that `ucu-window.swift` draws on screen, scaled for the notch pile.
@@ -2184,8 +2213,9 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
 
     func updateAgent(sessionId: String, pid: pid_t?, identity: AgentIdentity, active isActive: Bool,
                      app: String?, windowTitle: String?, cgWindowId: CGWindowID?, action: String?,
-                     cursorNorm: CGPoint?) {
+                     cursorNorm: CGPoint?, page: PageHint = PageHint()) {
         var moved = false  // the agent went on to something new
+        let namesApp = !(app ?? "").isEmpty
         if !isActive {
             activeAgents.removeAll { $0.sessionId == sessionId }
             lastWiggle[sessionId] = nil
@@ -2196,11 +2226,19 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
                 if hoveredAgentId == nil { stopHoverRefresh() }
             }
         } else if let idx = activeAgents.firstIndex(where: { $0.sessionId == sessionId }) {
+            let pictured = activeAgents[idx].pictureTarget
             activeAgents[idx].identity = identity
             if let pid { activeAgents[idx].pid = pid }
-            if let app, !app.isEmpty { activeAgents[idx].app = app }
+            if let app, !app.isEmpty {
+                // The window number kept is of the app the agent was in. In another app it names nothing of use.
+                if app != activeAgents[idx].app { activeAgents[idx].cgWindowId = nil }
+                activeAgents[idx].app = app
+            }
             if let windowTitle, !windowTitle.isEmpty { activeAgents[idx].windowTitle = windowTitle }
             if let cgWindowId, cgWindowId != 0 { activeAgents[idx].cgWindowId = cgWindowId }
+            activeAgents[idx].take(page, namesApp: namesApp)
+            // The picture kept is of the window the agent was in: it isn't shown for another, or for none.
+            if activeAgents[idx].pictureTarget != pictured { previewImages.removeValue(forKey: sessionId) }
             if let action, !action.isEmpty, action != activeAgents[idx].action {
                 activeAgents[idx].action = action
                 moved = true
@@ -2209,7 +2247,7 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
             activeAgents[idx].updatedAt = Date()
             prewarmCapture(for: sessionId)
         } else {
-            activeAgents.append(ActiveAgent(
+            var agent = ActiveAgent(
                 sessionId: sessionId,
                 pid: pid,
                 identity: identity,
@@ -2219,7 +2257,9 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
                 action: action ?? "Working…",
                 cursorNorm: cursorNorm,
                 updatedAt: Date()
-            ))
+            )
+            agent.take(page, namesApp: namesApp)
+            activeAgents.append(agent)
             prewarmCapture(for: sessionId)
         }
         syncGlobalMouseMonitor()
@@ -2503,16 +2543,25 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.capturingSessions.remove(sessionId)
-                guard let img else { return }
+                // The agent may have moved on meanwhile: a picture of where it was isn't shown as where it is.
+                guard let img, let now = self.activeAgents.first(where: { $0.sessionId == sessionId }),
+                      now.pictureTarget == agent.pictureTarget else { return }
+                let first = self.previewImages[sessionId] == nil
                 self.previewImages[sessionId] = img
                 if self.hoveredAgentId == sessionId {
-                    self.livePreviewImageView?.image = img
+                    // A box drawn without a picture holds the page's name in its place: it is drawn anew with it.
+                    if first { self.renderAgentHover(now) } else { self.livePreviewImageView?.image = img }
                 }
             }
         }
     }
 
+    // The window a picture of the agent's work is taken of. The chat's server names it where it can: by the window
+    // server's number, or by where the chat's own window lies, and then it is that window or none. Told that no
+    // window shows the agent's page, none is pictured. Only when the server says nothing is a window of the app
+    // looked for, by its title and then the one in front, which for a browser is the user's own.
     static func resolveCGWindowID(for agent: ActiveAgent) -> CGWindowID? {
+        if agent.unpictured { return nil }
         if let wid = agent.cgWindowId, wid != 0 { return wid }
         guard !agent.app.isEmpty else { return nil }
         let wantApp = agent.app.lowercased()
@@ -2524,6 +2573,13 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
                   let bounds = (info[kCGWindowBounds as String] as? NSDictionary).flatMap({ CGRect(dictionaryRepresentation: $0) }),
                   bounds.width > 120 && bounds.height > 80 else { return false }
             return owner == wantApp || owner.contains(wantApp) || wantApp.contains(owner)
+        }
+        if let place = agent.windowPlace {
+            return matches.first(where: { info in
+                guard let at = (info[kCGWindowBounds as String] as? NSDictionary)
+                    .flatMap({ CGRect(dictionaryRepresentation: $0) }) else { return false }
+                return abs(at.minX - place.x) < 4 && abs(at.minY - place.y) < 4
+            })?[kCGWindowNumber as String] as? CGWindowID
         }
         if !agent.windowTitle.isEmpty,
            let titled = matches.first(where: { ($0[kCGWindowName as String] as? String)?.localizedCaseInsensitiveContains(agent.windowTitle) == true }),
@@ -3028,12 +3084,21 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
             let ph = makeLabel(phTitle, size: 12, weight: .medium, color: NSColor(white: 1.0, alpha: 0.45))
             ph.alignment = .center
             ph.lineBreakMode = .byTruncatingTail
-            ph.frame = NSRect(x: 16, y: (previewH - 16) / 2, width: boxRect.width - 32, height: 16)
+            let lift: CGFloat = selected.note.isEmpty ? 0 : 10
+            ph.frame = NSRect(x: 16, y: (previewH - 16) / 2 + lift, width: boxRect.width - 32, height: 16)
             previewBox.addSubview(ph)
+            if !selected.note.isEmpty {  // where the page is, when no window of its own shows it
+                let place = makeLabel(selected.note, size: 11, weight: .regular, color: NSColor(white: 1.0, alpha: 0.32))
+                place.alignment = .center
+                place.lineBreakMode = .byTruncatingTail
+                place.frame = NSRect(x: 16, y: (previewH - 16) / 2 - 10, width: boxRect.width - 32, height: 15)
+                previewBox.addSubview(place)
+            }
         }
 
-        // Miniature colored dart cursor mapped cleanly into the aspect-fitted image rect
-        if let norm = selected.cursorNorm {
+        // Miniature colored dart cursor mapped cleanly into the aspect-fitted image rect. With no window pictured
+        // there is no place in it to point at.
+        if let norm = selected.cursorNorm, !selected.unpictured {
             let fitted: CGRect = {
                 guard let img = thumbnail, img.size.width > 0, img.size.height > 0 else { return previewBox.bounds }
                 let scale = min(boxRect.width / img.size.width, boxRect.height / img.size.height)
@@ -4101,6 +4166,10 @@ final class IslandDaemon {
                 let app = req["app"] as? String
                 let windowTitle = req["window_title"] as? String
                 let wid = (req["window_id"] as? Int).map(CGWindowID.init)
+                var page = PageHint(pictured: req["picture"] as? Bool, note: req["note"] as? String)
+                if let at = req["window_place"] as? [NSNumber], at.count == 2 {
+                    page.place = CGPoint(x: at[0].doubleValue, y: at[1].doubleValue)
+                }
                 let action = req["action"] as? String
                 var norm: CGPoint? = nil
                 if let pair = req["cursor_norm"] as? [Double], pair.count == 2 {
@@ -4109,7 +4178,8 @@ final class IslandDaemon {
                 DispatchQueue.main.async {
                     self.island.updateAgent(
                         sessionId: sessionId, pid: pid, identity: identity, active: isActive,
-                        app: app, windowTitle: windowTitle, cgWindowId: wid, action: action, cursorNorm: norm
+                        app: app, windowTitle: windowTitle, cgWindowId: wid, action: action, cursorNorm: norm,
+                        page: page
                     )
                 }
                 return ["ok": true]
@@ -5132,6 +5202,11 @@ func renderPreview(to outputPath: String) -> Never {
         return controller.populateCredential(in: host, request: req, queueExtra: 0, geo: fakeGeo, expanded: true)
     }
 
+    var tabAgent = demoAgents[2]
+    tabAgent.take(PageHint(pictured: false, note: "In a tab of your Safari window"), namesApp: true)
+    let p2 = makeCentered { host in
+        controller.populateAgentHover(in: host, agents: demoAgents, selected: tabAgent, thumbnail: nil, geo: fakeGeo)
+    }
     let cards: [(String, String, CardPlacement, CGFloat)] = [
         ("1. Active Agent Cursors Piled Tight on Left of Notch (occasional subtle alive wiggle)",
          "Tightly stacked colored dart cursors; move near or glide across to cycle screens",
@@ -5139,6 +5214,9 @@ func renderPreview(to outputPath: String) -> Never {
         ("2. Hover / Glide Preview — Symmetrical Under Notch, Bigger & Instant Pre-Warmed Live Screen",
          "Resting pile stays left-only; hovering expands symmetrically centered below notch with 120Hz proximity glide",
          .centered(p1.0, p1.1, p1.2), 404),
+        ("2a. Hover preview of a page that no window of its own shows",
+         "The box holds the page's name and where it is, never a picture of the user's own window",
+         .centered(p2.0, p2.1, p2.2), 404),
         ("3. Passkey / Touch ID Split — minimal with biometric radar pulse & rose rim sweep",
          "Only Touch ID on the left and \"Please touch the key\" on the right; auto-collapses on tap",
          .centered(s1.0, s1.1, s1.2), 126),

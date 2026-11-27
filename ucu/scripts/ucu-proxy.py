@@ -558,6 +558,7 @@ class IslandClient:
         self.lock = threading.Lock()
         self.may_have_secrets = None
         self.banners, self.sending = collections.deque(), threading.Lock()
+        self.states, self.telling = collections.deque(maxlen=64), threading.Lock()
 
     def _connect_and_send(self, payload, timeout):
         with socket.socket(socket.AF_UNIX) as link:
@@ -684,8 +685,10 @@ class IslandClient:
         threading.Thread(target=self.try_call, args=({"op": "toast", "text": text, "icon": icon}, 2.0, True),
                          daemon=True).start()
 
-    def publish_agent_state(self, active, app=None, window_title=None, window_id=None, action=None, cursor_norm=None):
-        """Update this chat's live cursor in the left-of-notch pile and hover mini-preview."""
+    def publish_agent_state(self, active, app=None, window_title=None, window_id=None, action=None, cursor_norm=None,
+                            page=None):
+        """Update this chat's live cursor in the left-of-notch pile and hover mini-preview. `page` is what a browser's
+        workspace says of where the chat's page is: the window to picture, or that there is none of its own."""
         if not ISLAND_SOCKET.exists() and not (active and ISLAND_HELPER.exists()):
             return
         payload = {"op": "agent_state", "session_id": str(os.getpid()), "pid": os.getpid(), "active": bool(active)}
@@ -699,7 +702,17 @@ class IslandClient:
             payload["action"] = str(action)[:80]
         if cursor_norm:
             payload["cursor_norm"] = [round(float(cursor_norm[0]), 3), round(float(cursor_norm[1]), 3)]
-        threading.Thread(target=self.try_call, args=(payload, 2.0, bool(active)), daemon=True).start()
+        payload.update(page or {})
+        self.states.append((payload, bool(active)))
+        threading.Thread(target=self.send_states, daemon=True).start()
+
+    def send_states(self):
+        """Send the agent's states in the order they were made. A step in a browser makes two, where its page was
+        before and where it is after, and the second must be the one the notch app is left with."""
+        with self.telling:
+            while self.states:
+                payload, start = self.states.popleft()
+                self.try_call(payload, 2.0, start)
 
 
 def valid_place(xy):
@@ -1329,6 +1342,20 @@ class BrowserWorkspace:
             self.coming = False
         self.server.windows.note(self.CAME_NOTE.format(self.app))
 
+    SHARED_PLACE, HIDDEN_PLACE = "In its {} window, on your screen", "In its {} window, which is hidden"
+
+    def preview(self):
+        """What the notch app is told of where the chat's page is, for the picture in its preview. Chrome's window
+        ids aren't the window server's, so the chat's window is named by where it was put on the agent's desktop,
+        and the notch app pictures the window it finds there or none. On the user's screen they may be on a tab of
+        their own in it, and a hidden window has no picture: then a line says where the page is instead."""
+        place = self.place or {}
+        if self.window is None:
+            return {"picture": False}
+        if self.shown and not self.shared and "x" in place and "y" in place:
+            return {"picture": True, "window_place": [place["x"], place["y"]]}
+        return {"picture": False, "note": (self.SHARED_PLACE if self.shared else self.HIDDEN_PLACE).format(self.app)}
+
     def take_back(self):
         """Take the window off the user's screen, out of sight again, where the chat works in it as before."""
         if not self.shared:
@@ -1428,6 +1455,8 @@ class SafariWorkspace(BrowserWorkspace):
                  "on your private desktop. Its window is on their screen now, in front, and theirs to use: your tab "
                  "is in it as before, and they may open tabs of their own beside it. Read your page again before "
                  "you go on.]")
+
+    TAB_PLACE = "In a tab of your {} window"
 
     SEEN_NOTE = ("[ucu: The user clicked your preview at the notch, so your tab is in front of them now, in their own "
                  "window. Keep working in it.]")
@@ -1756,6 +1785,17 @@ class SafariWorkspace(BrowserWorkspace):
             finally:
                 self.lock.release()
         self.server.windows.note(self.CAME_NOTE if came else self.JOINED_NOTE)
+
+    def preview(self):
+        """What the notch app is told of where the chat's page is, for the picture in its preview. A page that is
+        away is in a window of its own, which Safari's window id names to the window server. A tab among the user's
+        is in no window that shows it: a picture of that window would be of the tab they are on, so a line says
+        where the page is instead. With several pages it is the one the chat opened last."""
+        pages = list(self.pages)  # another thread may be closing one
+        page = dict(pages[-1]) if pages else {}
+        if page.get("away") and page.get("window_id") and "came" not in page and "wanted" not in page:
+            return {"picture": True, "window_id": page["window_id"]}
+        return {"picture": False, **({"note": self.TAB_PLACE.format(self.app)} if page else {})}
 
     def lend(self, page, seen):
         """Open the page of a tab that is away in a tab of the user's own window, in front, and say whether one was
@@ -2394,11 +2434,17 @@ class Server:
         if name == "act":
             return self.act(arguments)
         if name in self.browsers:
-            return self.browsers[name].run(arguments)
+            try:
+                return self.browsers[name].run(arguments)
+            finally:
+                self.report_page(name, arguments)
         if name == "ask_user":
             return self.notch_ask(arguments)
         if name == "vault":
-            return self.vault_op(arguments)
+            try:
+                return self.vault_op(arguments)
+            finally:
+                self.report_page(name, arguments)
         if name == "move_to_desktop":
             text, failed = self.move_to_desktop(str(arguments.get("app") or ""))
         else:
@@ -2426,6 +2472,20 @@ class Server:
             else:
                 out.append(item)
         return out
+
+    def browser_in(self, name, arguments):
+        """The browser tool a call works in, if any: the tool itself, or the one a vault step names."""
+        if name in self.browsers:
+            return name
+        named = (arguments.get("browser") or arguments.get("from") or arguments.get("to")) if name == "vault" else None
+        return named if named in self.browsers else None
+
+    def report_page(self, name, arguments):
+        """Tell the notch app where the chat's page is after a step in a browser, which may have moved it: `open`
+        makes it, `away` takes it to a window of its own, and it comes back from there."""
+        browser = self.browser_in(name, arguments)
+        if browser:
+            self.island.publish_agent_state(True, app=BROWSERS[browser][0], page=self.browsers[browser].preview())
 
     def report_activity(self, name, arguments):
         """Publish a concise 1-line live activity status to the left-of-notch cursor pile."""
@@ -2481,8 +2541,10 @@ class Server:
             action = f"Focusing {arguments.get('title') or app}"
         elif name == "move_to_desktop":
             action = f"Moving {app} to agent desktop"
+        browser = self.browser_in(name, arguments)
         if app or action:
-            self.island.publish_agent_state(True, app=app, window_title=title, window_id=wid, action=action)
+            self.island.publish_agent_state(True, app=app, window_title=title, window_id=wid, action=action,
+                                            page=self.browsers[browser].preview() if browser else None)
 
     def on_auth_prompt(self, message):
         """Mirror a system Touch ID or password dialog onto the notch's Touch ID banner while it is on screen."""

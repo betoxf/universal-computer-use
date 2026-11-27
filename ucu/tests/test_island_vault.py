@@ -310,6 +310,53 @@ class IslandApprovalAndPasskeyTest(unittest.TestCase):
         proxy.end_turn()
         proxy.wait_until(lambda: any(r.get("op") == "agent_state" and r.get("active") is False for r in proxy.island_requests))
 
+    def page_states(self, proxy, app):
+        """What the notch app was told of where the chat's page in a browser is, oldest first."""
+        return [said for said in proxy.island_requests
+                if said.get("op") == "agent_state" and said.get("app") == app and "picture" in said]
+
+    def test_tells_the_notch_which_window_shows_a_safari_page_and_when_none_does(self):
+        proxy = FakeIslandProxy(self)
+        proxy.safari(op="open", url="https://a.test")
+        # A tab among the user's: no window shows it, so none is pictured, and a line says where the page is.
+        proxy.wait_until(lambda: [said.get("note") for said in self.page_states(proxy, "Safari")][-1:]
+                         == ["In a tab of your Safari window"])
+        last = self.page_states(proxy, "Safari")[-1]
+        self.assertEqual((last["picture"], last.get("window_id"), last.get("window_place")), (False, None, None))
+        proxy.safari(op="away")  # the step moved the page, so its place is told again after it
+        proxy.wait_until(lambda: self.page_states(proxy, "Safari")[-1]["picture"] is True)
+        last = self.page_states(proxy, "Safari")[-1]
+        self.assertEqual((last.get("window_id"), last.get("note")), (900, None))  # its own window, by its number
+        proxy.report(came="notch", app="Safari", front=False, inSight=True)  # it joins the user's window as a tab
+        proxy.wait_until(lambda: proxy.safari_calls("show_tab"))
+        proxy.safari(op="read")
+        proxy.wait_until(lambda: self.page_states(proxy, "Safari")[-1]["picture"] is False)
+        self.assertEqual(self.page_states(proxy, "Safari")[-1].get("note"), "In a tab of your Safari window")
+
+    def test_tells_the_notch_of_the_page_for_a_vault_step_in_a_browser_and_of_nothing_for_another_app(self):
+        proxy = FakeIslandProxy(self)
+        proxy.safari(op="open", url="https://a.test/sign-in")
+        proxy.wait_until(lambda: self.page_states(proxy, "Safari"))
+        before = len(self.page_states(proxy, "Safari"))
+        proxy.vault(op="fill", browser="safari")
+        proxy.wait_until(lambda: len(self.page_states(proxy, "Safari")) >= before + 2)  # before the step and after
+        proxy.look("Calculator")
+        proxy.wait_until(lambda: any(said.get("app") == "Calculator" for said in proxy.island_requests))
+        self.assertEqual(self.page_states(proxy, "Calculator"), [])  # an app's own window is pictured as before
+
+    def test_tells_the_notch_where_the_chats_chrome_window_lies(self):
+        proxy = FakeIslandProxy(self)
+        proxy.chrome(op="open", url="https://a.test")
+        proxy.wait_until(lambda: self.page_states(proxy, "Google Chrome"))
+        # On the agent's desktop: the window is found where it was put, never by Chrome's own id for it.
+        proxy.wait_until(lambda: self.page_states(proxy, "Google Chrome")[-1]["picture"] is True)
+        last = self.page_states(proxy, "Google Chrome")[-1]
+        self.assertEqual((len(last["window_place"]), last.get("window_id"), last.get("note")), (2, None, None))
+        proxy.chrome(op="show")  # on the user's screen they may be on a tab of their own in it
+        proxy.wait_until(lambda: self.page_states(proxy, "Google Chrome")[-1]["picture"] is False)
+        self.assertEqual(self.page_states(proxy, "Google Chrome")[-1].get("note"),
+                         "In its Google Chrome window, on your screen")
+
     def test_surfaces_oauth_passkey_and_saved_login_hints_on_navigation(self):
         proxy = FakeIslandProxy(self)
         proxy.seed_vault("a-test", kind="login", domains=["a.test"], username="beto@a.test", secret="my-secret-pw")

@@ -436,7 +436,10 @@ Sensitive actions don't need to interrupt your window or put passwords and API k
   pile tightly onto the left side of the notch (right side untouched). The pile stays still while agents work, and a
   cursor stirs once in a while: a slow tilt or a small step, a few times a minute at most. Hover any cursor in the pile to peek at a compact
   live mini-preview of what that agent is currently seeing, where its cursor is, and what it's doing; click the preview
-  to jump to that app, or move away to collapse back into the notch.
+  to bring what the agent has of that app to you, or move away to collapse back into the notch. The picture is of the
+  agent's own window. For a browser that is the window its page is in on the agent's desktop. A Safari page in a tab
+  behind yours is in no window that shows it, so the preview gives the page's name and "In a tab of your Safari
+  window" in place of a picture, and never your own tab as the agent's.
 - **Passkey sign-in without the page:** when a page offers a passkey, `vault` `fill` moves the agent's Safari tab to
   its private desktop and presses the page's passkey button there, as a user would, so the Touch ID sheet opens where
   you don't see it. The notch then shows the Touch ID icon and the site, such as `"Sign in to example.com"`, and you
