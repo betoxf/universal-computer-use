@@ -16,6 +16,9 @@ them all, $HOME/user-closed-tab closes the chat's last one, and $HOME/page-left-
 that goes to another site: with "referrer" in the file it came from the chat's page, which proves the tab, and
 otherwise only the agent's word does. With $HOME/no-user-window the user has no Safari window, and with
 $HOME/tab-in-front the chat's tab is the one its window shows.
+
+$HOME/page-dialogs holds what a chat's own page raised and answered by itself, as a JSON list. The next step in such
+a page (one whose request has `calm`) reports it in its reply, once, as browser.js does.
 """
 import json
 import os
@@ -324,6 +327,10 @@ def main():
     except RuntimeError as error:
         reply = {"ok": False, "error": str(error)}
     json.dump(state, open(STATE, "w"))
+    raised = os.path.join(os.environ["HOME"], "page-dialogs")
+    if reply.get("ok") and request.get("calm") and request.get("op") != "close_tab" and os.path.exists(raised):
+        reply["dialogs"] = json.load(open(raised))
+        os.remove(raised)
     print(json.dumps(reply))
 
 

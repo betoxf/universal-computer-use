@@ -369,6 +369,16 @@ page. When the agent's page comes back, at `show` or when the turn ends, it come
 if that is still at its address. It comes into a new tab if you went on in yours, or if you are looking at yours and the
 agent's page has moved on, so that nothing changes under your eyes unless the agent shows it to you.
 
+**A page's dialogs don't stop the agent.** An agent's tab is behind yours, where a page's alert, confirm or prompt
+opens out of everyone's sight and holds the page until someone goes to that tab. Safari's "Are you sure you want to
+leave this page?" comes up over the window when the agent goes on to another page. In its own tab the agent gets
+neither. An alert returns at once. A confirm or a prompt is cancelled, unless the agent said for that step to accept
+it, with `dialogs: "accept"`. The agent is told what the page asked and what it got, as the page's text and not as an
+instruction. The page's warning about leaving is switched off, so the agent can go to another page or close the tab. A
+tab you are looking at keeps its dialogs, since those ask you. This covers what a page raises once the agent has
+taken a step in it, in Safari and Chrome. A dialog that a page raises as it loads still holds that page, and so does a
+prompt of the browser itself, such as one for the camera.
+
 **Coming to Safari always gets you a window.** While a page is away, Safari has a window you can't see, so it opens
 none when you click its Dock icon or switch to it. With no window of your own on screen that would get you nothing.
 UCU answers the click at once, also in the middle of a long step of the agent's:

@@ -68,8 +68,24 @@ function run(argv) {
       request.window_id = B.id(request.at.win);
       request.tab_index = request.at.index;
     }
+    const mine = request.calm || request.plain;
+    const earlier = mine ? calm(request, true) : [];  // what the page raised since the last step, by a timer say
     const reply = { ok: true, result: op(request) };
     if (request.at) reply.own = settle(request);
+    // After the step the switch goes into the page it loaded, and the reply says what the page raised. A step that
+    // closed the tab leaves another in its place, and a page that came to the user is theirs to be asked in.
+    if (reply.own) Object.assign(request, { window_id: reply.own.window_id, tab_index: reply.own.tab_index });
+    else if (request.tab_index === undefined && reply.result && reply.result.tab_index) {
+      Object.assign(request, { window_id: reply.result.window_id || request.window_id,
+        tab_index: reply.result.tab_index });
+    }
+    if (/^(adopt|show_tab|show_to_user)$/.test(request.op)) {
+      reply.dialogs = earlier.concat(calm({ ...request, plain: true }, false));
+    } else if (mine && !/^(close_tab|close_window|clear_window)$/.test(request.op)) {
+      reply.dialogs = earlier.concat(calm(request, false));
+    } else if (earlier.length) {
+      reply.dialogs = earlier;
+    }
     if (request.vigil) {  // whether the page is out of sight, where Safari gives it no frames and slow timers
       try { reply.asleep = js(tabOf(request).tab, "document.visibilityState") === "hidden"; } catch (e) { /* gone */ }
     }
@@ -160,6 +176,45 @@ function tabUrls(win) {
 
 // A value as it is written in script source: JSON, with the characters escaped that JSON leaves alone but that end a
 // line or a script there.
+// A chat's own page never stops at a dialog that nobody can answer. Its tab is behind the one the user is on, where
+// a page's alert, confirm or prompt opens out of everyone's sight and holds every script of the page, and where
+// Safari puts "Are you sure you want to leave this page?" over the window when the agent goes elsewhere. So in a
+// chat's own page the page's dialogs answer at once: an alert returns, and a confirm or a prompt gets what the agent
+// said for the step that raises it, which is no unless it said yes. What the page asked is kept for the reply. The
+// page's warning about leaving is stopped before its own handlers hear of it: in Safari 27.2 a capturing listener
+// does that whether it or the page's handler was set first. A page the user is looking at keeps its dialogs, and
+// gets them back when it comes to them.
+const CALM = MARK + "-calm";
+const CALM_IN = "function(a){var w=window,s=w[a.key];"
+  + "if(a.mark){var m=null;try{m=sessionStorage.getItem(a.storage)}catch(e){}if(m!==a.mark)return null}"
+  + "if(!s){s=w[a.key]={seen:[],answer:null,alert:w.alert,confirm:w.confirm,prompt:w.prompt,"
+  + "leave:function(e){e.stopImmediatePropagation()}};w.addEventListener(\"beforeunload\",s.leave,true);"
+  + "var cut=function(m){return String(m===undefined?\"\":m).slice(0,300)};"
+  + "w.alert=function(m){s.seen.push({kind:\"alert\",text:cut(m)})};"
+  + "w.confirm=function(m){var yes=!!(s.answer&&s.answer.accept);"
+  + "s.seen.push({kind:\"confirm\",text:cut(m),answered:yes});return yes};"
+  + "w.prompt=function(m,d){var v=s.answer&&s.answer.accept"
+  + "?(s.answer.text!=null?String(s.answer.text):(d==null?\"\":String(d))):null;"
+  + "s.seen.push({kind:\"prompt\",text:cut(m),answered:v});return v}}"
+  + "if(a.set)s.answer=a.answer;return s.seen.splice(0)}";
+const CALM_OUT = "function(a){var w=window,s=w[a.key];if(!s)return [];"
+  + "w.removeEventListener(\"beforeunload\",s.leave,true);w.alert=s.alert;w.confirm=s.confirm;w.prompt=s.prompt;"
+  + "delete w[a.key];return s.seen}";
+
+// Put the switch into the page a step works in, with the step's answer for the dialogs it raises, or take it out of
+// a page the user is looking at. Returns what the page raised since it was last asked. A tab among the user's gets
+// the switch only while it carries the chat's mark: an index means another tab once the user closes one before it.
+function calm(request, before) {
+  try {
+    const { tab } = tabOf(request);
+    if (request.plain) return page(tab, CALM_OUT, { key: CALM }) || [];
+    return page(tab, CALM_IN, { key: CALM, storage: MARK, mark: request.own ? request.own.mark : null, set: before,
+      answer: before ? request.answer || null : null }) || [];
+  } catch (e) {
+    return [];  // no tab yet, one the step closed, or a page that runs no script
+  }
+}
+
 const UNSAFE = { "<": "\\u003C", ">": "\\u003E", "/": "\\u002F", "\u2028": "\\u2028", "\u2029": "\\u2029" };
 function literal(value) {
   return JSON.stringify(value).replace(/[<>\/\u2028\u2029]/g, (char) => UNSAFE[char]);

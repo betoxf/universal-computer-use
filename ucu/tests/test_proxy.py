@@ -175,7 +175,7 @@ class ServerTest(unittest.TestCase):
 
     def test_keeps_tool_definitions_and_rules_small(self):
         tools = json.dumps(self.server.request("tools/list")["result"]["tools"])
-        self.assertLess(len(tools), 10000)  # two browser tools, notch approvals and blind vault
+        self.assertLess(len(tools), 10300)  # two browser tools, notch approvals, blind vault and a page's dialogs
 
     def test_shows_a_window_as_numbered_text(self):
         text = self.server.text(self.server.look())
