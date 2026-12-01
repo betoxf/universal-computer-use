@@ -1548,6 +1548,7 @@ final class Watcher {
         var choosing: (id: Any, until: Date, unlike: String?, after: Int?)?
         var says: String?  // what the sheet has to say to be the one asked for: the name on the row that was pressed
         var judged = false, cancelledAt = Date.distantPast, ending: String?, unfitSince: Date?
+        var notBefore = Date.distantPast  // until the user has had a moment to see what the notch asks
         init(app: NSRunningApplication, window: AXUIElement, number: Int) {
             (self.app, self.window, self.number) = (app, window, number)
         }
@@ -1561,6 +1562,13 @@ final class Watcher {
     // doesn't ask for. So each such key doubles the pause that is waited for, up to four seconds. The rest of what
     // their hands do stops for less, as none of it is lost. A touch on the sensor is none of these.
     static let touchQuiet = 0.8, touchBackOff = 4.0, touchIdle = 0.5, touchSettle = 1.0
+    // Before a list of accounts is put up nobody has been asked for anything yet, and a pause in a sentence is no
+    // pause meant for this: on 1 December 2026 three letters of the user's went into the login field in one. So
+    // the notch says first that a pause is waited for, and it has to be a longer one.
+    static let listQuiet = 1.5, listIdle = 0.8
+    // A user who was at work in the last few seconds sees the notch ask for a pause before any pause counts, so
+    // that the one that does is theirs to give. One who has been away gets no notice, and nothing waits for it.
+    static let listRecent = 5.0, listNotice = 1.2
     // What the user does is looked for a hundred times a second, so that a shortcut's key finds their app in front
     // again, and the sheet a third as often: it is the app that answers that.
     static let touchTick = 0.01, touchSheetTicks = 3
@@ -1610,7 +1618,9 @@ final class Watcher {
         if let sheet = children.first(where: { (attribute($0, kAXRoleAttribute) as String?) == kAXSheetRole }) {
             return (true, sheet)
         }
-        guard let frame = Self.frame(of: touch.window) else { return (false, nil) }
+        // Where accounts are chosen from a list first, only a sheet the app calls one counts: the list is a window
+        // that came since the press too, and in the moment before the app lists it, nothing tells it from a sheet.
+        guard !touch.choosesFirst, let frame = Self.frame(of: touch.window) else { return (false, nil) }
         let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
             as? [[String: Any]] ?? []
         let over = list.first { window in
@@ -1641,6 +1651,9 @@ final class Watcher {
                 return emit(["id": id, "state": "armed"])
             }
             (touch.asked, touch.pressBy, touch.toldWaiting, touch.since) = ((id, Date() + wait), nil, false, Date())
+            if Self.touchInput.contains(where: { Self.secondsSince($0) < Self.listRecent }) {
+                touch.notBefore = Date() + Self.listNotice
+            }
             return touchTick()
         }
         endTouch("replaced")
@@ -1655,6 +1668,9 @@ final class Watcher {
         touch.known = Self.windowNumbers(of: app.processIdentifier)
         touch.choosesFirst = choosing
         if choosing { _ = rowWords(for: app) }  // read now, while the user's app still has the front
+        if choosing, Self.touchInput.contains(where: { Self.secondsSince($0) < Self.listRecent }) {
+            touch.notBefore = Date() + Self.listNotice
+        }
         self.touch = touch
         touch.timer = Timer.scheduledTimer(withTimeInterval: Self.touchTick, repeats: true) { [self] _ in touchTick() }
         if let left = sheet(on: touch), left.open {  // an earlier call's, which nobody touched
@@ -1920,9 +1936,16 @@ final class Watcher {
         return contents(of: element).text
     }
 
+    // Each time the front was taken in a pause that wasn't one, the next pause has to be twice as long, whatever
+    // the user's hands did to end it: a hand that rests on the mouse between two moves pauses for half a second
+    // again and again, and on 1 December 2026 the front went to the browser and back twelve times within two
+    // seconds of the time before, which the user saw as their app losing its focus for a moment.
     func isPause(for touch: Touch) -> Bool {
-        let quiet = min(Self.touchBackOff, Self.touchQuiet * pow(2, Double(touch.mistaken)))
-        return Self.secondsSince(.keyDown) >= quiet && !Self.touchInput.contains { Self.secondsSince($0) < Self.touchIdle }
+        let choosing = touch.choosesFirst && !touch.sheet  // no sheet yet, so nobody is reaching for the sensor
+        let base = choosing ? Self.listQuiet : Self.touchQuiet, idle = choosing ? Self.listIdle : Self.touchIdle
+        let longer = pow(2, Double(touch.mistaken))
+        let quiet = min(Self.touchBackOff, base * longer), still = min(Self.touchBackOff, idle * longer)
+        return Self.secondsSince(.keyDown) >= quiet && !Self.touchInput.contains { Self.secondsSince($0) < still }
     }
 
     func raise(_ touch: Touch) {
@@ -2092,17 +2115,19 @@ final class Watcher {
                 touch.mistaken += 1
                 disarm(touch, why: "the user did something, and has their app back")
             } else if !isFront {
+                touch.mistaken += 1  // the user went to another app: that was no pause either
                 disarm(touch, why: "another app came forward")
             }
         } else if !touch.done, touch.ending == nil, touch.asked != nil || (touch.watch != nil && touch.sheet),
-                  lent == nil, isPause(for: touch) {
+                  lent == nil, Date() >= touch.notBefore, isPause(for: touch) {
             arm(touch)
         }
         if let asked = touch.asked, Date() >= asked.until, !(touch.armedAt != nil && !touch.cameForward) {
             return endTouch("busy")
         }
         // A user who is busy isn't interrupted, and hears why nothing happens: the notch asks them to pause.
-        if touch.asked != nil, touch.armedAt == nil, !touch.toldWaiting, -touch.since.timeIntervalSinceNow > Self.touchTell {
+        if touch.asked != nil, touch.armedAt == nil, !touch.toldWaiting,
+           touch.choosesFirst || -touch.since.timeIntervalSinceNow > Self.touchTell {
             touch.toldWaiting = true
             emit(["event": "touch", "waiting": true])
         }

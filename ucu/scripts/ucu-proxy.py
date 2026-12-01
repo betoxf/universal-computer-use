@@ -3291,18 +3291,23 @@ class Server:
         until, turn = time.monotonic() + limit, None
         typing, before, seen = wanted, None, None  # what goes into the field, what it held, the last list's window
         interrupted = mistaken = 0
+        prefer = None  # the field to press, when the one the page suggests brought no list
         self.touching = {"host": host, "limit": limit, "choosing": True}
         try:
             turn = self.front_turn()
             while interrupted < LIST_TRIES and mistaken < LIST_TRIES:
                 try:
-                    request = {"op": "login_field", **({} if typing is None else {"username": typing})}
+                    request = {"op": "login_field", **({} if typing is None else {"username": typing}),
+                               **({"prefer": prefer} if prefer else {})}
                     page, field = workspace.away_spot(request, arguments)
                 except RuntimeError:
                     return None  # a tab of the user's, or a page with no login field in sight
                 address = field.get("host") or host
                 before = (field.get("username_before") or "") if before is None else before
                 opened = self.open_account_list(workspace, page, field, until, seen)
+                if opened is None and prefer is None and field.get("field") == "username" and field.get("has_password"):
+                    prefer = "password"  # no list under the name: the password field is pressed instead, once
+                    continue
                 if opened is None:
                     return None
                 if opened == "interrupted":
@@ -3310,12 +3315,16 @@ class Server:
                     continue
                 seen = opened["window"]
                 accounts, leading = self.listed(opened["rows"])
-                # With a name in the field the list is of that name alone: the page's own, or the one typed for it.
-                name = wanted or ((field.get("username") or None) if field.get("has_username") else None)
+                # The account that is meant: the one the agent named, or the one whose name the page holds
+                # already, in its field or kept from the page before.
+                name = wanted or field.get("username") or None
                 rest = next((row for row in leading if row.get("to") == "rest"), None)
                 found = self.choose_account(accounts, name, address, False) if name else None
                 if rest and not found:  # the site has more accounts than are listed: all of them are read
                     grown = self.rest_of_accounts(workspace, opened, rest)
+                    if grown == "interrupted":
+                        interrupted += 1
+                        continue
                     if grown:
                         (accounts, leading), opened, rest = self.listed(grown["rows"]), grown, None
                 # Whether the list is all there is: it is where a row leads to all passwords and none to the rest.
@@ -3327,6 +3336,9 @@ class Server:
                         workspace.tab_op({"op": "login_field", "username": before}, arguments, mutating=True)
                     return self.accounts_reply(workspace, accounts, wanted, address, more)
                 outcome = self.fill_account(workspace, arguments, page, opened, chosen, host, until)
+                if outcome == "interrupted":
+                    interrupted += 1
+                    continue
                 if outcome is not None:
                     return outcome
                 mistaken += 1  # the sheet that came up wasn't this account's, and is gone: once more, by its name
@@ -3371,11 +3383,24 @@ class Server:
             return found
         return "interrupted" if found.get("state") in ("interrupted", "replaced") else None
 
+    def press_row(self, workspace, opened, row):
+        """Press a row of the list, in the list's own window. False when the list is gone: the user did something
+        just then, which gave their app the front back and took the list down."""
+        try:
+            self.point_click(workspace.app, row["at"], {"do": "click"}, f"w-{opened['window']}")
+        except ToolError as error:
+            if isinstance(error, Gone) or getattr(error, "code", None) == "WINDOW_NOT_FOUND":
+                return False
+            raise
+        return True
+
     def rest_of_accounts(self, workspace, opened, row):
         """Press the row that shows the rest of a site's accounts, and return the list once it has grown. A list
-        that doesn't grow is left as it was: whatever else that row opened, ucu-window cancels."""
+        that doesn't grow is left as it was: whatever else that row opened, ucu-window cancels. "interrupted" when
+        the user got in before the press."""
         before, _more = self.listed(opened["rows"])
-        self.point_click(workspace.app, row["at"], {"do": "click"}, f"w-{opened['window']}")
+        if not self.press_row(workspace, opened, row):
+            return "interrupted"
         grown = self.windows.ask({"choices": True, "wait": LIST_GROWS, "unlike": opened.get("reads")},
                                  LIST_GROWS + 3) or {}
         if grown.get("state") != "list" or grown.get("same"):
@@ -3416,15 +3441,16 @@ class Server:
         """Press an account's row, wait at the sheet the browser asks for the touch in, and say what the page holds
         afterwards. Whether it worked is read from the page, as a sheet that was cancelled closes like one that took
         the touch. None when the sheet that came up was not this account's, and was cancelled: the caller chooses
-        again."""
+        again. "interrupted" when the list was gone before its row could be pressed."""
         user, touching = chosen["user"], self.touching
         self.windows.send({"touchPick": user})  # the sheet that opens now is the one asked for, if it names this one
         touching.update(choosing=False, shown=None, account=user)
-        self.point_click(workspace.app, chosen["row"]["at"], {"do": "click"}, f"w-{opened['window']}")
+        if not self.press_row(workspace, opened, chosen["row"]):
+            touching.update(choosing=True)
+            return "interrupted"  # the user got in before the press, and the list is gone
         left = max(10, until - time.monotonic())
-        ended = self.windows.ask({"touchWatch": True, "opens": FILL_SHEET_OPENS, "limit": left, "says": user},
-                                 left + FILL_SHEET_OPENS + 10) or {}
-        state = ended.get("state")
+        ended = self.wait_at_fill_sheet(workspace, arguments, user, left)
+        state = {"ended": "none"}.get(ended.get("state"), ended.get("state"))
         if state in ("wrong", "password") or (state == "none" and touching.get("ended") in ("wrong", "password")):
             touching.update(choosing=True, ended=None)
             return None
@@ -3458,6 +3484,29 @@ class Server:
                 out["needs_next_step"] = True
             self.island.toast(f"Filled {user} · {host}", icon="person.badge.key.fill")
         return [{"type": "text", "text": json.dumps(out, ensure_ascii=False)}]
+
+    def wait_at_fill_sheet(self, workspace, arguments, user, left):
+        """Wait with ucu-window at the sheet a browser asks for the touch in, and return how that ended. A browser
+        that asks for none fills the password at once: the page is asked meanwhile, and once it has a password
+        and no sheet is up, the browser needn't keep the front for a sheet that isn't coming."""
+        asked, said = {"touchWatch": True, "opens": FILL_SHEET_OPENS, "limit": left, "says": user}, {}
+        waiter = threading.Thread(target=lambda: said.update(self.windows.ask(asked, left + FILL_SHEET_OPENS + 10) or {}),
+                                  daemon=True)
+        waiter.start()
+        until = time.monotonic() + FILL_SHEET_OPENS
+        while waiter.is_alive() and time.monotonic() < until and not self.touching.get("sheet"):
+            waiter.join(0.2)
+            if not waiter.is_alive() or self.touching.get("sheet"):
+                break
+            try:
+                held = workspace.tab_op({"op": "login_state"}, arguments, mutating=False)
+            except (RuntimeError, ToolError):
+                continue
+            if held.get("password_filled") and not self.touching.get("sheet"):
+                self.windows.send({"touchEnd": True})
+                break
+        waiter.join(left + FILL_SHEET_OPENS + 12)
+        return said
 
     def _browser_passwords_autofill(self, workspace, arguments, host, timeout):
         """Show the login tab so Apple Passwords AutoFill offers the matching account via Touch ID, then blindly

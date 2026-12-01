@@ -300,6 +300,7 @@ def answer(request, state, reply):
         typed, done = os.path.join(home, "login-name"), os.path.join(home, "login-filled")
         has_user, has_password = "step=password" not in tab["url"], "step=user" not in tab["url"]
         filled = json.load(open(done)) if os.path.exists(done) else {}
+        kept = tab["url"].split("kept=", 1)[1].split("&", 1)[0] if "kept=" in tab["url"] else ""  # from a page before
         name = filled.get("username") or (open(typed).read() if os.path.exists(typed) else "")
         if op == "login_field":
             before = name
@@ -311,15 +312,22 @@ def answer(request, state, reply):
                     open(typed, "w").write(request["username"])
                 name, filled = request["username"], {}
             in_sight = os.path.exists(os.path.join(home, "page-in-sight"))
-            return {"field": "username" if has_user else "password", "has_username": has_user,
-                    "has_password": has_password, "username": name if has_user else "", "username_before": before,
-                    "username_kept": False, "password_filled": bool(filled.get("password")) and has_password,
+            if os.path.exists(os.path.join(home, "name-field-lists-nothing")) and has_user and has_password:
+                has_user_pressed = request.get("prefer") != "password"
+            else:
+                has_user_pressed = has_user
+            return {"field": "username" if has_user_pressed else "password", "has_username": has_user,
+                    "has_password": has_password, "username": name if has_user else kept,
+                    "username_before": before if has_user else kept,
+                    "username_kept": bool(kept) and not has_user,
+                    "password_filled": bool(filled.get("password")) and has_password,
                     "host": host, "point": [640, 300] if in_sight else None}
         out = {"host": host, "has_username": has_user, "has_password": has_password,
-               "username": name if has_user else "", "password_filled": bool(filled.get("password")) and has_password,
+               "username": name if has_user else kept, "password_filled": bool(filled.get("password")) and has_password,
                "autofilled": bool(filled)}
         if isinstance(request.get("expect"), str):
-            out["matches"] = name.casefold() == request["expect"].casefold() if has_user else None
+            shown = name if has_user else kept
+            out["matches"] = shown.casefold() == request["expect"].casefold() if (has_user or kept) else None
             if out["matches"] is False and request.get("clear"):
                 for path in (typed, done):
                     if os.path.exists(path):

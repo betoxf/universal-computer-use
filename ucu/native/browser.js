@@ -1307,7 +1307,10 @@ const OPS = {
           user.dispatchEvent(new view.InputEvent("input", { bubbles: true, data: a.username, inputType: "insertText" }));
         }
       }
-      const target = (a.prefer === "password" && pwd) ? pwd : (user || pwd);
+      // Where the name is there already and the password isn't, the password is what is asked for next: Safari
+      // lists nothing under a name field it has just filled itself (measured).
+      const named = user && before && user.value === before && pwd && !pwd.value;
+      const target = (a.prefer === "password" && pwd) || (a.prefer !== "username" && named) ? pwd : (user || pwd);
       target.scrollIntoView({ block: "center", behavior: "instant" });
       const view = (target.ownerDocument && target.ownerDocument.defaultView) || window;
       const r = target.getBoundingClientRect();

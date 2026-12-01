@@ -190,6 +190,9 @@ def answer(command):
         saved = saved_accounts()
         if not begun or saved is None:  # nothing is asked of a window yet, or the browser lists nothing
             return send({"id": command["id"], "state": "none"})
+        nothing = os.path.join(os.environ["HOME"], "name-field-lists-nothing")
+        if os.path.exists(nothing) and len(begun) == 1:  # no list under the name field: the next press is elsewhere
+            return send({"id": command["id"], "state": "none"})
         listed.append(command)
         if touch_plan() == "list-interrupted" and len(listed) == 1:
             return send({"id": command["id"], "state": "interrupted"})

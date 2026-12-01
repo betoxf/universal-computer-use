@@ -10,7 +10,8 @@ button called Old at its first read only. "Ghost" has an image called Shown that
 engine never finds. "Closing" loses its second window at the first step. After two clicks every
 window has a button called Later. Google Chrome has two windows with the same title: the user's, and one where ucu puts
 the agent's on the fake desktop. For an app whose name starts with "Dated" it is an engine from before a click
-could name its window, and "Dated Twin" has two windows at one place.
+could name its window, and "Dated Twin" has two windows at one place. While $HOME/list-gone exists, a click in a
+browser's list of saved accounts (a window from w-950 on) finds the list gone, once.
 """
 import json
 import os
@@ -115,7 +116,13 @@ def main():
                                 "`modifiers`, `app`"})
     elif command == "batch":
         results = []
+        gone = Path(os.environ["HOME"]) / "list-gone"  # a list of saved accounts the browser took down just now
         for entry in json.loads(arguments[1]):
+            if gone.exists() and str(entry["args"].get("window_id", "")).startswith("w-95"):
+                gone.unlink()
+                results.append({"ok": False, "command": entry["command"],
+                                "error": {"code": "ELEMENT_NOT_FOUND", "message": "No window with that id"}})
+                break
             if str(entry["args"].get("ref_id", "")).endswith(("e99", "e88")):
                 results.append({"ok": False, "command": entry["command"],
                                 "error": {"code": "STALE_REF", "message": "That ref is stale"}})

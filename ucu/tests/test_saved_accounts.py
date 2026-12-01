@@ -199,6 +199,24 @@ class SavedAccountTest(unittest.TestCase):
         self.assertEqual(said["filled"], ["username", "password"])
         self.assertEqual(len(proxy.commands("choices")), 3)  # asked whether it can, then two lists: one was lost
 
+    def test_opens_the_list_again_when_it_is_gone_before_the_row_is_pressed(self):
+        proxy = self.at_login([ANA])
+        (Path(proxy.home.name) / "list-gone").touch()  # the user did something just as the row was to be pressed
+        said, reply = self.fill(proxy)
+        self.assertFalse(reply["result"]["isError"], said)
+        self.assertEqual(said["filled"], ["username", "password"])
+        self.assertEqual([xy for xy, _window in self.presses(proxy)], [FIELD, FIRST_ROW, FIELD, FIRST_ROW])
+        self.assertEqual(len(proxy.commands("touchWatch")), 1)  # nobody was asked to touch for the press that missed
+
+    def test_presses_the_password_field_where_the_name_field_brings_no_list(self):
+        proxy = self.at_login([ANA])
+        (Path(proxy.home.name) / "name-field-lists-nothing").touch()
+        said, reply = self.fill(proxy)
+        self.assertFalse(reply["result"]["isError"], said)
+        self.assertEqual(said["filled"], ["username", "password"])
+        fields = proxy.safari_calls("login_field")
+        self.assertEqual([call.get("prefer") for call in fields], [None, "password"])
+
     def test_fills_without_a_touch_where_the_browser_asks_for_none(self):
         proxy = self.at_login([ANA], "untouched")
         said, _reply = self.fill(proxy)
@@ -218,6 +236,19 @@ class SavedAccountTest(unittest.TestCase):
         said, _reply = self.fill(proxy, account="bob@a.test")
         self.assertEqual((said["account"], said["filled"]), ("bob@a.test", ["password"]))
         self.assertEqual(self.presses(proxy)[-1][0], "700,382")  # its row in the list, which no name could shorten
+
+    def test_fills_the_account_whose_name_the_page_kept_from_the_page_before(self):
+        proxy = self.at_login([ANA, BOB], url="https://a.test/login?step=password&kept=bob@a.test")
+        said, reply = self.fill(proxy)  # the page says who it is for
+        self.assertFalse(reply["result"]["isError"], said)
+        self.assertEqual((said["account"], said["filled"]), ("bob@a.test", ["password"]))
+        self.assertEqual(proxy.safari_calls("login_state")[-1]["expect"], "bob@a.test")
+
+    def test_gives_the_front_back_once_the_page_has_a_password_and_no_sheet_came(self):
+        proxy = self.at_login([ANA], "untouched")
+        said, _reply = self.fill(proxy)
+        self.assertEqual((said["filled"], said["touched"]), (["username", "password"], False))
+        self.assertTrue(proxy.commands("touchEnd"))
 
     def test_asks_the_user_to_pause_for_the_list_and_for_the_touch_only_at_the_sheet(self):
         proxy = self.at_login([ANA], "waiting")
