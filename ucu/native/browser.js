@@ -9,6 +9,7 @@
 // Allow JavaScript from Apple Events (Safari: Develop menu; Chrome: View > Developer), and every one needs Automation
 // access to the browser.
 ObjC.import("AppKit");
+ObjC.import("CoreGraphics");
 ObjC.import("Foundation");
 
 const BLANK = /^(about:blank|favorites:|chrome:\/\/newtab)/;
@@ -298,6 +299,19 @@ function settle(request) {
   return { mark, window_id: B.id(win), tab_index: index, known: urls, origin };
 }
 
+// An agent's desktop is told by the vendor number ucu-window gives its display. Its name doesn't tell: each chat at
+// work has one, and macOS numbers the names of two of them, "UCU Agent Desktop (1)" and "(2)". A chat that went by the
+// name took the other's desktop for a screen of the user's, and opened its tabs in a window there.
+const AGENT_VENDOR = 0x55C1;
+function isAgentScreen(screen) {
+  try {
+    const id = screen.deviceDescription.objectForKey("NSScreenNumber").unsignedIntValue;
+    return $.CGDisplayVendorNumber(id) === AGENT_VENDOR;
+  } catch (e) {
+    return String(ObjC.unwrap(screen.localizedName)).indexOf("UCU Agent Desktop") === 0;
+  }
+}
+
 // Whether a window is on one of the user's screens, not on an agent's desktop, where a chat's window is for a moment.
 function onUsersScreen(win) {
   try {
@@ -306,7 +320,7 @@ function onUsersScreen(win) {
     for (let i = 0; i < screens.count; i++) {
       const screen = screens.objectAtIndex(i), frame = screen.frame, top = height - frame.origin.y - frame.size.height;
       if (x >= frame.origin.x && x < frame.origin.x + frame.size.width && y >= top && y < top + frame.size.height) {
-        return ObjC.unwrap(screen.localizedName) !== "UCU Agent Desktop";
+        return !isAgentScreen(screen);
       }
     }
   } catch (e) { /* window closing */ }

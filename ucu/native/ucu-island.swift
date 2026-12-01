@@ -663,7 +663,11 @@ struct NotchGeometry {
     let topY: CGFloat
 
     static func detect() -> NotchGeometry {
-        let realScreens = NSScreen.screens.filter { $0.localizedName != "UCU Agent Desktop" }
+        // An agent's desktop is told by its display's vendor number: macOS numbers the names of two of them.
+        let realScreens = NSScreen.screens.filter { screen in
+            let id = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
+            return id.map { CGDisplayVendorNumber($0) != 0x55C1 } ?? true
+        }
         let pointer = NSEvent.mouseLocation
         let chosen = realScreens.first { $0.frame.contains(pointer) }
             ?? realScreens.first { $0.safeAreaInsets.top > 0 }
