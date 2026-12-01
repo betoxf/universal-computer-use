@@ -22,6 +22,7 @@ a page earlier) or "step=user" (the password is asked a page later). The name ty
 $HOME/login-name, and what the browser filled is read from $HOME/login-filled, which the stand-in for ucu-window writes:
 {"username", "password": true} is a fill the browser made, with "after" one it is still typing until that time, and a
 "password" that isn't true is something a key of the user's left in the field, which carries no mark of the browser's.
+With $HOME/form-sent the page has gone on by the time its login field is looked for a second time.
 
 $HOME/page-dialogs holds what a chat's own page raised and answered by itself, as a JSON list. The next step in such
 a page (one whose request has `calm`) reports it in its reply, once, as browser.js does.
@@ -305,6 +306,9 @@ def answer(request, state, reply):
         kept = tab["url"].split("kept=", 1)[1].split("&", 1)[0] if "kept=" in tab["url"] else ""  # from a page before
         name = filled.get("username") or (open(typed).read() if os.path.exists(typed) else "")
         marked = filled.get("password") is True and time.time() >= filled.get("after", 0)  # the browser is done typing
+        if op == "login_field" and os.path.exists(os.path.join(home, "form-sent")) \
+                and sum(1 for line in open(LOG) if '"op": "login_field"' in line) > 1:
+            raise RuntimeError(f"No visible login fields found on {host}")  # a key of the user's sent the form
         if op == "login_field":
             before = name
             emptied = bool(request.get("reset")) and has_password and bool(filled.get("password"))

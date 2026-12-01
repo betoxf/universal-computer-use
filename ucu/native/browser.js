@@ -1322,6 +1322,23 @@ const OPS = {
       const target = (a.prefer === "password" && pwd) || (a.prefer !== "username" && named) ? pwd : (user || pwd);
       target.scrollIntoView({ block: "center", behavior: "instant" });
       const view = (target.ownerDocument && target.ownerDocument.defaultView) || window;
+      // While the browser has the front for this, a key of the user's goes to the page, and Return in a login field
+      // sends the form as it stands, with no password in it (measured on Safari, 1 December 2026). So with `hold`
+      // Return does nothing in this document until the sign-in is over, or for that many seconds if nobody says
+      // that it is. The browser's own filling needs its keys, so no other key is held. Without `hold` it is let go.
+      const doc = target.ownerDocument || document;
+      if (a.hold && !view.__ucuReturnHeld) {
+        view.__ucuReturnHeld = { until: 0 };
+        ["keydown", "keypress"].forEach(function (type) {
+          doc.addEventListener(type, function (event) {
+            if (event.key === "Enter" && Date.now() < view.__ucuReturnHeld.until) {
+              event.preventDefault();
+              event.stopImmediatePropagation();
+            }
+          }, true);
+        });
+      }
+      if (view.__ucuReturnHeld) view.__ucuReturnHeld.until = a.hold ? Date.now() + a.hold * 1000 : 0;
       const r = target.getBoundingClientRect();
       let left = r.x + r.width / 2, top = r.y + r.height / 2;
       for (let frame = view.frameElement; frame; frame = frame.ownerDocument.defaultView.frameElement) {
@@ -1344,7 +1361,7 @@ const OPS = {
         spot,
       };
     }, { username: typeof req.username === "string" ? req.username : null, prefer: req.prefer || null,
-         reset: !!req.reset }));
+         reset: !!req.reset, hold: Math.max(0, Math.min(Number(req.hold) || 0, 300)) }));
   },
 
   // What the login fields hold after the browser filled them: the user name, and whether there is a password,
@@ -1440,6 +1457,13 @@ const OPS = {
         empty([pwd]);  // not the browser's: nothing of it is sent, now or by whoever presses the button next
         out.cleared = "password";
       }
+      if (a.release || a.submit || a.clear) {  // the sign-in is over: Return is the page's again
+        [user, pwd, kept].forEach(function (el) {
+          const view = el && el.ownerDocument && el.ownerDocument.defaultView;
+          if (view && view.__ucuReturnHeld) view.__ucuReturnHeld.until = 0;
+        });
+        if (window.__ucuReturnHeld) window.__ucuReturnHeld.until = 0;
+      }
       const last = pwd && pwd.value ? pwd : (user && user.value ? user : null);
       if (a.submit && last && out.matches !== false && !out.cleared && (out.password_autofilled || !pwd)) {
         const doc = last.ownerDocument || document;
@@ -1467,7 +1491,8 @@ const OPS = {
         if (out.submitted && !pwd) out.needs_next_step = true;
       }
       return out;
-    }, { expect: typeof req.expect === "string" ? req.expect : null, clear: !!req.clear, submit: !!req.submit });
+    }, { expect: typeof req.expect === "string" ? req.expect : null, clear: !!req.clear, submit: !!req.submit,
+         release: !!req.release });
   },
 
   // Focus the login field so Safari/Chrome's native Apple Passwords AutoFill offers the matching account with Touch ID,

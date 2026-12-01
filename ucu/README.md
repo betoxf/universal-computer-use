@@ -495,9 +495,11 @@ Sensitive actions don't need to interrupt your window or put passwords and API k
   move gives your app the front back. Under an empty field Safari lists what it
   suggests, with a row that shows the rest of the site's accounts, which ucu presses to read them all. The row that
   opens every password you have looks the same and is never pressed: ucu tells the two apart by Safari's own words
-  for them, read from its localization tables in every language. If Return reaches Safari while the sheet is up, the
-  sheet asks for your Mac's password instead of your touch. ucu cancels such a sheet, and one that names another
-  account, and presses the row again. A sheet nobody touches is cancelled when its time is up. Where Safari lists no
+  for them, read from its localization tables in every language. Return in the page while the list is up sends the
+  form as it stands, with no password, so the page holds Return until the sign-in is over. If Return reaches Safari
+  while the sheet is up, the sheet asks for your Mac's password instead of your touch. ucu cancels such a sheet,
+  and one that names another account, and presses the row again. A sheet nobody touches is cancelled when its time
+  is up. Where Safari lists no
   account, for a site it has nothing saved for or a password page that shows it no user name, `fill` asks at the
   notch as before. This is built for Safari only, and measured on Safari 27.2.
 - **Quick notch approvals:** for actions such as clicking `"Continue with Google"` or pasting a secret to a new target,

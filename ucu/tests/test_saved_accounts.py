@@ -213,6 +213,33 @@ class SavedAccountTest(unittest.TestCase):
         named, _reply = self.fill(proxy, account="me@x.test")  # the agent names it, and it is filled
         self.assertEqual(named["filled"], ["username", "password"])
 
+    def test_holds_return_in_the_page_while_the_list_is_up_and_lets_it_go_after(self):
+        proxy = self.at_login([ANA], "timeout")
+        said, _reply = self.fill(proxy, timeout_seconds=10)
+        self.assertEqual(said["sheet"], "timed out")
+        self.assertGreaterEqual(proxy.safari_calls("login_field")[0]["hold"], 10)  # seconds: as long as it may take
+        self.assertIs(proxy.safari_calls("login_state")[-1]["release"], True)  # nothing was sent, and Return is free
+
+    def test_the_call_that_sends_the_form_is_the_last_the_page_gets(self):
+        proxy = self.at_login([ANA])
+        said, _reply = self.fill(proxy)
+        self.assertEqual(said["filled"], ["username", "password"])
+        self.assertIs(proxy.safari_calls("login_state")[-1]["submit"], True)  # it lets Return go in the page itself
+
+    def test_lets_return_go_when_it_only_lists_the_accounts(self):
+        proxy = self.at_login([ANA, BOB])
+        said, _reply = self.fill(proxy)
+        self.assertEqual(said["filled"], [])
+        self.assertIs(proxy.safari_calls("login_state")[-1]["release"], True)
+
+    def test_says_so_when_the_page_went_on_while_the_list_was_up(self):
+        proxy = self.at_login([ANA], "list-interrupted")
+        (Path(proxy.home.name) / "form-sent").touch()  # Return of the user's sent the form, with no password
+        reply = proxy.vault(op="fill", browser="safari")
+        self.assertTrue(reply["result"]["isError"])
+        self.assertIn("no longer shows a login field", proxy.text(reply))
+        self.assertEqual(self.asked_for_a_password(proxy), [])  # no password is asked for on whatever page that is
+
     def test_says_so_when_nothing_is_filled_after_the_sheet(self):
         proxy = self.at_login([ANA], "refused")
         said, _reply = self.fill(proxy)

@@ -163,6 +163,9 @@ ACCOUNT_UNTAKEN = ("The row of {1} was pressed in {0}'s list, and it asked for n
                    "page, which may have changed, and try again.")
 ACCOUNT_MISFILLED = ("{} filled another account than {}, so what it filled was taken out again and nothing was "
                      "sent. Try again, or `show` the user the tab.")
+ACCOUNT_PAGE_LEFT = ("The page no longer shows a login field: it went on while {} had its list of saved accounts up, "
+                     "which a key of the user's can do. Nothing was filled. Read the page, and go back to the "
+                     "sign-in if it isn't signed in.")
 ACCOUNT_INTERRUPTED = ("The user went on working each time {} put up its list of saved accounts, which closes it, "
                        "so nothing was chosen. Try again in a moment, or say in the chat what you need.")
 ACCOUNT_BUSY = ("The user went on working in {} for {} seconds while the notch asked them to pause, and {} lists its "
@@ -3293,16 +3296,23 @@ class Server:
         typing, before, seen = wanted, None, None  # what goes into the field, what it held, the last list's window
         interrupted = mistaken = 0
         prefer = None  # the field to press, when the one the page suggests brought no list
+        held_return = False  # the page holds Return for the time of the sign-in, and is told when it is over
         self.touching = {"host": host, "limit": limit, "choosing": True}
         try:
             turn = self.front_turn()
             while interrupted < LIST_TRIES and mistaken < LIST_TRIES:
                 try:
-                    request = {"op": "login_field", "reset": True, **({} if typing is None else {"username": typing}),
+                    # Return is held in the page for as long as the sign-in may take, and a little longer.
+                    request = {"op": "login_field", "reset": True,
+                               "hold": round(max(10, until - time.monotonic())) + FILL_SETTLES + 10,
+                               **({} if typing is None else {"username": typing}),
                                **({"prefer": prefer} if prefer else {})}
                     page, field = workspace.away_spot(request, arguments)
                 except RuntimeError:
-                    return None  # a tab of the user's, or a page with no login field in sight
+                    if seen is None and not interrupted:
+                        return None  # a tab of the user's, or a page with no login field in sight
+                    raise ToolError(ACCOUNT_PAGE_LEFT.format(workspace.app)) from None
+                held_return = True
                 address = field.get("host") or host
                 before = (field.get("username_before") or "") if before is None else before
                 opened = self.open_account_list(workspace, page, field, until, seen)
@@ -3347,10 +3357,15 @@ class Server:
             raise ToolError((ACCOUNT_MISTAKEN if mistaken else ACCOUNT_INTERRUPTED).format(workspace.app))
         finally:
             self.windows.send({"touchEnd": True})
-            self.touching = None
+            released, self.touching = bool((self.touching or {}).get("released")), None
             self.island.passkey(active=False)
             if turn is not None:
                 turn.close()
+            if held_return and not released:  # whatever happened, Return is the page's again
+                try:
+                    workspace.tab_op({"op": "login_state", "release": True}, arguments, mutating=False)
+                except (RuntimeError, ToolError):
+                    pass
 
     def open_account_list(self, workspace, page, field, until, seen=None):
         """Give the browser the front in a pause of the user's, press the login field in the chat's window out of
@@ -3481,6 +3496,7 @@ class Server:
             time.sleep(0.15)
         held = workspace.tab_op({"op": "login_state", "expect": user, "clear": True,
                                  "submit": arguments.get("submit", True)}, arguments, mutating=True)
+        touching["released"] = True  # with that the page has Return back
         # A password is the browser's only with its mark: what a key of the user's left in the field is none, and
         # the page has taken it out. A page that asks for the name alone has it from the browser or from ucu, which
         # typed that very name to shorten the list, and either way it is the name of the account that was pressed.

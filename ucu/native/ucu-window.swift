@@ -1919,9 +1919,10 @@ final class Watcher {
     }
 
     // Why a sheet isn't one to hold for the user's touch, if it isn't. A key of theirs that ended a pause went to the
-    // browser: Return chooses the row the list had marked, which may be another account than the one pressed, and
-    // Return at the sheet turns it into one that asks for the Mac's own password, in a field they can't see (measured
-    // on Safari, 1 December 2026). So the sheet has to name the account that was pressed, and to have no such field.
+    // browser, and Return at the sheet turns it into one that asks for the Mac's own password, in a field they
+    // can't see (measured on Safari, 1 December 2026). So the sheet has to have no such field. It also has to name
+    // the account whose row was pressed: nothing was seen to open one for another account, and Return with the
+    // list up sends the form instead of choosing a row, but a sheet for the wrong account would fill the wrong one.
     func unfit(_ sheet: AXUIElement, for touch: Touch) -> String? {
         if Self.hasSecureField(sheet) { return "password" }
         guard let says = touch.says, !touch.judged else { return nil }
@@ -2049,7 +2050,7 @@ final class Watcher {
         if touch.ticks % Self.touchSheetTicks == 0 { answerChoices(touch) }
         if touch.ticks % Self.touchSheetTicks == 0, let found = sheet(on: touch) {
             if found.open, !touch.sheet, touch.choosesFirst, !touch.picked {
-                // No row was pressed yet: a key of the user's chose one. Nobody waits at this sheet.
+                // No row was pressed yet, so nobody waits at this sheet, whatever opened it.
                 if cancel(found.element, of: touch) != nil {
                     log("\(touch.app.localizedName ?? "?") asked for a touch before an account was chosen, in a "
                         + "window out of sight: cancelled")
