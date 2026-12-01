@@ -19,7 +19,9 @@ $HOME/tab-in-front the chat's tab is the one its window shows.
 
 A login page has a user-name field and a password field, unless its address has "step=password" (the name was asked
 a page earlier) or "step=user" (the password is asked a page later). The name typed into it is kept in
-$HOME/login-name, and what the browser filled is read from $HOME/login-filled, which the stand-in for ucu-window writes.
+$HOME/login-name, and what the browser filled is read from $HOME/login-filled, which the stand-in for ucu-window writes:
+{"username", "password": true} is a fill the browser made, with "after" one it is still typing until that time, and a
+"password" that isn't true is something a key of the user's left in the field, which carries no mark of the browser's.
 
 $HOME/page-dialogs holds what a chat's own page raised and answered by itself, as a JSON list. The next step in such
 a page (one whose request has `calm`) reports it in its reply, once, as browser.js does.
@@ -302,8 +304,13 @@ def answer(request, state, reply):
         filled = json.load(open(done)) if os.path.exists(done) else {}
         kept = tab["url"].split("kept=", 1)[1].split("&", 1)[0] if "kept=" in tab["url"] else ""  # from a page before
         name = filled.get("username") or (open(typed).read() if os.path.exists(typed) else "")
+        marked = filled.get("password") is True and time.time() >= filled.get("after", 0)  # the browser is done typing
         if op == "login_field":
             before = name
+            emptied = bool(request.get("reset")) and has_password and bool(filled.get("password"))
+            if emptied:  # what was in the password field before the browser was asked isn't the browser's
+                os.remove(done)
+                filled, name = {}, open(typed).read() if os.path.exists(typed) else ""
             if has_user and isinstance(request.get("username"), str) and request["username"] != name:
                 for path in (typed, done):
                     if os.path.exists(path):
@@ -320,21 +327,25 @@ def answer(request, state, reply):
                     "has_password": has_password, "username": name if has_user else kept,
                     "username_before": before if has_user else kept,
                     "username_kept": bool(kept) and not has_user,
-                    "password_filled": bool(filled.get("password")) and has_password,
+                    "password_filled": bool(filled.get("password")) and has_password, "password_emptied": emptied,
                     "host": host, "point": [640, 300] if in_sight else None}
         out = {"host": host, "has_username": has_user, "has_password": has_password,
                "username": name if has_user else kept, "password_filled": bool(filled.get("password")) and has_password,
-               "autofilled": bool(filled)}
+               "password_autofilled": marked and has_password,
+               "username_autofilled": bool(filled.get("username")) and has_user and marked}
         if isinstance(request.get("expect"), str):
             shown = name if has_user else kept
-            out["matches"] = shown.casefold() == request["expect"].casefold() if (has_user or kept) else None
+            out["matches"] = shown.casefold() == request["expect"].casefold() if shown else None
             if out["matches"] is False and request.get("clear"):
                 for path in (typed, done):
                     if os.path.exists(path):
                         os.remove(path)
                 out["cleared"] = True
-        if request.get("submit") and out.get("matches") is not False and filled \
-                and (out["password_filled"] or not has_password):
+        if request.get("clear") and out["password_filled"] and not out["password_autofilled"] and not out.get("cleared"):
+            os.remove(done)  # a password without the browser's mark is taken out
+            out["cleared"] = "password"
+        if request.get("submit") and out.get("matches") is not False and filled and not out.get("cleared") \
+                and (out["password_autofilled"] or not has_password):
             out["submitted"] = True
             if not has_password:
                 out["needs_next_step"] = True

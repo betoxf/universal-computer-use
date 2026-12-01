@@ -142,6 +142,7 @@ LIST_GROWS = 1.0      # and to show the rest of them once the row that leads to 
 LIST_TRIES = 3        # times the list is opened in one call, when the user got in or the wrong sheet came up
 LIST_PAUSE = "Pause a moment"  # what the notch says while the user types and no account is chosen yet
 FILL_SHEET_OPENS = 2  # seconds the browser has to ask for the touch once a row is pressed: Safari took 0.5 to 0.9
+FILL_SETTLES = 2      # seconds it has to finish filling once it began: Safari typed a password in 0.06 to 0.12
 ACCOUNT_FILLED = ("{} filled the account it has saved for this site, at the user's touch where it asked for one. "
                   "The password never left the browser. Read the page to see where the sign-in went.")
 ACCOUNTS_NOTE = ("{} has these accounts saved for this site, and none was filled. Call `vault` (op: \"fill\") again "
@@ -3297,7 +3298,7 @@ class Server:
             turn = self.front_turn()
             while interrupted < LIST_TRIES and mistaken < LIST_TRIES:
                 try:
-                    request = {"op": "login_field", **({} if typing is None else {"username": typing}),
+                    request = {"op": "login_field", "reset": True, **({} if typing is None else {"username": typing}),
                                **({"prefer": prefer} if prefer else {})}
                     page, field = workspace.away_spot(request, arguments)
                 except RuntimeError:
@@ -3319,7 +3320,7 @@ class Server:
                 # already, in its field or kept from the page before.
                 name = wanted or field.get("username") or None
                 rest = next((row for row in leading if row.get("to") == "rest"), None)
-                found = self.choose_account(accounts, name, address, False) if name else None
+                found = self.choose_account(accounts, name, address, False, bool(wanted)) if name else None
                 if rest and not found:  # the site has more accounts than are listed: all of them are read
                     grown = self.rest_of_accounts(workspace, opened, rest)
                     if grown == "interrupted":
@@ -3329,7 +3330,7 @@ class Server:
                         (accounts, leading), opened, rest = self.listed(grown["rows"]), grown, None
                 # Whether the list is all there is: it is where a row leads to all passwords and none to the rest.
                 more = bool(rest) or (bool(leading) and not any(row.get("to") == "all" for row in leading))
-                chosen = self.choose_account(accounts, name, address, more)
+                chosen = self.choose_account(accounts, name, address, more, bool(wanted))
                 if chosen is None:
                     self.windows.send({"touchEnd": True})
                     if (field.get("username") or "") != before and field.get("has_username"):
@@ -3407,15 +3408,16 @@ class Server:
             return None
         return grown if len(self.listed(grown["rows"])[0]) > len(before) else None
 
-    def choose_account(self, accounts, name, address, more):
-        """The account to fill, or None when it is the agent's to say which. A name the agent gave, or one the page
-        holds already, chooses the account of that name, the one saved for this very address first. With no name,
-        only an account that is alone, saved for this very address, with no others behind it, is filled unasked:
-        on a page at one port of this Mac, Safari suggested an account saved for another (measured)."""
+    def choose_account(self, accounts, name, address, more, asked=False):
+        """The account to fill, or None when it is the agent's to say which. A name chooses the account of that
+        name: the one saved for this very address, or, where the agent gave the name itself (`asked`), one saved
+        for another. A name the page merely holds doesn't reach an account saved elsewhere. With no name, only an
+        account that is alone, saved for this very address, with no others behind it, is filled unasked: on a page
+        at one port of this Mac, Safari suggested an account saved for another (measured)."""
         if name:
             named = [found for found in accounts if found["user"].casefold() == name.casefold()]
             here = [found for found in named if self.same_site(found["site"], address)]
-            return (here or named or [None])[0]
+            return (here or (named if asked else []) or [None])[0]
         if len(accounts) == 1 and not more and self.same_site(accounts[0]["site"], address):
             return accounts[0]
         return None
@@ -3456,7 +3458,7 @@ class Server:
             return None
         if state == "none" and ended.get("interrupted"):  # the user got in as the row was pressed, and it didn't take
             held = workspace.tab_op({"op": "login_state"}, arguments, mutating=False)
-            if not held.get("password_filled") and (held.get("username") or "").casefold() != user.casefold():
+            if not held.get("password_autofilled") and (held.get("username") or "").casefold() != user.casefold():
                 touching.update(choosing=True, ended=None)
                 return None
         out = {"method": "saved_account", "host": host, "account": user, "source": workspace.tool}
@@ -3468,13 +3470,25 @@ class Server:
             return [{"type": "text", "text": json.dumps(out, ensure_ascii=False)}]
         if state not in ("closed", "none"):
             raise ToolError(TOUCH_FAILED.format(workspace.app, state or "no answer"))
+        # The browser types a password a character at a time. Nothing is judged, emptied or sent before it is done:
+        # the password field carries the browser's mark then, and a page with no such field has its name.
+        settles = time.monotonic() + FILL_SETTLES
+        while True:
+            held = workspace.tab_op({"op": "login_state"}, arguments, mutating=False)
+            if held.get("password_autofilled") or time.monotonic() >= settles \
+                    or (not held.get("has_password") and (held.get("username_autofilled") or state != "closed")):
+                break
+            time.sleep(0.15)
         held = workspace.tab_op({"op": "login_state", "expect": user, "clear": True,
                                  "submit": arguments.get("submit", True)}, arguments, mutating=True)
-        filled = [part for part, there in (("username", held.get("has_username") and held.get("username")),
-                                           ("password", held.get("password_filled"))) if there]
-        if held.get("matches") is False and filled:  # a page that holds nothing was filled with nothing
+        # A password is the browser's only with its mark: what a key of the user's left in the field is none, and
+        # the page has taken it out. A page that asks for the name alone has it from the browser or from ucu, which
+        # typed that very name to shorten the list, and either way it is the name of the account that was pressed.
+        named = bool(held.get("has_username") and held.get("username") and held.get("matches") is not False)
+        filled = (["username"] if named else []) + (["password"] if held.get("password_autofilled") else [])
+        if held.get("cleared") is True:  # the name was another account's
             out.update(filled=[], note=ACCOUNT_MISFILLED.format(workspace.app, quoted(user)))
-        elif (held.get("has_password") and not held.get("password_filled")) or not filled:
+        elif (held.get("has_password") and not held.get("password_autofilled")) or not filled:
             note = ACCOUNT_REFUSED if state == "closed" else ACCOUNT_UNTAKEN
             out.update(filled=[], note=note.format(workspace.app, quoted(user)))
         else:
@@ -3487,8 +3501,9 @@ class Server:
 
     def wait_at_fill_sheet(self, workspace, arguments, user, left):
         """Wait with ucu-window at the sheet a browser asks for the touch in, and return how that ended. A browser
-        that asks for none fills the password at once: the page is asked meanwhile, and once it has a password
-        and no sheet is up, the browser needn't keep the front for a sheet that isn't coming."""
+        that asks for none fills the password at once: the page is asked meanwhile, and once its password field
+        carries the browser's mark and no sheet is up, the browser needn't keep the front for a sheet that isn't
+        coming. A field that merely holds something doesn't count: a key of the user's may have gone into it."""
         asked, said = {"touchWatch": True, "opens": FILL_SHEET_OPENS, "limit": left, "says": user}, {}
         waiter = threading.Thread(target=lambda: said.update(self.windows.ask(asked, left + FILL_SHEET_OPENS + 10) or {}),
                                   daemon=True)
@@ -3502,7 +3517,7 @@ class Server:
                 held = workspace.tab_op({"op": "login_state"}, arguments, mutating=False)
             except (RuntimeError, ToolError):
                 continue
-            if held.get("password_filled") and not self.touching.get("sheet"):
+            if held.get("password_autofilled") and not self.touching.get("sheet"):
                 self.windows.send({"touchEnd": True})
                 break
         waiter.join(left + FILL_SHEET_OPENS + 12)

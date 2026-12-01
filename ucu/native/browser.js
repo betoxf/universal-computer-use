@@ -1310,6 +1310,15 @@ const OPS = {
       // Where the name is there already and the password isn't, the password is what is asked for next: Safari
       // lists nothing under a name field it has just filled itself (measured).
       const named = user && before && user.value === before && pwd && !pwd.value;
+      // A password that is in the field before the browser was asked for one isn't the browser's: a key of the
+      // user's that went astray, or what an earlier try left. It goes, so that only what the browser fills is sent.
+      let emptied = false;
+      if (a.reset && pwd && pwd.value) {
+        const view = (pwd.ownerDocument && pwd.ownerDocument.defaultView) || window;
+        Object.getOwnPropertyDescriptor(view.HTMLInputElement.prototype, "value").set.call(pwd, "");
+        pwd.dispatchEvent(new view.Event("input", { bubbles: true }));
+        emptied = true;
+      }
       const target = (a.prefer === "password" && pwd) || (a.prefer !== "username" && named) ? pwd : (user || pwd);
       target.scrollIntoView({ block: "center", behavior: "instant" });
       const view = (target.ownerDocument && target.ownerDocument.defaultView) || window;
@@ -1330,15 +1339,21 @@ const OPS = {
         username_before: before,
         username_kept: !user && !!kept,
         password_filled: !!(pwd && pwd.value),
+        password_emptied: emptied,
         host,
         spot,
       };
-    }, { username: typeof req.username === "string" ? req.username : null, prefer: req.prefer || null }));
+    }, { username: typeof req.username === "string" ? req.username : null, prefer: req.prefer || null,
+         reset: !!req.reset }));
   },
 
   // What the login fields hold after the browser filled them: the user name, and whether there is a password,
-  // never the password. With `expect`, the user name has to be that one. If it is, and `submit` is set, the form
-  // goes on. If it is another, what was filled is taken out again with `clear`, so that the wrong account isn't sent.
+  // never the password. A password counts as the browser's only while the field carries the browser's own mark of
+  // having filled it. Safari types a password a character at a time, so a field that holds something isn't filled
+  // yet, and a key of the user's that went astray leaves something in it too (both seen on 1 December 2026). With
+  // `expect`, the user name has to be that one. If it is, and `submit` is set, the form goes on, a form with a
+  // password field only once that mark is there. With `clear`, what isn't the browser's doing for that account is
+  // taken out again: both fields where the name is another's, and a password without the mark.
   login_state(req) {
     const { tab } = tabOf(req);
     return page(tab, function (a) {
@@ -1400,24 +1415,33 @@ const OPS = {
         has_password: !!pwd,
         username: name,
         password_filled: !!(pwd && pwd.value),
-        autofilled: filledBy(pwd) || filledBy(user),
+        password_autofilled: !!(pwd && pwd.value) && filledBy(pwd),
+        username_autofilled: filledBy(user),
+      };
+      const empty = function (fields) {
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+        fields.forEach(function (el) {
+          if (!el || !el.value) return;
+          setter.call(el, "");
+          el.dispatchEvent(new Event("input", { bubbles: true }));
+          el.dispatchEvent(new Event("change", { bubbles: true }));
+        });
       };
       if (a.expect !== null) {
-        // A page that shows no name to compare can't say: the sheet that asked for the touch named the account.
-        out.matches = named ? name.toLowerCase() === a.expect.toLowerCase() : null;
+        // A page that shows no name to compare, or holds none, can't say: the sheet that asked for the touch named
+        // the account. Only another name in the field says that another account was filled.
+        out.matches = named && name ? name.toLowerCase() === a.expect.toLowerCase() : null;
         if (out.matches === false && a.clear) {
-          const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
-          [user, pwd].forEach(function (el) {
-            if (!el || !el.value) return;
-            setter.call(el, "");
-            el.dispatchEvent(new Event("input", { bubbles: true }));
-            el.dispatchEvent(new Event("change", { bubbles: true }));
-          });
+          empty([user, pwd]);
           out.cleared = true;
         }
       }
+      if (a.clear && pwd && pwd.value && !out.password_autofilled && !out.cleared) {
+        empty([pwd]);  // not the browser's: nothing of it is sent, now or by whoever presses the button next
+        out.cleared = "password";
+      }
       const last = pwd && pwd.value ? pwd : (user && user.value ? user : null);
-      if (a.submit && last && out.matches !== false && (out.password_filled || !pwd)) {
+      if (a.submit && last && out.matches !== false && !out.cleared && (out.password_autofilled || !pwd)) {
         const doc = last.ownerDocument || document;
         const form = last.form;
         const nextBtn = Array.prototype.find.call(

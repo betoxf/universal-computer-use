@@ -178,6 +178,41 @@ class SavedAccountTest(unittest.TestCase):
         self.assertIn("another account", said["note"])
         self.assertFalse((Path(proxy.home.name) / "login-filled").exists())  # the page holds nothing of it any more
 
+    def test_sends_nothing_a_key_of_the_users_left_in_the_password_field(self):
+        proxy = self.at_login([ANA], "stray")
+        said, reply = self.fill(proxy)
+        self.assertFalse(reply["result"]["isError"], said)
+        self.assertEqual(said["filled"], [])
+        self.assertNotIn("submitted", said)
+        self.assertIn("filled nothing", said["note"])
+        self.assertFalse((Path(proxy.home.name) / "login-filled").exists())  # and it is out of the field again
+
+    def test_waits_for_the_browser_to_finish_typing_before_the_form_is_sent(self):
+        proxy = self.at_login([ANA], "slow")
+        said, reply = self.fill(proxy)
+        self.assertFalse(reply["result"]["isError"], said)
+        self.assertEqual((said["filled"], said["submitted"]), (["username", "password"], True))
+        states = proxy.safari_calls("login_state")
+        self.assertGreater(len(states), 2)  # asked again until the password was the browser's
+        self.assertTrue(all("submit" not in call for call in states[:-1]))  # and sent only then
+        self.assertTrue((Path(proxy.home.name) / "login-filled").exists())  # nothing was emptied meanwhile
+
+    def test_empties_a_password_that_was_there_before_the_browser_was_asked(self):
+        proxy = self.at_login([ANA])
+        (Path(proxy.home.name) / "login-filled").write_text(json.dumps({"username": "", "password": "k"}))
+        said, _reply = self.fill(proxy)
+        self.assertIs(proxy.safari_calls("login_field")[0]["reset"], True)
+        self.assertEqual((said["account"], said["filled"]), ("ana@a.test", ["username", "password"]))
+
+    def test_a_name_the_page_holds_doesnt_reach_an_account_saved_for_another_address(self):
+        proxy = self.at_login([["me@x.test", "b.test:8080"]])
+        (Path(proxy.home.name) / "login-name").write_text("me@x.test")  # the page has that name in its field
+        said, _reply = self.fill(proxy)
+        self.assertEqual(said["filled"], [])
+        self.assertEqual(proxy.commands("touchWatch"), [])
+        named, _reply = self.fill(proxy, account="me@x.test")  # the agent names it, and it is filled
+        self.assertEqual(named["filled"], ["username", "password"])
+
     def test_says_so_when_nothing_is_filled_after_the_sheet(self):
         proxy = self.at_login([ANA], "refused")
         said, _reply = self.fill(proxy)

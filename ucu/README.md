@@ -482,9 +482,11 @@ Sensitive actions don't need to interrupt your window or put passwords and API k
   the agent gets the names as `accounts` and calls `fill` again with `account`. A name the page already holds, in
   its field or kept from the page before, chooses the account too. Safari then asks for Touch ID in a sheet of that
   hidden window, the notch says `"Sign in to example.com"`, and you touch the sensor, as for a passkey. Safari fills
-  the form itself. ucu never gets the password: it reads whether the password field holds one, checks that the user
-  name is the one whose row it pressed, and then sends the form. On a page that asks for the name first, Safari
-  filled the name at a touch and, on the step after, the password with no second one.
+  the form itself. ucu never gets the password. It reads whether the password field carries Safari's own mark of
+  having filled it, checks that the user name is the one whose row it pressed, and only then sends the form. Safari
+  types a password a character at a time, and a key of yours can land in the field too, so a password without that
+  mark is taken out again and nothing is sent. On a page that asks for the name first, Safari filled the name at a
+  touch and, on the step after, the password with no second one.
 
   Safari lists its accounts only while it is the app in front, so ucu waits for a pause of yours, a longer one than
   for a touch (1.5 s after a key, 0.8 s after the mouse). If you were at work in the last 5 seconds, the notch says

@@ -28,7 +28,9 @@ file the browser lists nothing. Once the server says which row it presses, the s
 closes the account is filled, which $HOME/login-filled says. $HOME/touch changes that too: "list-interrupted" (the
 user gets in while the first list is up), "wrong" or "password" (the first sheet is another account's, or asks for
 the Mac's password, and is cancelled), "misfilled" (another account is filled), "untouched" (it is filled with no
-touch asked for), "refused" and "timeout" as above, and "left" (an earlier call's sheet is cancelled first).
+touch asked for), "refused" and "timeout" as above, "left" (an earlier call's sheet is cancelled first), "stray" (the
+sheet is cancelled and a key of the user's is in the password field) and "slow" (the browser is still typing the
+password for a moment after the sheet has closed).
 Each line added to $FAKE_WINDOW_REPORTS goes out as a report. Run without `watch`, it logs its arguments like the
 other commands.
 """
@@ -103,9 +105,9 @@ def account_rows(saved, grown):
                    {"texts": [leads_on], "at": [700, bottom + 20], "selected": False, **leads}]
 
 
-def fill_login(name):
+def fill_login(name, **how):
     with open(os.path.join(os.environ["HOME"], "login-filled"), "w") as handle:
-        json.dump({"username": name, "password": True}, handle)
+        json.dump({"username": name, "password": True, **how}, handle)
 
 
 def watch_account_sheet(command):
@@ -123,7 +125,11 @@ def watch_account_sheet(command):
     send({"event": "touch", "sheet": True, "armed": True, "text": f"AutoFill for “{name}” Touch ID to AutoFill."})
     time.sleep(0.2)
     state = "timeout" if plan == "timeout" else "closed"
-    if state == "closed" and plan != "refused":
+    if plan == "stray":  # the sheet is cancelled, and a key of the user's is in the password field
+        fill_login("", password="k")
+    elif plan == "slow":  # the browser is still typing the password when the sheet has closed
+        fill_login(name, after=time.time() + 0.7)
+    elif state == "closed" and plan != "refused":
         fill_login("someone@else.test" if plan == "misfilled" else name)
     send({**answer, "state": state, "escaped": state == "timeout"})
     send({"event": "touch", "sheet": False, "state": state})
