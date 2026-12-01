@@ -19,6 +19,16 @@ opens nothing), "interrupted" (the user got in before the first press, and the s
 opens while the user types, and the finger is read once they pause), "waiting" (the user types on for a while before
 the press can be made), "timeout" (nobody touches) or "refused" (the sheet
 closes without taking a touch). Otherwise the sheet opens, the finger is read, and it closes.
+A browser's list of saved accounts is what $HOME/saved-accounts says: {"accounts": [[name, site], ...], "suggested":
+how many of them show under an empty field (all, when left out), "rest": "stuck" when the row that shows the rest
+opens nothing, "words": "unknown" when the helper can't tell where the row under the accounts leads}. Its rows are in
+Spanish, as a list is in the user's language. With a name in the login field, which
+the stand-in for browser.js keeps in $HOME/login-name, it holds the accounts whose names begin with it. Without the
+file the browser lists nothing. Once the server says which row it presses, the sheet names that account, and when it
+closes the account is filled, which $HOME/login-filled says. $HOME/touch changes that too: "list-interrupted" (the
+user gets in while the first list is up), "wrong" or "password" (the first sheet is another account's, or asks for
+the Mac's password, and is cancelled), "misfilled" (another account is filled), "untouched" (it is filled with no
+touch asked for), "refused" and "timeout" as above, and "left" (an earlier call's sheet is cancelled first).
 Each line added to $FAKE_WINDOW_REPORTS goes out as a report. Run without `watch`, it logs its arguments like the
 other commands.
 """
@@ -37,6 +47,10 @@ modes = {}  # how each app was last lent: "borrowed", "front" or "pointer"
 fronts = []  # each time the server asked who is in front since an app was lent
 opened = set()  # apps it opened, which keep it running after `rest`
 watched = []  # each time the server waited at a passkey sheet
+begun = []  # each time the server asked for the front to press in a window out of sight
+picked = []  # the account whose row the server said it presses
+listed = []  # each time the server read the rows of a list of saved accounts
+ALL_PASSWORDS, REST_OF_SITE = "Otras contraseñas…", "Otras contraseñas de este sitio web…"
 writing = threading.Lock()
 
 
@@ -62,6 +76,57 @@ def relay_reports():
 def touch_plan():
     said = os.path.join(os.environ["HOME"], "touch")
     return open(said).read().strip() if os.path.exists(said) else ""
+
+
+def saved_accounts():
+    said = os.path.join(os.environ["HOME"], "saved-accounts")
+    return json.load(open(said)) if os.path.exists(said) else None
+
+
+def account_rows(saved, grown):
+    """The list as the browser shows it: the accounts, a line, and the row that leads on."""
+    said = os.path.join(os.environ["HOME"], "login-name")
+    name = open(said).read() if os.path.exists(said) else ""
+    accounts = saved["accounts"]
+    if grown:
+        shown, leads_on = accounts, ALL_PASSWORDS
+    elif name:
+        shown, leads_on = [found for found in accounts if found[0].casefold().startswith(name.casefold())], ALL_PASSWORDS
+    else:
+        count = saved.get("suggested", len(accounts))
+        shown, leads_on = accounts[:count], REST_OF_SITE if count < len(accounts) else ALL_PASSWORDS
+    rows = [{"texts": list(found), "at": [700, 340 + 42 * index], "selected": index == 0}
+            for index, found in enumerate(shown)]
+    bottom = 340 + 42 * len(shown)
+    leads = {} if saved.get("words") == "unknown" else {"to": "rest" if leads_on == REST_OF_SITE else "all"}
+    return rows + [{"texts": [], "at": [700, bottom], "selected": False},
+                   {"texts": [leads_on], "at": [700, bottom + 20], "selected": False, **leads}]
+
+
+def fill_login(name):
+    with open(os.path.join(os.environ["HOME"], "login-filled"), "w") as handle:
+        json.dump({"username": name, "password": True}, handle)
+
+
+def watch_account_sheet(command):
+    """The sheet a browser asks for the touch in before it fills the account whose row was pressed."""
+    plan, name = touch_plan(), picked[-1]
+    watched.append(command)
+    answer = {"id": command["id"], "sheet": True, "cancelled": False, "escaped": False, "done": False, "interrupted": 0}
+    if plan in ("wrong", "password") and len(watched) == 1:
+        send({"event": "touch", "sheet": True, "armed": True, "text": "AutoFill for “someone else”"})
+        send({"event": "touch", "sheet": False, "state": plan})
+        return send({**answer, "state": plan, "escaped": True})
+    if plan == "untouched":
+        fill_login(name)
+        return send({**answer, "state": "none", "sheet": False})
+    send({"event": "touch", "sheet": True, "armed": True, "text": f"AutoFill for “{name}” Touch ID to AutoFill."})
+    time.sleep(0.2)
+    state = "timeout" if plan == "timeout" else "closed"
+    if state == "closed" and plan != "refused":
+        fill_login("someone@else.test" if plan == "misfilled" else name)
+    send({**answer, "state": state, "escaped": state == "timeout"})
+    send({"event": "touch", "sheet": False, "state": state})
 
 
 def answer(command):
@@ -119,15 +184,35 @@ def answer(command):
         fronts.append(command)  # a click at a place asks twice: for the step, then for the place
         typed = {"typed": True} if name.startswith("Keys") and len(fronts) > 2 else {}
         send({"id": command["id"], "front": "Mail" if elsewhere else name, **covered, **typed})
+    elif "choices" in command:
+        if touch_plan() == "old":  # a helper from before it could read such a list says nothing
+            return
+        saved = saved_accounts()
+        if not begun or saved is None:  # nothing is asked of a window yet, or the browser lists nothing
+            return send({"id": command["id"], "state": "none"})
+        listed.append(command)
+        if touch_plan() == "list-interrupted" and len(listed) == 1:
+            return send({"id": command["id"], "state": "interrupted"})
+        grown = "unlike" in command
+        rows = account_rows(saved, grown and saved.get("rest") != "stuck")
+        reads = str(len(rows))
+        send({"id": command["id"], "state": "list", "window": 950 + len(begun), "rows": rows, "reads": reads,
+              **({"same": True} if grown and saved.get("rest") == "stuck" else {})})
+    elif "touchPick" in command:
+        picked.append(command["touchPick"])
     elif "touch" in command:
         plan = touch_plan()
+        begun.append(command)
         if plan == "old":
             return
         if plan == "busy":
             return send({"id": command["id"], "state": "busy", "front": "Mail"})
+        if plan == "left" and command.get("list"):  # an earlier call's sheet: cancelled, and the next try is free
+            os.remove(os.path.join(os.environ["HOME"], "touch"))
+            return send({"id": command["id"], "state": "left", "cancelled": True})
         if plan == "left":
             return send({"id": command["id"], "state": "sheet"})
-        if plan == "waiting":  # they were typing: the notch asks them to pause, and then they do
+        if plan == "waiting" and len(begun) == 1:  # they were typing: the notch asks them to pause, and then they do
             send({"event": "touch", "waiting": True})
             time.sleep(0.3)
         send({"id": command["id"], "state": "armed"})
@@ -141,6 +226,8 @@ def answer(command):
             if reply["pressed"]:
                 os.remove(said)
         send(reply)
+    elif "touchWatch" in command and picked:
+        watch_account_sheet(command)
     elif "touchWatch" in command:
         plan = touch_plan()
         watched.append(command)

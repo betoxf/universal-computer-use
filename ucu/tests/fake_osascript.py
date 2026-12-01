@@ -17,6 +17,10 @@ that goes to another site: with "referrer" in the file it came from the chat's p
 otherwise only the agent's word does. With $HOME/no-user-window the user has no Safari window, and with
 $HOME/tab-in-front the chat's tab is the one its window shows.
 
+A login page has a user-name field and a password field, unless its address has "step=password" (the name was asked
+a page earlier) or "step=user" (the password is asked a page later). The name typed into it is kept in
+$HOME/login-name, and what the browser filled is read from $HOME/login-filled, which the stand-in for ucu-window writes.
+
 $HOME/page-dialogs holds what a chat's own page raised and answered by itself, as a JSON list. The next step in such
 a page (one whose request has `calm`) reports it in its reply, once, as browser.js does.
 """
@@ -288,6 +292,45 @@ def answer(request, state, reply):
         host = tab["url"].split("://", 1)[-1].split("/", 1)[0].lower()
         src = "clipboard_intercept" if (request.get("click_ref") or request.get("click_selector")) else "code"
         return {"secret": "sk-proj-supersecret987654", "host": host, "source": src}
+    if op in ("login_field", "login_state"):
+        window = next(window for window in state["windows"] if window["window_id"] == request["window_id"])
+        tab = window["tabs"][request["tab_index"] - 1]
+        host = tab["url"].split("://", 1)[-1].split("/", 1)[0].lower()
+        home = os.environ["HOME"]
+        typed, done = os.path.join(home, "login-name"), os.path.join(home, "login-filled")
+        has_user, has_password = "step=password" not in tab["url"], "step=user" not in tab["url"]
+        filled = json.load(open(done)) if os.path.exists(done) else {}
+        name = filled.get("username") or (open(typed).read() if os.path.exists(typed) else "")
+        if op == "login_field":
+            before = name
+            if has_user and isinstance(request.get("username"), str) and request["username"] != name:
+                for path in (typed, done):
+                    if os.path.exists(path):
+                        os.remove(path)
+                if request["username"]:
+                    open(typed, "w").write(request["username"])
+                name, filled = request["username"], {}
+            in_sight = os.path.exists(os.path.join(home, "page-in-sight"))
+            return {"field": "username" if has_user else "password", "has_username": has_user,
+                    "has_password": has_password, "username": name if has_user else "", "username_before": before,
+                    "username_kept": False, "password_filled": bool(filled.get("password")) and has_password,
+                    "host": host, "point": [640, 300] if in_sight else None}
+        out = {"host": host, "has_username": has_user, "has_password": has_password,
+               "username": name if has_user else "", "password_filled": bool(filled.get("password")) and has_password,
+               "autofilled": bool(filled)}
+        if isinstance(request.get("expect"), str):
+            out["matches"] = name.casefold() == request["expect"].casefold() if has_user else None
+            if out["matches"] is False and request.get("clear"):
+                for path in (typed, done):
+                    if os.path.exists(path):
+                        os.remove(path)
+                out["cleared"] = True
+        if request.get("submit") and out.get("matches") is not False and filled \
+                and (out["password_filled"] or not has_password):
+            out["submitted"] = True
+            if not has_password:
+                out["needs_next_step"] = True
+        return out
     if op == "watch_login_autofill":
         window = next(window for window in state["windows"] if window["window_id"] == request["window_id"])
         tab = window["tabs"][request["tab_index"] - 1]

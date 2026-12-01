@@ -1232,6 +1232,217 @@ const OPS = {
     }));
   },
 
+  // Find the field a saved account is asked for at, and don't press it: the user-name field where the page shows
+  // one, or else the password field. ucu presses it where it is on the screen, and the browser lists the accounts
+  // it has saved for the page under it. With `username`, that text goes into the user-name field first, and an empty
+  // one clears it: the browser lists the accounts whose names begin with what the field holds when it is pressed.
+  // The reply never holds a password, only whether there is one.
+  login_field(req) {
+    const { win, tab } = tabOf(req);
+    return onScreen(win, page(tab, function (a) {
+      const host = (location.host || "").toLowerCase();
+      const allDocs = function (root) {
+        const out = [root];
+        const frames = root.querySelectorAll ? root.querySelectorAll("iframe") : [];
+        for (let i = 0; i < frames.length; i++) {
+          try {
+            const d = frames[i].contentDocument;
+            if (d && out.indexOf(d) === -1) out.push.apply(out, allDocs(d));
+          } catch (e) {}
+        }
+        return out;
+      };
+      const queryAll = function (sel, scope) {
+        if (scope && scope !== document) return Array.prototype.slice.call(scope.querySelectorAll(sel));
+        const out = [], docs = allDocs(document);
+        for (let i = 0; i < docs.length; i++) {
+          const list = docs[i].querySelectorAll(sel);
+          for (let j = 0; j < list.length; j++) out.push(list[j]);
+        }
+        return out;
+      };
+      const isVisible = function (el) {
+        if (!el || el.disabled || el.readOnly) return false;
+        const view = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+        const s = view.getComputedStyle(el);
+        return s.display !== "none" && s.visibility !== "hidden" && el.getClientRects().length > 0;
+      };
+      const hintOf = function (el) {
+        return [el.type, el.autocomplete, el.name, el.id, el.placeholder, el.getAttribute("aria-label")].join(" ").toLowerCase();
+      };
+      const pwd = queryAll("input[type=password]").find(isVisible) || null;
+      const scope = (pwd && pwd.form) || document;
+      const inputs = queryAll(
+        "input:not([type=password]):not([type=hidden]):not([type=submit]):not([type=button]):not([type=checkbox]):not([type=radio])",
+        scope
+      ).filter(isVisible);
+      const score = function (el) {
+        const hint = hintOf(el);
+        if (el.type === "email" || /username|email|login|identifier/.test(hint)) return 3;
+        if (/user|account|phone/.test(hint)) return 2;
+        return el.type === "text" || !el.type ? 1 : 0;
+      };
+      inputs.sort(function (x, y) { return score(y) - score(x); });
+      const user = inputs.find(function (el) { return score(el) > 0; }) || null;
+      if (!user && !pwd) throw new Error("No visible login fields found on " + host);
+      // A page that asked for the name a step earlier often keeps it in a field nobody sees.
+      const kept = user ? null : queryAll("input[type=hidden],input[autocomplete~=username]", scope).find(function (el) {
+        return el.value && /user|email|login|identifier/.test(hintOf(el));
+      }) || null;
+      const before = String((user || kept || { value: "" }).value || "").trim();
+      if (a.username !== null && user && user.value !== a.username) {
+        const doc = user.ownerDocument || document, view = doc.defaultView || window;
+        // A list the browser has up under the field stays as it was when the field's text changes by script. It
+        // goes when the field loses the focus, and the next press puts up the list for the new text.
+        if (doc.activeElement === user) user.blur();
+        user.focus();
+        let ok = false;
+        try {
+          user.select();
+          ok = (a.username === "" ? (user.value === "" || doc.execCommand("delete", false, null))
+                                  : doc.execCommand("insertText", false, a.username)) && String(user.value) === a.username;
+        } catch (e) {}
+        if (!ok) {
+          Object.getOwnPropertyDescriptor(view.HTMLInputElement.prototype, "value").set.call(user, a.username);
+          user.dispatchEvent(new view.InputEvent("input", { bubbles: true, data: a.username, inputType: "insertText" }));
+        }
+      }
+      const target = (a.prefer === "password" && pwd) ? pwd : (user || pwd);
+      target.scrollIntoView({ block: "center", behavior: "instant" });
+      const view = (target.ownerDocument && target.ownerDocument.defaultView) || window;
+      const r = target.getBoundingClientRect();
+      let left = r.x + r.width / 2, top = r.y + r.height / 2;
+      for (let frame = view.frameElement; frame; frame = frame.ownerDocument.defaultView.frameElement) {
+        const box = frame.getBoundingClientRect();
+        left += box.x + frame.clientLeft;
+        top += box.y + frame.clientTop;
+      }
+      const spot = document.visibilityState !== "visible" ? null
+        : [Math.max(0, window.outerWidth - window.innerWidth) + left, window.outerHeight - window.innerHeight + top];
+      return {
+        field: target === user ? "username" : "password",
+        has_username: !!user,
+        has_password: !!pwd,
+        username: String((user || kept || { value: "" }).value || "").trim(),
+        username_before: before,
+        username_kept: !user && !!kept,
+        password_filled: !!(pwd && pwd.value),
+        host,
+        spot,
+      };
+    }, { username: typeof req.username === "string" ? req.username : null, prefer: req.prefer || null }));
+  },
+
+  // What the login fields hold after the browser filled them: the user name, and whether there is a password,
+  // never the password. With `expect`, the user name has to be that one. If it is, and `submit` is set, the form
+  // goes on. If it is another, what was filled is taken out again with `clear`, so that the wrong account isn't sent.
+  login_state(req) {
+    const { tab } = tabOf(req);
+    return page(tab, function (a) {
+      const host = (location.host || "").toLowerCase();
+      const allDocs = function (root) {
+        const out = [root];
+        const frames = root.querySelectorAll ? root.querySelectorAll("iframe") : [];
+        for (let i = 0; i < frames.length; i++) {
+          try {
+            const d = frames[i].contentDocument;
+            if (d && out.indexOf(d) === -1) out.push.apply(out, allDocs(d));
+          } catch (e) {}
+        }
+        return out;
+      };
+      const queryAll = function (sel, scope) {
+        if (scope && scope !== document) return Array.prototype.slice.call(scope.querySelectorAll(sel));
+        const out = [], docs = allDocs(document);
+        for (let i = 0; i < docs.length; i++) {
+          const list = docs[i].querySelectorAll(sel);
+          for (let j = 0; j < list.length; j++) out.push(list[j]);
+        }
+        return out;
+      };
+      const isVisible = function (el) {
+        if (!el || el.disabled || el.readOnly) return false;
+        const view = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+        const s = view.getComputedStyle(el);
+        return s.display !== "none" && s.visibility !== "hidden" && el.getClientRects().length > 0;
+      };
+      const hintOf = function (el) {
+        return [el.type, el.autocomplete, el.name, el.id, el.placeholder, el.getAttribute("aria-label")].join(" ").toLowerCase();
+      };
+      const pwd = queryAll("input[type=password]").find(isVisible) || null;
+      const scope = (pwd && pwd.form) || document;
+      const inputs = queryAll(
+        "input:not([type=password]):not([type=hidden]):not([type=submit]):not([type=button]):not([type=checkbox]):not([type=radio])",
+        scope
+      ).filter(isVisible);
+      const score = function (el) {
+        const hint = hintOf(el);
+        if (el.type === "email" || /username|email|login|identifier/.test(hint)) return 3;
+        if (/user|account|phone/.test(hint)) return 2;
+        return el.type === "text" || !el.type ? 1 : 0;
+      };
+      inputs.sort(function (x, y) { return score(y) - score(x); });
+      const user = inputs.find(function (el) { return score(el) > 0; }) || null;
+      const kept = user ? null : queryAll("input[type=hidden],input[autocomplete~=username]", scope).find(function (el) {
+        return el.value && /user|email|login|identifier/.test(hintOf(el));
+      }) || null;
+      const named = user || kept;
+      const name = String((named || { value: "" }).value || "").trim();
+      const filledBy = function (el) {
+        try { return !!el && (el.matches(":autofill") || el.matches(":-webkit-autofill")); } catch (e) { return false; }
+      };
+      const out = {
+        host,
+        has_username: !!user,
+        has_password: !!pwd,
+        username: name,
+        password_filled: !!(pwd && pwd.value),
+        autofilled: filledBy(pwd) || filledBy(user),
+      };
+      if (a.expect !== null) {
+        // A page that shows no name to compare can't say: the sheet that asked for the touch named the account.
+        out.matches = named ? name.toLowerCase() === a.expect.toLowerCase() : null;
+        if (out.matches === false && a.clear) {
+          const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+          [user, pwd].forEach(function (el) {
+            if (!el || !el.value) return;
+            setter.call(el, "");
+            el.dispatchEvent(new Event("input", { bubbles: true }));
+            el.dispatchEvent(new Event("change", { bubbles: true }));
+          });
+          out.cleared = true;
+        }
+      }
+      const last = pwd && pwd.value ? pwd : (user && user.value ? user : null);
+      if (a.submit && last && out.matches !== false && (out.password_filled || !pwd)) {
+        const doc = last.ownerDocument || document;
+        const form = last.form;
+        const nextBtn = Array.prototype.find.call(
+          doc.querySelectorAll("button,[role=button],input[type=submit]"),
+          function (el) {
+            if (!isVisible(el)) return false;
+            const t = (el.innerText || el.value || el.getAttribute("aria-label") || "").trim();
+            return /^(next|continue|sign\s*in|log\s*in|submit|verify)$/i.test(t);
+          }
+        );
+        const formBtn = form && Array.prototype.find.call(
+          form.querySelectorAll("button[type=submit],input[type=submit],button:not([type=button])"),
+          isVisible
+        );
+        const btn = formBtn || nextBtn;
+        if (btn) {
+          btn.click();
+          out.submitted = true;
+        } else if (form) {
+          form.requestSubmit ? form.requestSubmit() : form.submit();
+          out.submitted = true;
+        }
+        if (out.submitted && !pwd) out.needs_next_step = true;
+      }
+      return out;
+    }, { expect: typeof req.expect === "string" ? req.expect : null, clear: !!req.clear, submit: !!req.submit });
+  },
+
   // Focus the login field so Safari/Chrome's native Apple Passwords AutoFill offers the matching account with Touch ID,
   // then blindly capture the filled username + password as soon as AutoFill populates them (never echoing to LLM).
   watch_login_autofill(req) {
