@@ -485,8 +485,11 @@ Sensitive actions don't need to interrupt your window or put passwords and API k
   the form itself. ucu never gets the password. It reads whether the password field carries Safari's own mark of
   having filled it, checks that the user name is the one whose row it pressed, and only then sends the form. Safari
   types a password a character at a time, and a key of yours can land in the field too, so a password without that
-  mark is taken out again and nothing is sent. On a page that asks for the name first, Safari filled the name at a
-  touch and, on the step after, the password with no second one.
+  mark is taken out again and nothing is sent. For a while after a touch, Safari fills that same account again
+  without asking for another: on a page that asks for the name first it filled the name at a touch and the password
+  on the next step with none, and it filled the account once more half a minute after a touch with none. A
+  different account got the sheet again half a minute after a touch. The result says `touched: false` for a fill
+  Safari asked no touch for, and the notch names the account that was filled either way.
 
   Safari lists its accounts only while it is the app in front, so ucu waits for a pause of yours, a longer one than
   for a touch (1.5 s after a key, 0.8 s after the mouse). If you were at work in the last 5 seconds, the notch says
