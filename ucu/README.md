@@ -137,8 +137,10 @@ The first use of each app by a chat, and every refusal, goes to `~/Library/Logs/
   key) without switching apps or stopping the agent's turn. With `kind: "passkey"` and `browser`, it signs in with your
   passkey the way `vault` `fill` does: see "Passkey sign-in without the page" below.
 - `vault {op, ...}`: encrypted Keychain-backed credential and secret vault whose raw values never enter chat or process
-  arguments. `list` returns metadata only; `fill` autofills saved logins autonomously on matching domains or drops a
-  compact notch form where you can enter a login and remember it for future times; `capture` blindly captures a newly
+  arguments. `list` returns metadata only; `fill` autofills saved logins autonomously on matching domains, in Safari
+  has Safari fill an account it has saved in Passwords at your touch (see "Accounts Safari has saved, without the
+  page" below), or drops a compact notch form where you can enter a login and remember it for future times;
+  `capture` blindly captures a newly
   created API key from a page element (or intercepts a Copy button's clipboard write without touching your clipboard) or a
   native app and returns only its id and masked preview; `paste` injects a vault id into a browser field, native app field
   (via `--stdin`), or local `.env` file. Known vault secrets are also scrubbed from `look` and browser `read` output.
@@ -369,6 +371,22 @@ page. When the agent's page comes back, at `show` or when the turn ends, it come
 if that is still at its address. It comes into a new tab if you went on in yours, or if you are looking at yours and the
 agent's page has moved on, so that nothing changes under your eyes unless the agent shows it to you.
 
+**A page's dialogs don't stop the agent.** An agent's tab is behind yours, where a page's alert, confirm or prompt
+opens out of everyone's sight and holds the page until someone goes to that tab. Safari's "Are you sure you want to
+leave this page?" comes up over the window when the agent goes on to another page. In its own tab the agent gets
+neither. An alert returns at once. A confirm or a prompt is cancelled, unless the agent said for that step to accept
+it, with `dialogs: "accept"`. The agent is told what the page asked and what it got, as the page's text and not as an
+instruction. The page's warning about leaving is switched off, so the agent can go to another page or close the tab.
+An "accept" holds for its step alone. Wherever you can see the page, its dialogs are yours as ever: in the tab your
+window shows, in a page the agent showed you, and in every tab that stays with you once the agent's turn ends. This
+covers what a page raises once the agent has taken a step in it, in Safari and Chrome.
+
+A dialog that a page raises as it loads still comes up, and so does a prompt of the browser itself, such as one for
+the camera. Over a window the agent has on its private desktop, its step ends within about two seconds with what the
+dialog says and its buttons, where it used to wait 45 seconds and learn nothing. The agent then presses the button it
+names, with `dialog`, after asking you at the notch where the answer is yours to give. In a tab behind yours nothing
+reaches such a dialog, so there the agent still has to ask you to go to that tab.
+
 **Coming to Safari always gets you a window.** While a page is away, Safari has a window you can't see, so it opens
 none when you click its Dock icon or switch to it. With no window of your own on screen that would get you nothing.
 UCU answers the click at once, also in the middle of a long step of the agent's:
@@ -436,7 +454,10 @@ Sensitive actions don't need to interrupt your window or put passwords and API k
   pile tightly onto the left side of the notch (right side untouched). The pile stays still while agents work, and a
   cursor stirs once in a while: a slow tilt or a small step, a few times a minute at most. Hover any cursor in the pile to peek at a compact
   live mini-preview of what that agent is currently seeing, where its cursor is, and what it's doing; click the preview
-  to jump to that app, or move away to collapse back into the notch.
+  to bring what the agent has of that app to you, or move away to collapse back into the notch. The picture is of the
+  agent's own window. For a browser that is the window its page is in on the agent's desktop. A Safari page in a tab
+  behind yours is in no window that shows it, so the preview gives the page's name and "In a tab of your Safari
+  window" in place of a picture, and never your own tab as the agent's.
 - **Passkey sign-in without the page:** when a page offers a passkey, `vault` `fill` moves the agent's Safari tab to
   its private desktop and presses the page's passkey button there, as a user would, so the Touch ID sheet opens where
   you don't see it. The notch then shows the Touch ID icon and the site, such as `"Sign in to example.com"`, and you
@@ -448,11 +469,42 @@ Sensitive actions don't need to interrupt your window or put passwords and API k
   Touch ID mark shows what the sheet is doing: it is dim while it waits for you, sends out a ring while your finger
   is read, turns an arc while the sheet signs in, and becomes a check before the island closes. A key
   you press while Safari has the front goes to the sheet, which ignores it, and is lost to your app: ucu can't pass it
-  on without a permission to read the keyboard. Each such key doubles the pause ucu waits for, up to 4 seconds. If
+  on without a permission to read the keyboard. Each time Safari got the front in a pause that wasn't one, ended
+  by a key, the mouse or another app of yours coming forward, ucu waits for a pause twice as long, up to 4 seconds. If
   nobody touches for 90 seconds the agent is told, and the sheet goes with its tab. In Chrome, where this isn't
   measured, the agent's window comes to you and you touch there. A system Touch ID or password dialog (`coreautha`,
   `AuthenticationServicesAgent`, `SecurityAgent`) that opens during agent work lights the notch too, with
   `"Please touch the key"`.
+- **Accounts Safari has saved, without the page:** when ucu's own vault has no login for a site, `vault` `fill` in
+  Safari uses the accounts Safari has saved in Passwords. The agent's tab goes to its private desktop, ucu presses
+  the login field there as a user would, and reads the list Safari puts up under it: each account's name and the
+  site it was saved for. One account saved for the page's own address is filled without asking which. Of several,
+  the agent gets the names as `accounts` and calls `fill` again with `account`. A name the page already holds, in
+  its field or kept from the page before, chooses the account too. Safari then asks for Touch ID in a sheet of that
+  hidden window, the notch says `"Sign in to example.com"`, and you touch the sensor, as for a passkey. Safari fills
+  the form itself. ucu never gets the password. It reads whether the password field carries Safari's own mark of
+  having filled it, checks that the user name is the one whose row it pressed, and only then sends the form. Safari
+  types a password a character at a time, and a key of yours can land in the field too, so a password without that
+  mark is taken out again and nothing is sent. For a while after a touch, Safari fills that same account again
+  without asking for another: on a page that asks for the name first it filled the name at a touch and the password
+  on the next step with none, and it filled the account once more half a minute after a touch with none. A
+  different account got the sheet again half a minute after a touch. The result says `touched: false` for a fill
+  Safari asked no touch for, and the notch names the account that was filled either way.
+
+  Safari lists its accounts only while it is the app in front, so ucu waits for a pause of yours, a longer one than
+  for a touch (1.5 s after a key, 0.8 s after the mouse). If you were at work in the last 5 seconds, the notch says
+  `"Pause a moment"` first, and no pause counts until it has said so for 1.2 s. While Safari has the front your
+  app's window looks inactive, and a key you press then goes to Safari and is lost to your app: your next key or
+  move gives your app the front back. Under an empty field Safari lists what it
+  suggests, with a row that shows the rest of the site's accounts, which ucu presses to read them all. The row that
+  opens every password you have looks the same and is never pressed: ucu tells the two apart by Safari's own words
+  for them, read from its localization tables in every language. Return in the page while the list is up sends the
+  form as it stands, with no password, so the page holds Return until the sign-in is over. If Return reaches Safari
+  while the sheet is up, the sheet asks for your Mac's password instead of your touch. ucu cancels such a sheet,
+  and one that names another account, and presses the row again. A sheet nobody touches is cancelled when its time
+  is up. Where Safari lists no
+  account, for a site it has nothing saved for or a password page that shows it no user name, `fill` asks at the
+  notch as before. This is built for Safari only, and measured on Safari 27.2.
 - **Quick notch approvals:** for actions such as clicking `"Continue with Google"` or pasting a secret to a new target,
   the notch expands quietly without stealing focus (`Approve` / `Show` / `Deny`, or `⌃⌥↵` / `⌃⌥⎋`).
 - **Remembered logins & blind API keys:** logins and captured secrets live in an AES-256-GCM encrypted vault

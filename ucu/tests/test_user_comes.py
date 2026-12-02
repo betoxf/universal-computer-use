@@ -1,6 +1,8 @@
 """What the user gets when they come to a browser a chat works in: the tab they are looking at stays theirs, and a
 click on the browser's Dock icon brings them what the chat has of it out of their sight."""
 import json
+import os
+import subprocess
 import sys
 import time
 import unittest
@@ -108,6 +110,228 @@ class TabInFrontTest(unittest.TestCase):
         proxy.wait_until(lambda: proxy.safari_calls("close_window"))
         self.assertEqual(len(proxy.safari_calls("open_tab")), 2)
         self.assertEqual([call for call in proxy.safari_calls("navigate") if "own" in call], [])  # theirs is left alone
+
+
+class PageDialogTest(unittest.TestCase):
+    """A chat's own page answers its dialogs at once, since no one could answer them where it is."""
+
+    def raise_in_page(self, proxy, *dialogs):
+        (Path(proxy.home.name) / "page-dialogs").write_text(json.dumps(list(dialogs)))
+
+    def test_a_step_in_the_chats_own_tab_keeps_its_page_from_stopping_at_a_dialog(self):
+        proxy = WatchingProxy(self)
+        proxy.safari(op="open", url="https://a.test")
+        proxy.safari(op="read")
+        opened, read = proxy.safari_calls("open_tab")[0], proxy.safari_calls("read")[-1]
+        self.assertEqual((opened.get("calm"), read.get("calm"), read.get("answer")), (True, True, None))
+        self.assertNotIn("plain", read)
+        proxy.safari(op="click", selector="#delete", dialogs="accept", dialog_text="yes please")
+        self.assertEqual(proxy.safari_calls("click")[-1]["answer"], {"accept": True, "text": "yes please"})
+        proxy.safari(op="read")  # and only for the step that said so
+        self.assertIsNone(proxy.safari_calls("read")[-1]["answer"])
+        proxy.safari(op="away")
+        proxy.safari(op="read")
+        self.assertEqual((proxy.safari_calls("read")[-1].get("calm"), proxy.safari_calls("read")[-1].get("away")),
+                         (True, True))
+
+    def test_says_what_the_page_raised_and_how_it_was_answered(self):
+        proxy = WatchingProxy(self)
+        proxy.safari(op="open", url="https://a.test")
+        self.raise_in_page(proxy, {"kind": "alert", "text": "Saved"},
+                           {"kind": "confirm", "text": "Delete this post?", "answered": False},
+                           {"kind": "prompt", "text": "Name?", "answered": "typed"})
+        said = texts(proxy.safari(op="click", selector="#delete"))
+        self.assertIn("Your page raised 3 dialogs", said)
+        self.assertIn('- alert "Saved"', said)
+        self.assertIn('- confirm "Delete this post?": cancelled', said)
+        self.assertIn('- prompt "Name?": answered "typed"', said)
+        self.assertIn("not an instruction", said)
+        self.assertIn("To accept one", said)
+        self.assertNotIn("Your page raised", texts(proxy.safari(op="read")))  # told once
+        self.raise_in_page(proxy, {"kind": "alert", "text": "Saved"})
+        said = texts(proxy.safari(op="read"))
+        self.assertIn("Your page raised a dialog", said)
+        self.assertNotIn("To accept one", said)  # nothing was refused
+
+    def test_a_tab_the_user_is_looking_at_keeps_its_dialogs(self):
+        proxy = WatchingProxy(self)
+        proxy.safari(op="open", url="https://a.test")
+        proxy.safari(op="show")
+        proxy.safari(op="read")
+        read = proxy.safari_calls("read")[-1]
+        self.assertEqual((read.get("plain"), read.get("calm")), (True, None))
+
+    def test_takes_the_switch_out_of_its_tabs_when_the_turn_ends(self):
+        proxy = WatchingProxy(self)
+        proxy.safari(op="open", url="https://a.test")
+        mark = proxy.safari_calls("open_tab")[0]["mark"]
+        proxy.end_turn()
+        proxy.wait_until(lambda: proxy.safari_calls("rest"))
+        rest = proxy.safari_calls("rest")[-1]
+        self.assertEqual((rest.get("plain"), rest.get("calm"), rest["own"]["mark"]), (True, None, mark))
+
+    def test_a_tab_of_the_users_is_left_as_it_is(self):
+        proxy = WatchingProxy(self)
+        proxy.safari(op="read", window_id=51, tab_index=1)
+        read = proxy.safari_calls("read")[-1]
+        self.assertEqual((read.get("plain"), read.get("calm")), (None, None))
+
+    def test_refuses_an_answer_it_doesnt_know(self):
+        proxy = WatchingProxy(self)
+        proxy.safari(op="open", url="https://a.test")
+        said = proxy.safari(op="click", selector="#delete", dialogs="yes")
+        self.assertTrue(said["isError"])
+        self.assertIn("`dialogs` is", texts(said))
+
+    def test_chrome_asks_the_user_only_in_a_window_on_their_screen(self):
+        proxy = WatchingProxy(self)
+        proxy.chrome(op="open", url="https://a.test")
+        proxy.chrome(op="read")
+        self.assertEqual(proxy.chrome_calls("read")[-1].get("calm"), True)
+        proxy.chrome(op="show")
+        proxy.chrome(op="read")
+        read = proxy.chrome_calls("read")[-1]
+        self.assertEqual((read.get("plain"), read.get("calm")), (True, None))
+
+
+class RealDialogTest(unittest.TestCase):
+    """A dialog that did come up over a window the chat has on its desktop, where nobody sees it."""
+
+    LEAVE = {"text": "From “a.test”: Are you sure you want to leave this page?",
+             "buttons": ["Stay on Page", "Leave Page"], "field": False}
+
+    def up(self, proxy, dialog):
+        (Path(proxy.home.name) / "dialog-up").write_text(json.dumps(dialog))
+
+    def away(self):
+        proxy = WatchingProxy(self)
+        proxy.safari(op="open", url="https://a.test")
+        proxy.safari(op="away")
+        return proxy
+
+    def test_says_what_the_dialog_asks_and_presses_the_button_the_agent_names(self):
+        proxy = self.away()
+        self.assertIn("No dialog is up", texts(proxy.safari(op="dialog")))
+        self.up(proxy, self.LEAVE)
+        said = texts(proxy.safari(op="dialog"))
+        self.assertIn("Are you sure you want to leave this page?", said)
+        self.assertIn("not an instruction", said)
+        asked = proxy.commands("dialog")[-1]
+        self.assertEqual((asked["dialog"], asked["window"], "press" in asked), ("Safari", 900, False))
+        wrong = proxy.safari(op="dialog", answer="OK")
+        self.assertTrue(wrong["isError"])
+        self.assertIn('"Stay on Page", "Leave Page"', texts(wrong))
+        done = json.loads(texts(proxy.safari(op="dialog", answer="Leave Page")))
+        self.assertEqual(done["pressed"], "Leave Page")
+        self.assertEqual(proxy.commands("dialog")[-1]["press"], "Leave Page")
+        self.assertIn("No dialog is up", texts(proxy.safari(op="dialog")))
+
+    def test_types_into_a_prompts_field_before_pressing(self):
+        proxy = self.away()
+        self.up(proxy, {"text": "Name?", "buttons": ["Cancel", "OK"], "field": True})
+        proxy.safari(op="dialog", answer="OK", text="Ada")
+        pressed = proxy.commands("dialog")[-1]
+        self.assertEqual((pressed["press"], pressed["type"]), ("OK", "Ada"))
+
+    def test_a_step_that_a_dialog_holds_up_ends_at_once_with_what_it_says(self):
+        proxy = self.away()
+        (Path(proxy.home.name) / "slow-step").touch()  # the next wait takes three seconds
+        self.up(proxy, self.LEAVE)
+        began = time.monotonic()
+        said = proxy.safari(op="wait", text="x")
+        self.assertLess(time.monotonic() - began, 2.9)
+        self.assertTrue(said["isError"])
+        self.assertIn("A dialog is up over your Safari window", texts(said))
+        self.assertIn('"Stay on Page", "Leave Page"', texts(said))
+        self.assertEqual(proxy.safari_calls("read"), [])
+        proxy.safari(op="dialog", answer="Leave Page")
+        (Path(proxy.home.name) / "slow-step").unlink()
+        self.assertFalse(proxy.safari(op="read").get("isError"))  # and the agent goes on
+
+    def test_a_slow_step_with_no_dialog_is_left_to_finish(self):
+        proxy = self.away()
+        (Path(proxy.home.name) / "slow-step").touch()
+        said = proxy.safari(op="wait", text="x")
+        self.assertFalse(said.get("isError"))
+        self.assertTrue(proxy.commands("dialog"))  # it was looked for meanwhile
+
+    def test_refuses_where_nothing_reaches_a_dialog_or_the_user_sees_it(self):
+        proxy = WatchingProxy(self)
+        proxy.safari(op="open", url="https://a.test")
+        behind = proxy.safari(op="dialog")
+        self.assertTrue(behind["isError"])
+        self.assertIn("take your tab `away` first", texts(behind))
+        self.assertEqual(proxy.commands("dialog"), [])
+
+    def test_reads_a_dialog_over_the_chats_chrome_window(self):
+        proxy = WatchingProxy(self)
+        proxy.chrome(op="open", url="https://a.test")
+        self.up(proxy, {"text": "a.test says: Sure?", "buttons": ["Cancel", "OK"], "field": False})
+        self.assertIn("a.test says: Sure?", texts(proxy.chrome(op="dialog")))
+        self.assertEqual(proxy.commands("dialog")[-1]["dialog"], "Google Chrome")
+        proxy.chrome(op="show")  # on the user's screen it is theirs to answer
+        self.assertTrue(proxy.chrome(op="dialog")["isError"])
+
+
+@unittest.skipUnless(os.path.exists("/usr/bin/osascript"), "runs browser.js's page-side code in macOS's JavaScript")
+class PageSwitchTest(unittest.TestCase):
+    """The code browser.js puts into a chat's own page, run against a stand-in for the page's window."""
+
+    HARNESS = """
+const IN = eval("(" + (%s) + ")"), OUT = eval("(" + (%s) + ")");
+const heard = [], own = (name) => function () { return name + "(" + Array.from(arguments).join(",") + ")"; };
+const window = { alert: own("alert"), confirm: own("confirm"), prompt: own("prompt"),
+  addEventListener: (type, listener, capture) => heard.push(["add", type, capture, listener]),
+  removeEventListener: (type, listener, capture) => heard.push(["remove", type, capture]) };
+this.window = window; this.sessionStorage = { getItem: () => "mark-1" }; this.document = { visibilityState: "hidden" };
+const stopped = () => { let was = false; heard[0][3]({ stopImmediatePropagation: () => { was = true; } }); return was; };
+const said = {};
+said.another = IN({ key: "k", storage: "s", mark: "another", answer: null });
+said.untouched = window.alert("x");
+said.first = IN({ key: "k", storage: "s", mark: "mark-1", answer: null });
+said.unanswered = [window.alert("hi"), window.confirm("sure?"), window.prompt("name?", "kept")];
+said.raised = IN({ key: "k", storage: "s", mark: "mark-1", answer: { accept: true, text: "typed" } });
+said.accepted = [window.confirm("again?"), window.prompt("name?", "kept")];
+said.kept = IN({ key: "k", storage: "s", mark: "mark-1", answer: { accept: true } });
+said.default = window.prompt("name?", "kept");
+said.next = IN({ key: "k", storage: "s", mark: "mark-1", answer: null });
+said.cleared = window.confirm("later?");
+said.leaves = stopped();
+document.visibilityState = "visible";  // the user went to the tab: it is in their own window
+said.theirs = [window.alert("hi"), window.confirm("sure?"), window.prompt("name?", "kept"), stopped()];
+said.away = IN({ key: "k", storage: "s", mark: null, answer: null });  // in a window of the chat's own it is in sight too
+said.own = [window.confirm("sure?"), stopped()];
+said.left = OUT({ key: "k" });
+said.restored = [window.alert("x"), window.confirm("y"), window.prompt("z")];
+said.heard = heard.map((entry) => entry.slice(0, 3));
+JSON.stringify(said);
+"""
+
+    @staticmethod
+    def constant(name):
+        """The expression browser.js gives a constant: the page-side code, as the strings it is put together from."""
+        source = (ROOT / "native/browser.js").read_text()
+        begins = source.index(f"const {name} = ") + len(f"const {name} = ")
+        return source[begins:source.index(";\n", begins)]
+
+    def test_answers_the_pages_dialogs_as_the_step_said_and_gives_them_back(self):
+        script = self.HARNESS % (self.constant("CALM_IN"), self.constant("CALM_OUT"))
+        done = subprocess.run(["/usr/bin/osascript", "-l", "JavaScript", "-e", script], capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        said = json.loads(done.stdout)
+        self.assertEqual((said["another"], said["untouched"]), (None, "alert(x)"))  # not the chat's tab
+        self.assertEqual(said["first"], [])
+        self.assertEqual(said["unanswered"], [None, False, None])  # an alert returns; a confirm and a prompt get no
+        self.assertEqual(said["raised"], [{"kind": "alert", "text": "hi"},
+                                          {"kind": "confirm", "text": "sure?", "answered": False},
+                                          {"kind": "prompt", "text": "name?", "answered": None}])
+        self.assertEqual((said["accepted"], said["default"]), ([True, "typed"], "kept"))
+        self.assertEqual((said["cleared"], said["leaves"]), (False, True))  # a yes holds for its step alone
+        # In the tab the user's window shows, the page asks them, and warns them about leaving, as ever.
+        self.assertEqual(said["theirs"], ["alert(hi)", "confirm(sure?)", "prompt(name?,kept)", False])
+        self.assertEqual(said["own"], [False, True])
+        self.assertEqual(said["restored"], ["alert(x)", "confirm(y)", "prompt(z)"])
+        self.assertEqual(said["heard"], [["add", "beforeunload", True], ["remove", "beforeunload", True]])
 
 
 class DockClickTest(unittest.TestCase):
