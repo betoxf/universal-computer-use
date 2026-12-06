@@ -357,6 +357,15 @@ class IslandApprovalAndPasskeyTest(unittest.TestCase):
         self.assertTrue(later)
         self.assertEqual({json.dumps(call.get("answer")) for call in later}, {"null"})
 
+    def test_tells_the_notch_where_the_chrome_window_lies_after_its_desktop_moved(self):
+        proxy = FakeIslandProxy(self)
+        proxy.chrome(op="open", url="https://a.test")
+        proxy.wait_until(lambda: self.page_states(proxy, "Google Chrome")
+                         and self.page_states(proxy, "Google Chrome")[-1].get("window_place") == [-1900, -1160])
+        (Path(proxy.home.name) / "desktop-moved").touch()  # another chat's desktop went, and macOS moved this one
+        proxy.chrome(op="read")
+        proxy.wait_until(lambda: self.page_states(proxy, "Google Chrome")[-1].get("window_place") == [-3820, -2360])
+
     def test_tells_the_notch_where_the_chats_chrome_window_lies(self):
         proxy = FakeIslandProxy(self)
         proxy.chrome(op="open", url="https://a.test")

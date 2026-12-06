@@ -1719,9 +1719,15 @@ class BrowserWorkspace:
         ids aren't the window server's, so the chat's window is named by where it was put on the agent's desktop,
         and the notch app pictures the window it finds there or none. On the user's screen they may be on a tab of
         their own in it, and a hidden window has no picture: then a line says where the page is instead."""
-        place = self.place or {}
         if self.window is None:
             return {"picture": False}
+        if self.shown and not self.shared:
+            # macOS moves a chat's desktop, and the window with it, when another chat's desktop goes away. Named
+            # by where it was put at first, the window was then found nowhere, and the preview stayed empty.
+            bounds = (self.server.windows.ask({"desktop": True}, 1.0) or {}).get("bounds")
+            if bounds:
+                self.place = {**(self.place or {"width": 1280, "height": 900}), "x": bounds[0] + 20, "y": bounds[1] + 40}
+        place = self.place or {}
         if self.shown and not self.shared and "x" in place and "y" in place:
             return {"picture": True, "window_place": [place["x"], place["y"]]}
         return {"picture": False, "note": (self.SHARED_PLACE if self.shared else self.HIDDEN_PLACE).format(self.app)}
