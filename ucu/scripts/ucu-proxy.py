@@ -595,6 +595,98 @@ def write_env_secret(path_str, key, secret):
     return "updated" if replaced else "added"
 
 
+# --- what ucu needs from macOS and the browsers -----------------------------------
+PERMISSIONS_PUT_OFF = Path.home() / "Library/Application Support/ucu/permissions-put-off.json"
+PERMISSIONS_EVERY = float(os.environ.get("UCU_PERMISSIONS_EVERY") or 3)    # how often the notch's list is read again
+PERMISSIONS_WATCH = float(os.environ.get("UCU_PERMISSIONS_WATCH") or 300)  # and for how long, at most
+PANE = "x-apple.systempreferences:com.apple.preference.security?Privacy_"
+CHROME_PROFILES = Path.home() / "Library/Application Support/Google/Chrome"
+
+
+def chrome_allows_javascript():
+    """Whether Chrome's last profile allows JavaScript from Apple Events, or None when its settings can't be read."""
+    try:
+        last = json.loads((CHROME_PROFILES / "Local State").read_text()).get("profile", {}).get("last_used", "Default")
+        prefs = json.loads((CHROME_PROFILES / last / "Preferences").read_text())
+        return bool(prefs.get("browser", {}).get("allow_javascript_apple_events"))
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def permission_rows():
+    """Everything ucu's tools need from macOS and the browsers, read without asking for any of it: no prompt comes up.
+    Each row is a dict of `key`, `name`, `state` (granted, missing or unknown), `for` and `grant`, and where there is
+    one, the `pane` of System Settings that grants it. The grants belong to the app that runs the agent, named `host`.
+    Control of a browser that macOS hasn't asked about yet is unknown, not missing: there is nothing to turn on until
+    macOS asks, at the first step an agent takes in that browser."""
+    seen = {}
+    if WINDOW_HELPER.exists():
+        try:
+            done = subprocess.run([str(WINDOW_HELPER), "permissions"], capture_output=True, text=True, timeout=15)
+            seen = json.loads(done.stdout) if done.returncode == 0 else {}
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            seen = {}
+    host = seen.get("host") or "the app that runs your agent"
+    told = {True: "granted", False: "missing"}
+    rows = [
+        {"key": "accessibility", "name": "Accessibility", "state": told.get(seen.get("accessibility"), "unknown"),
+         "for": "reading apps and pressing in them: look, act, list_windows, focus_window, and every sign-in",
+         "grant": f"System Settings > Privacy & Security > Accessibility: turn on {host}", "pane": PANE + "Accessibility"},
+        {"key": "screen_recording", "name": "Screen Recording",
+         "state": told.get(seen.get("screen_recording"), "unknown"),
+         "for": "screenshots, the notch's preview, and the titles of windows on another Space",
+         "grant": f"System Settings > Privacy & Security > Screen & System Audio Recording: turn on {host}, then "
+                  "restart it", "pane": PANE + "ScreenCapture"},
+    ]
+    for app, tool in (("Safari", "safari"), ("Google Chrome", "chrome")):
+        state = (seen.get("automation") or {}).get(app, "unknown")
+        if state == "not installed":
+            continue
+        rows.append({
+            "key": f"automation_{tool}", "name": f"Control of {app}",
+            "state": {"granted": "granted", "denied": "missing"}.get(state, "unknown"),
+            "for": f"the {tool} tool" + (", sign-ins with saved accounts and passkeys" if tool == "safari" else ""),
+            "grant": (f"macOS asks the first time an agent uses {app}: choose Allow" if state == "not asked" else
+                      f"open {app} once, so this can be read" if state == "not running" else
+                      f"System Settings > Privacy & Security > Automation: under {host}, turn on {app}"),
+            **({} if state in ("not asked", "not running") else {"pane": PANE + "Automation"})})
+    rows.append({"key": "javascript_safari", "name": "Safari: Allow JavaScript from Apple Events", "state": "unknown",
+                 "for": "everything the safari tool does in a page",
+                 "grant": "Safari > Settings > Advanced: show features for web developers, then Develop > Allow "
+                          "JavaScript from Apple Events. ucu can't read this setting: a step in Safari says if it is off"})
+    chrome = chrome_allows_javascript()
+    if any(row["key"] == "automation_chrome" for row in rows):
+        rows.append({"key": "javascript_chrome", "name": "Chrome: Allow JavaScript from Apple Events",
+                     "state": told.get(chrome, "unknown"), "for": "everything the chrome tool does in a page",
+                     "grant": "in Chrome, View > Developer > Allow JavaScript from Apple Events"})
+    return host, rows
+
+
+def put_off_permissions(host):
+    """The missing permissions the user has closed the notch's list on, for this host: the list isn't shown for them
+    again."""
+    try:
+        return set(json.loads(PERMISSIONS_PUT_OFF.read_text()).get(host) or [])
+    except (OSError, ValueError, AttributeError, TypeError):
+        return set()
+
+
+def put_off(host, keys):
+    try:
+        told = json.loads(PERMISSIONS_PUT_OFF.read_text())
+    except (OSError, ValueError):
+        told = {}
+    told = told if isinstance(told, dict) else {}
+    told[host] = sorted(keys)
+    temporary = PERMISSIONS_PUT_OFF.with_name(f"{PERMISSIONS_PUT_OFF.name}.{os.getpid()}.ucu-tmp")
+    try:
+        PERMISSIONS_PUT_OFF.parent.mkdir(parents=True, exist_ok=True)
+        temporary.write_text(json.dumps(told, indent=2))
+        os.replace(temporary, PERMISSIONS_PUT_OFF)
+    except OSError:
+        pass
+
+
 class IslandClient:
     """Talks to the shared `ucu-island` Notch UI & encrypted vault daemon over island.sock."""
 
@@ -2536,6 +2628,7 @@ class Server:
         self.hidden_apps = {}               # apps ucu opened and still keeps out of sight, app_key -> name
         self.parked_apps = set()            # those of them on the agent's desktop, as app_key names
         self.touching = None                # the passkey sheet the chat waits at: what the notch says of it
+        self.permissions_listed = False     # the notch's list of what ucu needs was seen to, once for this chat
         self.views = {}                     # (app, window) -> the last View
         self.running = 0                    # tool calls in flight
         self.last_end = 0
@@ -2564,6 +2657,9 @@ class Server:
             if method == "notifications/initialized":
                 # A client reconnecting to a ucu that updated meanwhile still has the old tools: it reads them again.
                 self.write({"method": "notifications/tools/list_changed"})
+                if not self.permissions_listed:
+                    self.permissions_listed = True
+                    threading.Thread(target=self.list_permissions, daemon=True).start()
             if request_id is None or method is None:
                 continue
             params = message.get("params") or {}
@@ -2582,6 +2678,34 @@ class Server:
             else:
                 self.write({"id": request_id, "error": {"code": NO_METHOD, "message": f"Method not found: {method}"}})
         self.done.set()
+
+    def list_permissions(self):
+        """At the chat's start, list at the notch what ucu needs while something is missing that the user hasn't
+        closed the list on before. The list only says what is granted and opens System Settings: ucu asks macOS for
+        nothing. It is read again while it is up, so a row turns as the user grants it, and it goes by itself when
+        this stops. Closed by the user, what is still missing is put off for this host."""
+        try:
+            host, rows = permission_rows()
+            missing = {row["key"] for row in rows if row["state"] == "missing"}
+            if not missing or missing <= put_off_permissions(host):
+                return
+            request = {"op": "permissions", "session_id": str(os.getpid())}
+            reply = self.island.try_call({**request, "host": host, "rows": rows}, 2.0, True)
+            until = time.monotonic() + PERMISSIONS_WATCH
+            while (reply or {}).get("showing") and missing and time.monotonic() < until:
+                if self.done.wait(PERMISSIONS_EVERY):
+                    return
+                # A row leaves the missing ones only as granted: a helper that fails for once, or a browser that
+                # quit, can't say, and that must not read as everything granted.
+                kept = {row["key"]: row for row in rows if row["state"] == "missing"}
+                rows = [kept[row["key"]] if row["key"] in kept and row["state"] == "unknown" else row
+                        for row in permission_rows()[1]]
+                missing = {row["key"] for row in rows if row["state"] == "missing"}
+                reply = self.island.try_call({**request, "host": host, "rows": rows, "update": True}, 2.0)
+            if (reply or {}).get("closed") and missing:
+                put_off(host, missing)
+        except Exception:  # the list is a courtesy: it never stands in the way of the chat
+            pass
 
     def call_tool(self, request_id, params):
         name, arguments = params.get("name"), params.get("arguments") or {}

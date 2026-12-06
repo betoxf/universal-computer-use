@@ -561,7 +561,7 @@ def doctor():
         result = subprocess.run([str(proxy.WINDOW_HELPER), "list"], capture_output=True, text=True)
         check(result.returncode == 0, "ucu-window can read app windows (Accessibility permission)",
               result.stderr.strip() + " (a usage message means it is out of date: run `ucu install`)")
-        for row in permission_rows()[1]:
+        for row in proxy.permission_rows()[1]:
             if row["key"] != "accessibility" and row["state"] == "missing":
                 say("!", f"{row['name']} is missing. It is for {row['for']}. {row['grant']}")
     else:
@@ -586,69 +586,8 @@ def doctor():
 
 
 # --- permissions ----------------------------------------------------------------
-PANE = "x-apple.systempreferences:com.apple.preference.security?Privacy_"
-CHROME_PROFILES = Path.home() / "Library/Application Support/Google/Chrome"
-
-
-def chrome_allows_javascript():
-    """Whether Chrome's last profile allows JavaScript from Apple Events, or None when its settings can't be read."""
-    try:
-        last = json.loads((CHROME_PROFILES / "Local State").read_text()).get("profile", {}).get("last_used", "Default")
-        prefs = json.loads((CHROME_PROFILES / last / "Preferences").read_text())
-        return bool(prefs.get("browser", {}).get("allow_javascript_apple_events"))
-    except (OSError, ValueError, AttributeError):
-        return None
-
-
-def permission_rows():
-    """Everything ucu's tools need from macOS and the browsers, read without asking for any of it: no prompt comes up.
-    Each row is a dict of `key`, `name`, `state` (granted, missing or unknown), `for` and `grant`, and where there is
-    one, the `pane` of System Settings that grants it. The grants belong to the app that runs the agent, named `host`."""
-    seen = {}
-    if proxy.WINDOW_HELPER.exists():
-        try:
-            done = subprocess.run([str(proxy.WINDOW_HELPER), "permissions"], capture_output=True, text=True, timeout=15)
-            seen = json.loads(done.stdout) if done.returncode == 0 else {}
-        except (OSError, ValueError, subprocess.TimeoutExpired):
-            seen = {}
-    host = seen.get("host") or "the app that runs your agent"
-    told = {True: "granted", False: "missing"}
-    rows = [
-        {"key": "accessibility", "name": "Accessibility", "state": told.get(seen.get("accessibility"), "unknown"),
-         "for": "reading apps and pressing in them: look, act, list_windows, focus_window, and every sign-in",
-         "grant": f"System Settings > Privacy & Security > Accessibility: turn on {host}", "pane": PANE + "Accessibility"},
-        {"key": "screen_recording", "name": "Screen Recording",
-         "state": told.get(seen.get("screen_recording"), "unknown"),
-         "for": "screenshots, the notch's preview, and the titles of windows on another Space",
-         "grant": f"System Settings > Privacy & Security > Screen & System Audio Recording: turn on {host}, then "
-                  "restart it", "pane": PANE + "ScreenCapture"},
-    ]
-    for app, tool in (("Safari", "safari"), ("Google Chrome", "chrome")):
-        state = (seen.get("automation") or {}).get(app, "unknown")
-        if state == "not installed":
-            continue
-        rows.append({
-            "key": f"automation_{tool}", "name": f"Control of {app}",
-            "state": {"granted": "granted", "denied": "missing", "not asked": "missing"}.get(state, "unknown"),
-            "for": f"the {tool} tool" + (", sign-ins with saved accounts and passkeys" if tool == "safari" else ""),
-            "grant": (f"macOS asks the first time an agent uses {app}: choose Allow" if state == "not asked" else
-                      f"open {app} once, so this can be read" if state == "not running" else
-                      f"System Settings > Privacy & Security > Automation: under {host}, turn on {app}"),
-            "pane": PANE + "Automation"})
-    rows.append({"key": "javascript_safari", "name": "Safari: Allow JavaScript from Apple Events", "state": "unknown",
-                 "for": "everything the safari tool does in a page",
-                 "grant": "Safari > Settings > Advanced: show features for web developers, then Develop > Allow "
-                          "JavaScript from Apple Events. ucu can't read this setting: a step in Safari says if it is off"})
-    chrome = chrome_allows_javascript()
-    if any(row["key"] == "automation_chrome" for row in rows):
-        rows.append({"key": "javascript_chrome", "name": "Chrome: Allow JavaScript from Apple Events",
-                     "state": told.get(chrome, "unknown"), "for": "everything the chrome tool does in a page",
-                     "grant": "in Chrome, View > Developer > Allow JavaScript from Apple Events"})
-    return host, rows
-
-
 def permissions(as_json):
-    host, rows = permission_rows()
+    host, rows = proxy.permission_rows()
     if as_json:
         print(json.dumps({"host": host, "permissions": rows}, indent=2))
     else:
@@ -751,8 +690,8 @@ def main():
     island_parser = commands.add_parser("island", help="preview the MacBook Notch Island")
     island_sub = island_parser.add_subparsers(dest="island_command", required=True)
     island_demo = island_sub.add_parser("demo", help="preview a notch state live")
-    island_demo.add_argument("mode", nargs="?", choices=["showcase", "pile", "passkey", "approve", "login", "toast"],
-                             default="showcase")
+    island_demo.add_argument("mode", nargs="?", default="showcase",
+                             choices=["showcase", "pile", "passkey", "approve", "login", "toast", "permissions"])
 
     args = parser.parse_args()
     if args.command == "install":

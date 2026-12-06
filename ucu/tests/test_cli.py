@@ -296,10 +296,11 @@ class CliTest(unittest.TestCase):
         self.assertEqual(listed["host"], "Terminal")
         states = {row["key"]: row["state"] for row in listed["permissions"]}
         self.assertEqual(states, {"accessibility": "granted", "screen_recording": "missing",
-                                  "automation_safari": "missing", "javascript_safari": "unknown"})
+                                  "automation_safari": "unknown", "javascript_safari": "unknown"})
         rows = {row["key"]: row for row in listed["permissions"]}
         self.assertIn("turn on Terminal", rows["screen_recording"]["grant"])
         self.assertIn("choose Allow", rows["automation_safari"]["grant"])  # macOS asks: there is nothing to turn on yet
+        self.assertNotIn("pane", rows["automation_safari"])
         self.assertTrue(rows["accessibility"]["pane"].endswith("Privacy_Accessibility"))
 
         code, output = self.ucu("permissions")

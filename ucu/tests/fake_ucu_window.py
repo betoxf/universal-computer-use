@@ -269,6 +269,8 @@ def log(entry):
 
 
 def main():
+    if sys.argv[1:] == ["permissions"]:  # every server reads them once as it starts: this one can't say, as an older
+        sys.exit(0)                      # helper can't, and the read is kept out of what the tests count
     if sys.argv[1:] != ["watch"]:
         log({"args": sys.argv[1:]})
         if sys.argv[1:] == ["list", "Listed"]:  # as the real one lists an app's windows

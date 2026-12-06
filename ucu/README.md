@@ -83,9 +83,18 @@ Accessibility**, and Screen Recording for screenshots.
 `./ucu permissions` lists what ucu's tools need from macOS and the browsers, what each is for, and whether it is
 granted: Accessibility, Screen Recording, control of Safari and of Chrome, and each browser's **Allow JavaScript from Apple Events**. It names the
 app the grants belong to, and it asks for nothing, so no prompt comes up. A `?` marks what ucu can't read, such as
-Safari's setting. `--json` prints the same list for a program, and it exits with 1 when something is missing.
-Not in the list yet: Touch ID and Safari's AutoFill settings, which a sign-in with a saved account needs. ucu asks for no
-Input Monitoring.
+Safari's setting, and control of a browser that macOS hasn't asked about yet: macOS asks at the first step an agent
+takes in that browser, and there is nothing to turn on before. `--json` prints the same list for a program, and it
+exits with 1 when something is missing. Not in the list yet: Touch ID and Safari's AutoFill settings, which a sign-in
+with a saved account needs. ucu asks for no Input Monitoring.
+
+When a chat starts and something is missing, the notch shows the same list. A row that has a pane in System Settings
+gets an **Open Settings** button, and the row turns green once you grant it. The list grants nothing and asks macOS
+for nothing. It stays while the chat reads it again, every 3 s for up to 5 minutes, and goes by itself after that or
+once everything is granted. **Later** closes it and puts off what is still missing: the next chat lists it again only
+when something else is missing, or for another app that runs an agent. What was put off is in
+`~/Library/Application Support/ucu/permissions-put-off.json`; delete the file to see the list again.
+`./ucu island demo permissions` previews the card for 12 s.
 
 `./ucu install` backs up what it changes to `~/Library/Application Support/ucu/backups/<time>/`, then:
 

@@ -32,6 +32,7 @@ let KEYCHAIN_SERVICE = ProcessInfo.processInfo.environment["UCU_KEYCHAIN_SERVICE
 let KEYCHAIN_ACCOUNT = "default"
 let SESSIONS_DIR = APP_SUPPORT + "/sessions"
 let IDLE_EXIT_SECONDS: TimeInterval = 300
+let PERMISSIONS_STAY_SECONDS: TimeInterval = 12
 
 func fail(_ message: String, _ code: Int32 = 1) -> Never {
     FileHandle.standardError.write((message + "\n").data(using: .utf8)!)
@@ -1676,6 +1677,36 @@ final class InteractiveRequest {
     }
 }
 
+// One thing ucu's tools need from macOS or a browser, as a chat's server read it: the notch app reads none itself.
+struct PermissionRow {
+    let key: String
+    let name: String
+    let state: String  // granted, missing or unknown
+    let purpose: String
+    let grant: String
+    let pane: String?  // the pane of System Settings that grants it, where there is one
+
+    init(_ told: [String: Any]) {
+        key = told["key"] as? String ?? ""
+        name = told["name"] as? String ?? ""
+        state = told["state"] as? String ?? "unknown"
+        purpose = told["for"] as? String ?? ""
+        grant = told["grant"] as? String ?? ""
+        pane = told["pane"] as? String
+    }
+}
+
+// The list a chat shows when it starts and something is missing. It only says and points: it grants nothing, asks
+// macOS for nothing, and a press on a row opens the pane where the user grants it themselves.
+struct PermissionCard {
+    let sessionId: String
+    let identity: AgentIdentity
+    let host: String
+    let rows: [PermissionRow]
+
+    var missing: Int { rows.filter { $0.state == "missing" }.count }
+}
+
 // What the Touch ID banner says of the sheet it stands for.
 enum TouchPhase: String {
     case waiting  // the user's hands are busy: the finger isn't read
@@ -2016,6 +2047,9 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
     private var shownScene: String?  // what the island shows, where drawing it again would only replay its entrance
     private var lastWiggle = [String: Date]()
     private var toastTimer: Timer?
+    private var permissionCard: PermissionCard?
+    private var permissionTimer: Timer?
+    private var permissionsClosed: [String] = []
     private var hotkeyMonitor: Any?
     private var previousApp: NSRunningApplication?
 
@@ -2051,7 +2085,9 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
     private var toastActive = false
     private let captureQueue = DispatchQueue(label: "ucu.island.preview", qos: .userInitiated)
 
-    var isBusy: Bool { active != nil || passkey != nil || !queue.isEmpty || !activeAgents.isEmpty }
+    var isBusy: Bool {
+        active != nil || passkey != nil || !queue.isEmpty || !activeAgents.isEmpty || permissionCard != nil
+    }
 
     // Standard Edit menu so Cmd+V and macOS Passwords AutoFill work cleanly inside our borderless panel.
     private func installEditMenuIfNeeded() {
@@ -2441,6 +2477,10 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
 
     private func showIdleState() {
         guard active == nil, passkey == nil else { return }
+        if let permissionCard {
+            renderPermissions(permissionCard)
+            return
+        }
         if let hid = hoveredAgentId, let agent = activeAgents.first(where: { $0.sessionId == hid }) {
             renderAgentHover(agent)
             return
@@ -2454,7 +2494,7 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
     }
 
     private func hoverAgent(_ sessionId: String) {
-        guard active == nil, passkey == nil else { return }
+        guard active == nil, passkey == nil, permissionCard == nil else { return }
         cancelHoverExit()
         let changed = (hoveredAgentId != sessionId)
         hoveredAgentId = sessionId
@@ -3267,6 +3307,149 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
         host.addSubview(glyph)
 
         return CGSize(width: innerW, height: topH)
+    }
+
+    // MARK: Permission list
+
+    /// Show a chat's list of what ucu needs, or bring the one that is up to date. An update for a list that is no
+    /// longer up changes nothing and says so. The list stays only while its chat keeps reading it again: a chat that
+    /// ended, or stopped reading, leaves no list at the notch.
+    @discardableResult
+    func setPermissions(_ card: PermissionCard, update: Bool) -> Bool {
+        if update, permissionCard?.sessionId != card.sessionId { return false }
+        permissionCard = card
+        permissionTimer?.invalidate()
+        // The last one granted while the list was up: say so, then go. Otherwise wait for the chat's next reading.
+        let stays = update && card.missing == 0 ? 2.5 : PERMISSIONS_STAY_SECONDS
+        permissionTimer = Timer.scheduledTimer(withTimeInterval: stays, repeats: false) { [weak self] _ in
+            self?.dismissPermissions()
+        }
+        if active == nil, passkey == nil, !toastActive { showIdleState() }
+        return true
+    }
+
+    /// Whether the user closed this chat's list themself, which puts off what is still missing.
+    func closedPermissions(_ sessionId: String) -> Bool { permissionsClosed.contains(sessionId) }
+
+    @objc private func onPermissionCloseClicked() {
+        if let card = permissionCard {
+            permissionsClosed = Array((permissionsClosed + [card.sessionId]).suffix(32))
+        }
+        dismissPermissions()
+    }
+
+    private func dismissPermissions() {
+        permissionTimer?.invalidate()
+        permissionTimer = nil
+        guard permissionCard != nil else { return }
+        permissionCard = nil
+        shownScene = nil
+        if active == nil, passkey == nil, !toastActive { showIdleState() }
+    }
+
+    @objc private func onPermissionOpenClicked(_ sender: NSButton) {
+        guard let card = permissionCard, card.rows.indices.contains(sender.tag),
+              let pane = card.rows[sender.tag].pane, pane.hasPrefix("x-apple.systempreferences:"),
+              let url = URL(string: pane) else { return }
+        NSWorkspace.shared.open(url)
+    }
+
+    private func renderPermissions(_ card: PermissionCard) {
+        // Every step an agent takes brings the idle state back: the list is drawn again only when it has changed.
+        let scene = "permissions:\(card.sessionId):" + card.rows.map { "\($0.key)=\($0.state)" }.joined(separator: ",")
+        if shownScene == scene, panel?.isVisible == true { return }
+        let geo = NotchGeometry.detect()
+        let (_, _, host) = ensurePanel()
+        let size = populatePermissions(in: host, card: card, geo: geo)
+        present(width: size.width, height: size.height, geometry: geo, allowKey: false, glowColor: card.identity.color)
+        shownScene = scene
+    }
+
+    @discardableResult
+    func populatePermissions(in host: NSView, card: PermissionCard, geo: NotchGeometry) -> CGSize {
+        host.subviews.forEach { $0.removeFromSuperview() }
+        let ear: CGFloat = geo.hasNotch ? 12 : 0
+        let topH = max(geo.notchHeight, 36) + 4
+        let rowH: CGFloat = 40, footH: CGFloat = 44
+        let innerW = geo.hasNotch ? max(geo.notchWidth + 360, 546) : 410
+        let totalW = innerW + ear * 2
+        let totalH = topH + rowH * CGFloat(card.rows.count) + footH
+        let topBandY = totalH - topH
+
+        let logo = HarnessLogoView(harnessId: card.identity.harnessId, tint: card.identity.color, size: 18)
+        logo.frame = NSRect(x: ear + 16, y: topBandY + (topH - 18) / 2, width: 18, height: 18)
+        host.addSubview(logo)
+        let leftAvail = geo.hasNotch ? max(64, (totalW - geo.notchWidth) / 2 - ear - 44) : 160
+        let left = makeLabel("ucu access", size: 12, weight: .semibold, color: NSColor(white: 1.0, alpha: 0.92))
+        left.lineBreakMode = .byTruncatingTail
+        left.frame = NSRect(x: ear + 40, y: topBandY + (topH - 16) / 2, width: leftAvail, height: 16)
+        host.addSubview(left)
+
+        let summary = card.missing == 0 ? "All granted" : "\(card.missing) to grant"
+        let tint: NSColor = card.missing == 0 ? .systemGreen : .systemOrange
+        let rightStart = geo.hasNotch ? (totalW / 2.0 + geo.notchWidth / 2.0 + 10) : (ear + 200)
+        let right = makeLabel(summary, size: 12, weight: .semibold, color: .white)
+        right.alignment = .right
+        right.frame = NSRect(x: rightStart, y: topBandY + (topH - 16) / 2, width: totalW - ear - 16 - rightStart, height: 16)
+        host.addSubview(right)
+
+        let buttonW: CGFloat = 108
+        for (index, row) in card.rows.enumerated() {
+            let y = topBandY - rowH * CGFloat(index + 1)
+            if index > 0 { addDivider(to: host, x: ear + 16, y: y + rowH, width: totalW - ear * 2 - 32) }
+            let (symbol, color): (String, NSColor) = row.state == "granted"
+                ? ("checkmark.circle.fill", .systemGreen)
+                : row.state == "missing" ? ("exclamationmark.circle.fill", .systemOrange)
+                : ("questionmark.circle", NSColor(white: 1.0, alpha: 0.45))
+            let glyph = NSImageView(frame: NSRect(x: ear + 16, y: y + (rowH - 16) / 2, width: 16, height: 16))
+            if let image = NSImage(systemSymbolName: symbol, accessibilityDescription: row.state) {
+                glyph.image = image.withSymbolConfiguration(.init(pointSize: 13, weight: .semibold))
+                glyph.contentTintColor = color
+            }
+            host.addSubview(glyph)
+
+            let opens = row.state != "granted" && row.pane != nil
+            let textW = totalW - ear * 2 - 40 - 16 - (opens ? buttonW + 10 : 0)
+            let name = makeLabel(row.name, size: 12, weight: .semibold,
+                                 color: NSColor(white: 1.0, alpha: row.state == "granted" ? 0.72 : 0.95))
+            name.lineBreakMode = .byTruncatingTail
+            name.frame = NSRect(x: ear + 40, y: y + 20, width: textW, height: 16)
+            host.addSubview(name)
+            // What is granted says what it is for. What isn't says how the user grants it.
+            let said = row.state == "granted" ? "For " + row.purpose : row.grant
+            let detail = makeLabel(said, size: 10.5, weight: .regular, color: NSColor(white: 1.0, alpha: 0.52))
+            detail.lineBreakMode = .byTruncatingTail
+            detail.toolTip = row.state == "granted" ? said : "For \(row.purpose). \(row.grant)"
+            detail.frame = NSRect(x: ear + 40, y: y + 5, width: textW, height: 14)
+            host.addSubview(detail)
+
+            if opens {
+                let open = PillButton(title: "Open Settings", symbol: "gearshape", fill: NSColor(white: 1.0, alpha: 0.14),
+                                      hover: NSColor(white: 1.0, alpha: 0.24), text: .white,
+                                      target: self, action: #selector(onPermissionOpenClicked(_:)))
+                open.tag = index
+                open.toolTip = "Opens System Settings where you grant this. ucu grants nothing itself."
+                open.layer?.cornerRadius = 11
+                open.frame = NSRect(x: totalW - ear - 16 - buttonW, y: y + (rowH - 22) / 2, width: buttonW, height: 22)
+                host.addSubview(open)
+            }
+        }
+
+        addDivider(to: host, x: ear + 16, y: footH, width: totalW - ear * 2 - 32)
+        let doneW: CGFloat = 64
+        let owner = card.host.isEmpty ? "the app that runs your agent" : card.host
+        let note = makeLabel("These belong to \(owner). You grant them: ucu asks for nothing.", size: 10.5,
+                             weight: .regular, color: NSColor(white: 1.0, alpha: 0.52))
+        note.lineBreakMode = .byTruncatingTail
+        note.frame = NSRect(x: ear + 16, y: (footH - 14) / 2, width: totalW - ear * 2 - 32 - doneW - 10, height: 14)
+        host.addSubview(note)
+        let done = PillButton(title: card.missing == 0 ? "Done" : "Later", fill: .white,
+                              hover: NSColor(white: 0.90, alpha: 1.0), text: .black,
+                              target: self, action: #selector(onPermissionCloseClicked))
+        done.layer?.cornerRadius = 12
+        done.frame = NSRect(x: totalW - ear - 16 - doneW, y: (footH - 24) / 2, width: doneW, height: 24)
+        host.addSubview(done)
+        return CGSize(width: innerW, height: totalH)
     }
 
     // 3. Ultra-Minimal Quick Approval Pill (like Touch ID!).
@@ -4163,6 +4346,19 @@ final class IslandDaemon {
                 }
                 return ["ok": true]
 
+            case "permissions":
+                let card = PermissionCard(
+                    sessionId: req["session_id"] as? String ?? "default", identity: identity,
+                    host: req["host"] as? String ?? "",
+                    rows: (req["rows"] as? [[String: Any]] ?? []).map(PermissionRow.init))
+                let update = (req["update"] as? Bool) ?? false
+                var showing = false, closed = false
+                DispatchQueue.main.sync {
+                    showing = self.island.setPermissions(card, update: update)
+                    closed = self.island.closedPermissions(card.sessionId)
+                }
+                return ["ok": true, "showing": showing, "closed": closed]
+
             case "agent_state":
                 let sessionId = req["session_id"] as? String ?? (req["who"] as? String ?? "default")
                 let pid = (req["pid"] as? Int).map(pid_t.init)
@@ -4771,6 +4967,19 @@ func runDemo(_ kind: String) -> Never {
                                        action: "Step \(step) on vercel.com", cursorNorm: nil)
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 40.0) { exit(0) }
+        case "permissions":
+            let id = AgentIdentity(harness: "Claude Code", harnessId: "claude", agent: "demo",
+                                   color: colorFromHex("#D97757"))
+            let rows: [[String: Any]] = [
+                ["key": "accessibility", "name": "Accessibility", "state": "granted",
+                 "for": "reading apps and pressing in them", "grant": ""],
+                ["key": "screen_recording", "name": "Screen Recording", "state": "missing", "for": "screenshots",
+                 "grant": "System Settings > Privacy & Security > Screen & System Audio Recording",
+                 "pane": "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"],
+            ]
+            controller.setPermissions(PermissionCard(sessionId: "demo", identity: id, host: "Terminal",
+                                                     rows: rows.map(PermissionRow.init)), update: false)
+            DispatchQueue.main.asyncAfter(deadline: .now() + PERMISSIONS_STAY_SECONDS + 1) { exit(0) }
         case "toast":
             let id = AgentIdentity(harness: "Codex", harnessId: "codex", agent: "api-bot",
                                    color: colorFromHex("#2B9A66"))
@@ -5211,6 +5420,24 @@ func renderPreview(to outputPath: String) -> Never {
     let p2 = makeCentered { host in
         controller.populateAgentHover(in: host, agents: demoAgents, selected: tabAgent, thumbnail: nil, geo: fakeGeo)
     }
+    let demoRows: [[String: Any]] = [
+        ["key": "accessibility", "name": "Accessibility", "state": "granted",
+         "for": "reading apps and pressing in them", "grant": "", "pane": "x-apple.systempreferences:a"],
+        ["key": "screen_recording", "name": "Screen Recording", "state": "missing", "for": "screenshots",
+         "grant": "System Settings > Privacy & Security > Screen & System Audio Recording: turn on Terminal",
+         "pane": "x-apple.systempreferences:b"],
+        ["key": "automation_safari", "name": "Control of Safari", "state": "missing", "for": "the safari tool",
+         "grant": "System Settings > Privacy & Security > Automation: under Terminal, turn on Safari",
+         "pane": "x-apple.systempreferences:c"],
+        ["key": "javascript_safari", "name": "Safari: Allow JavaScript from Apple Events", "state": "unknown",
+         "for": "everything the safari tool does in a page",
+         "grant": "Safari > Develop > Allow JavaScript from Apple Events. ucu can't read this setting"],
+    ]
+    let perm = makeCentered { host in
+        controller.populatePermissions(
+            in: host, card: PermissionCard(sessionId: "demo", identity: demoAgents[0].identity, host: "Terminal",
+                                           rows: demoRows.map(PermissionRow.init)), geo: fakeGeo)
+    }
     let cards: [(String, String, CardPlacement, CGFloat)] = [
         ("1. Active Agent Cursors Piled Tight on Left of Notch (occasional subtle alive wiggle)",
          "Tightly stacked colored dart cursors; move near or glide across to cycle screens",
@@ -5244,6 +5471,9 @@ func renderPreview(to outputPath: String) -> Never {
         ("5b. Inline Vault Login (Hovered / Clicked) — One-Tap Google / Passkey + Apple Passwords",
          "Pick Google, Passkey, Passwords, or enter once — UCU remembers your preferred method per site forever",
          .centered(s3.0, s3.1, s3.2), 350),
+        ("6. What ucu needs, at a chat's first start while something is missing",
+         "It says what is granted and opens the pane for what isn't. It grants nothing and asks macOS for nothing",
+         .centered(perm.0, perm.1, perm.2), 340),
     ]
 
     let pad: CGFloat = 24, gap: CGFloat = 18
@@ -5310,7 +5540,7 @@ func renderPreview(to outputPath: String) -> Never {
 
 let args = Array(CommandLine.arguments.dropFirst())
 guard let command = args.first else {
-    fail("usage: ucu-island serve | version | vault <list|add|remove> | demo <passkey|approve|login|toast> | render-preview <out.png>")
+    fail("usage: ucu-island serve | version | vault <list|add|remove> | demo <passkey|approve|login|toast|permissions> | render-preview <out.png>")
 }
 switch command {
 case "serve":
