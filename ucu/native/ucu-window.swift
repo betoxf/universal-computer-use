@@ -3114,13 +3114,61 @@ func chooseMenuItem(at path: String, in element: AXUIElement) -> Never {
     exit(0)
 }
 
+/// The app macOS holds answerable for this process: the one whose name stands in System Settings for what ucu is
+/// granted, such as the terminal or the agent's own app. Empty when it can't be told.
+func hostApp() -> String {
+    typealias Responsible = @convention(c) (pid_t) -> pid_t
+    guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "responsibility_get_pid_responsible_for_pid")
+    else { return "" }
+    let pid = unsafeBitCast(symbol, to: Responsible.self)(getpid())
+    guard pid > 0 else { return "" }
+    if let app = NSRunningApplication(processIdentifier: pid), let name = app.localizedName { return name }
+    // A command-line tool inside an app's bundle is listed under that app; one outside any is listed by its own name.
+    var buffer = [CChar](repeating: 0, count: 4096)
+    guard proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 else { return "" }
+    let parts = String(cString: buffer).split(separator: "/")
+    if let bundle = parts.first(where: { $0.hasSuffix(".app") }) { return String(bundle.dropLast(4)) }
+    return parts.last.map(String.init) ?? ""
+}
+
+/// Whether this process may send Apple Events to an app, asked without bringing up macOS's prompt.
+func automationState(_ bundle: String) -> String {
+    guard !NSRunningApplication.runningApplications(withBundleIdentifier: bundle).isEmpty else {
+        return NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundle) == nil ? "not installed" : "not running"
+    }
+    var target = AEAddressDesc()
+    guard bundle.withCString({ AECreateDesc(typeApplicationBundleID, $0, strlen($0), &target) }) == noErr else {
+        return "unknown"
+    }
+    defer { AEDisposeDesc(&target) }
+    switch AEDeterminePermissionToAutomateTarget(&target, typeWildCard, typeWildCard, false) {
+    case noErr: return "granted"
+    case OSStatus(errAEEventNotPermitted): return "denied"
+    case -1744: return "not asked"  // errAEEventWouldRequireUserConsent
+    case OSStatus(procNotFound): return "not running"
+    default: return "unknown"
+    }
+}
+
+/// What macOS has granted the app that runs ucu, read without asking for anything: no prompt comes up for it.
+func printPermissions() -> Never {
+    let report: [String: Any] = [
+        "host": hostApp(), "accessibility": AXIsProcessTrusted(), "screen_recording": CGPreflightScreenCaptureAccess(),
+        "automation": ["Safari": automationState("com.apple.Safari"),
+                       "Google Chrome": automationState("com.google.Chrome")]]
+    guard let line = try? JSONSerialization.data(withJSONObject: report, options: [.sortedKeys]) else { fail("no report") }
+    print(String(decoding: line, as: UTF8.self))
+    exit(0)
+}
+
 let watcher = Watcher()
 let args = Array(CommandLine.arguments.dropFirst())
 guard let command = args.first else {
     fail("usage: ucu-window list [app] | focus <app> <title> [--unfullscreen] [--activate] | "
-        + "unfullscreen <app> <title> | press <app> <shortcut> | menu <app> <path> | watch")
+        + "unfullscreen <app> <title> | press <app> <shortcut> | menu <app> <path> | permissions | watch")
 }
 if command == "watch" { watcher.run() }
+if command == "permissions" { printPermissions() }
 if command == "list", args.count == 1 {
     requireTrust()
     for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular {

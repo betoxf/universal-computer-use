@@ -561,6 +561,9 @@ def doctor():
         result = subprocess.run([str(proxy.WINDOW_HELPER), "list"], capture_output=True, text=True)
         check(result.returncode == 0, "ucu-window can read app windows (Accessibility permission)",
               result.stderr.strip() + " (a usage message means it is out of date: run `ucu install`)")
+        for row in permission_rows()[1]:
+            if row["key"] != "accessibility" and row["state"] == "missing":
+                say("!", f"{row['name']} is missing. It is for {row['for']}. {row['grant']}")
     else:
         check(False, f"{proxy.WINDOW_HELPER} is built", "run `ucu install` (needs swiftc)")
     if proxy.ISLAND_HELPER.exists():
@@ -580,6 +583,80 @@ def doctor():
         check((servers.get(SERVER) or {}).get("command", [])[1:] == ["-I", str(PROXY)], f"opencode runs {SERVER}",
               "run `ucu install`")
     return 1 if failures else 0
+
+
+# --- permissions ----------------------------------------------------------------
+PANE = "x-apple.systempreferences:com.apple.preference.security?Privacy_"
+CHROME_PROFILES = Path.home() / "Library/Application Support/Google/Chrome"
+
+
+def chrome_allows_javascript():
+    """Whether Chrome's last profile allows JavaScript from Apple Events, or None when its settings can't be read."""
+    try:
+        last = json.loads((CHROME_PROFILES / "Local State").read_text()).get("profile", {}).get("last_used", "Default")
+        prefs = json.loads((CHROME_PROFILES / last / "Preferences").read_text())
+        return bool(prefs.get("browser", {}).get("allow_javascript_apple_events"))
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def permission_rows():
+    """Everything ucu's tools need from macOS and the browsers, read without asking for any of it: no prompt comes up.
+    Each row is a dict of `key`, `name`, `state` (granted, missing or unknown), `for` and `grant`, and where there is
+    one, the `pane` of System Settings that grants it. The grants belong to the app that runs the agent, named `host`."""
+    seen = {}
+    if proxy.WINDOW_HELPER.exists():
+        try:
+            done = subprocess.run([str(proxy.WINDOW_HELPER), "permissions"], capture_output=True, text=True, timeout=15)
+            seen = json.loads(done.stdout) if done.returncode == 0 else {}
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            seen = {}
+    host = seen.get("host") or "the app that runs your agent"
+    told = {True: "granted", False: "missing"}
+    rows = [
+        {"key": "accessibility", "name": "Accessibility", "state": told.get(seen.get("accessibility"), "unknown"),
+         "for": "reading apps and pressing in them: look, act, list_windows, focus_window, and every sign-in",
+         "grant": f"System Settings > Privacy & Security > Accessibility: turn on {host}", "pane": PANE + "Accessibility"},
+        {"key": "screen_recording", "name": "Screen Recording",
+         "state": told.get(seen.get("screen_recording"), "unknown"),
+         "for": "screenshots, the notch's preview, and the titles of windows on another Space",
+         "grant": f"System Settings > Privacy & Security > Screen & System Audio Recording: turn on {host}, then "
+                  "restart it", "pane": PANE + "ScreenCapture"},
+    ]
+    for app, tool in (("Safari", "safari"), ("Google Chrome", "chrome")):
+        state = (seen.get("automation") or {}).get(app, "unknown")
+        if state == "not installed":
+            continue
+        rows.append({
+            "key": f"automation_{tool}", "name": f"Control of {app}",
+            "state": {"granted": "granted", "denied": "missing", "not asked": "missing"}.get(state, "unknown"),
+            "for": f"the {tool} tool" + (", sign-ins with saved accounts and passkeys" if tool == "safari" else ""),
+            "grant": (f"macOS asks the first time an agent uses {app}: choose Allow" if state == "not asked" else
+                      f"open {app} once, so this can be read" if state == "not running" else
+                      f"System Settings > Privacy & Security > Automation: under {host}, turn on {app}"),
+            "pane": PANE + "Automation"})
+    rows.append({"key": "javascript_safari", "name": "Safari: Allow JavaScript from Apple Events", "state": "unknown",
+                 "for": "everything the safari tool does in a page",
+                 "grant": "Safari > Settings > Advanced: show features for web developers, then Develop > Allow "
+                          "JavaScript from Apple Events. ucu can't read this setting: a step in Safari says if it is off"})
+    chrome = chrome_allows_javascript()
+    if any(row["key"] == "automation_chrome" for row in rows):
+        rows.append({"key": "javascript_chrome", "name": "Chrome: Allow JavaScript from Apple Events",
+                     "state": told.get(chrome, "unknown"), "for": "everything the chrome tool does in a page",
+                     "grant": "in Chrome, View > Developer > Allow JavaScript from Apple Events"})
+    return host, rows
+
+
+def permissions(as_json):
+    host, rows = permission_rows()
+    if as_json:
+        print(json.dumps({"host": host, "permissions": rows}, indent=2))
+    else:
+        print(f"What ucu needs, granted to {host}. Nothing here asks for anything.")
+        for row in rows:
+            say({"granted": "✓", "missing": "✗"}.get(row["state"], "?"), f"{row['name']}: for {row['for']}"
+                + ("" if row["state"] == "granted" else f"\n    {row['grant']}"))
+    return 1 if any(row["state"] == "missing" for row in rows) else 0
 
 
 # --- vault & island CLI -------------------------------------------------------
@@ -652,6 +729,8 @@ def main():
                                help="what each chat's server runs: at most every 10 minutes, logged, one at a time")
     update_parser.add_argument("--since", help=argparse.SUPPRESS)  # the updated copy finishing an update
     commands.add_parser("doctor", help="check the installation")
+    commands.add_parser("permissions", help="list what ucu needs from macOS and the browsers, and what is granted"
+                        ).add_argument("--json", action="store_true", help="print the list as JSON")
     commands.add_parser("deny", help="stop agents using an app").add_argument("app", help='for example "Mail"')
     commands.add_parser("allow", help="let agents use an app again").add_argument("app")
     commands.add_parser("denied", help="list the denied apps")
@@ -686,6 +765,8 @@ def main():
         return set_denied(args.app, args.command == "deny")
     if args.command == "denied":
         return list_denied()
+    if args.command == "permissions":
+        return permissions(args.json)
     if args.command == "vault":
         return vault_cli(args)
     if args.command == "island":

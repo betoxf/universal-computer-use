@@ -80,6 +80,13 @@ session to pick it up; open sessions need a restart. If `doctor` reports a probl
 runs Claude Code, such as Terminal, needs Accessibility permission in **System Settings > Privacy & Security >
 Accessibility**, and Screen Recording for screenshots.
 
+`./ucu permissions` lists what ucu's tools need from macOS and the browsers, what each is for, and whether it is
+granted: Accessibility, Screen Recording, control of Safari and of Chrome, and each browser's **Allow JavaScript from Apple Events**. It names the
+app the grants belong to, and it asks for nothing, so no prompt comes up. A `?` marks what ucu can't read, such as
+Safari's setting. `--json` prints the same list for a program, and it exits with 1 when something is missing.
+Not in the list yet: Touch ID and Safari's AutoFill settings, which a sign-in with a saved account needs. ucu asks for no
+Input Monitoring.
+
 `./ucu install` backs up what it changes to `~/Library/Application Support/ucu/backups/<time>/`, then:
 
 - builds the engine to `~/.local/bin/ucu-engine` and the helper to `~/.local/bin/ucu-window`
@@ -575,7 +582,7 @@ encrypted vault, logs and backups stay in `~/Library/Application Support/ucu/` a
 
 | Path | What it does |
 | --- | --- |
-| `ucu` | The `install`, `uninstall`, `update`, `doctor`, `deny`, `allow`, `denied`, `vault` and `island` commands. |
+| `ucu` | The `install`, `uninstall`, `update`, `doctor`, `permissions`, `deny`, `allow`, `denied`, `vault` and `island` commands. |
 | `scripts/ucu-proxy.py` | The MCP server. It runs the engine, keeps the deny list, renders windows as short text, scrubs secrets and adds notes. |
 | `native/ucu-window.swift` | `ucu-window list/focus` and `ucu-window watch`, which opens apps hidden, reports new windows and auth prompts, holds the private desktop and draws each chat's cursor. |
 | `native/ucu-island.swift` | Shared per-user daemon (`~/.local/bin/ucu-island`) over `island.sock` that renders the MacBook Notch Dynamic Island and owns the Keychain-backed AES-GCM secret vault. |
