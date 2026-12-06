@@ -26,6 +26,10 @@ With $HOME/form-sent the page has gone on by the time its login field is looked 
 
 $HOME/page-dialogs holds what a chat's own page raised and answered by itself, as a JSON list. The next step in such
 a page (one whose request has `calm`) reports it in its reply, once, as browser.js does.
+
+A step in a page, in a chat's own page or one it shares with the user, says in its reply's `open` what its window
+holds after it. $HOME/page-opened holds what opened meanwhile, as browser.js gives it in `opened`: the next such step
+reports it, once.
 """
 import json
 import os
@@ -33,6 +37,8 @@ import sys
 import time
 
 LOG = os.environ["FAKE_WINDOW_LOG"]
+IN_PAGE = ("navigate", "eval", "read", "click", "type", "upload", "wait_for", "fill_login", "type_secret",
+           "click_auth_option")
 STATE = os.environ["FAKE_SAFARI_STATE"]
 USER_WINDOWS = {
     "safari": {"window_id": 51, "visible": True, "current_tab_index": 2, "tabs": [
@@ -393,6 +399,12 @@ def main():
     except RuntimeError as error:
         reply = {"ok": False, "error": str(error)}
     json.dump(state, open(STATE, "w"))
+    opened = os.path.join(os.environ["HOME"], "page-opened")
+    if reply.get("ok") and request.get("op") in IN_PAGE and (request.get("calm") or request.get("plain")):
+        reply["open"] = {"window_id": request.get("window_id"), "tab_index": request.get("tab_index"), "tabs": ["kept"]}
+        if os.path.exists(opened):
+            reply["opened"] = json.load(open(opened))
+            os.remove(opened)
     raised = os.path.join(os.environ["HOME"], "page-dialogs")
     if reply.get("ok") and request.get("calm") and request.get("op") != "close_tab" and os.path.exists(raised):
         reply["dialogs"] = json.load(open(raised))

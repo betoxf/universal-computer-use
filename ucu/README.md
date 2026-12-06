@@ -403,6 +403,15 @@ dialog says and its buttons, where it used to wait 45 seconds and learn nothing.
 names, with `dialog`, after asking you at the notch where the answer is yours to give. In a tab behind yours nothing
 reaches such a dialog, so there the agent still has to ask you to go to that tab.
 
+**A tab or window a page opens is told to the agent.** A link with a target, or a page's `window.open`, puts the page
+the agent asked for in a tab beside its own or in a new window, and the step that caused it returns as if nothing had
+happened. A step in a page now says what opened while it ran, with each tab's title and address, and the next step
+reports a tab that came a moment after the one before returned. In the agent's own Chrome window the new tab is its
+page's, and the agent goes on in it by its `tab_index`. Where you have tabs too, in Safari or in a Chrome window that
+is on your screen, the note says a tab opened and that it may be yours, and the agent opens the address in a tab of
+its own instead of working in that one. A tab that lands beside a Safari page on the agent's desktop still goes to
+your window, as before, and the agent is told so. A new window is reported the same way, by the step it opened during.
+
 **Coming to Safari always gets you a window.** While a page is away, Safari has a window you can't see, so it opens
 none when you click its Dock icon or switch to it. With no window of your own on screen that would get you nothing.
 UCU answers the click at once, also in the middle of a long step of the agent's:
