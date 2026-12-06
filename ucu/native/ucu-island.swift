@@ -1284,8 +1284,133 @@ struct AgentIdentity {
     }
 }
 
-// Retina-crisp vector harness brand mark drawn directly with CoreGraphics (zero image asset dependencies).
+/// The outline of a vendor's own mark: the `d` of an SVG path and the box it is drawn in. They are the outlines
+/// Usagebar shows, filled in one color with no tile behind them.
+struct MarkOutline {
+    let box: CGRect
+    let path: CGPath
+
+    init(box: CGRect, d: String) {
+        self.box = box
+        self.path = MarkOutline.parse(d)
+    }
+
+    static let claudeSpark = MarkOutline(
+        box: CGRect(x: 0, y: 0, width: 100, height: 101),
+        d: "m19.6 66.5 19.7-11 .3-1-.3-.5h-1l-3.3-.2-11.2-.3L14 53l-9.5-.5-2.4-.5L0 49" +
+        "l.2-1.5 2-1.3 2.9.2 6.3.5 9.5.6 6.9.4L38 49.1h1.6l.2-.7-.5-.4-.4-.4L29 41" +
+        "l-10.6-7-5.6-4.1-3-2-1.5-2-.6-4.2 2.7-3 3.7.3.9.2 3.7 2.9 8 6.1L37 36l1.5 1.2.6-.4.1-.3-.7-1.1" +
+        "L33 25l-6-10.4-2.7-4.3-.7-2.6c-.3-1-.4-2-.4-3l3-4.2L28 0l4.2.6L33.8 2l2.6 6 4.1 9.3L47 29.9" +
+        "l2 3.8 1 3.4.3 1h.7v-.5l.5-7.2 1-8.7 1-11.2.3-3.2 1.6-3.8 3-2L61 2.6l2 2.9-.3 1.8-1.1 7.7" +
+        "L59 27.1l-1.5 8.2h.9l1-1.1 4.1-5.4 6.9-8.6 3-3.5L77 13l2.3-1.8h4.3" +
+        "l3.1 4.7-1.4 4.9-4.4 5.6-3.7 4.7-5.3 7.1-3.2 5.7.3.4h.7" +
+        "l12-2.6 6.4-1.1 7.6-1.3 3.5 1.6.4 1.6-1.4 3.4-8.2 2-9.6 2-14.3 3.4-.2.1.2.3 6.4.6 2.8.2h6.8" +
+        "l12.6 1 3.3 2 1.9 2.7-.3 2-5.1 2.6-6.8-1.6-16-3.8-5.4-1.3h-.8v.4l4.6 4.5 8.3 7.5L89 80.1" +
+        "l.5 2.4-1.3 2-1.4-.2-9.2-7-3.6-3-8-6.8h-.5v.7" +
+        "l1.8 2.7 9.8 14.7.5 4.5-.7 1.4-2.6 1-2.7-.6-5.8-8-6-9-4.7-8.2-.5.4-2.9 30.2-1.3 1.5-3 1.2-2.5-2-1.4-3 1.4-6.2 1.6-8 1.3-6.4 1.2-7.9.7-2.6" +
+        "v-.2H49L43 72l-9 12.3-7.2 7.6-1.7.7-3-1.5.3-2.8L24 86l10-12.8 6-7.9 4-4.6-.1-.5h-.3L17.2 77.4" +
+        "l-4.7.6-2-2 .2-3 1-1 8-5.5Z")
+    static let codexGlyph = MarkOutline(
+        box: CGRect(x: 181, y: 93, width: 356, height: 356),
+        d: "M335.388 93.5425C360.306 93.5427 382.865 103.64 399.199 119.964" +
+        "C406.656 117.97 414.493 116.906 422.579 116.906C472.432 116.906 512.846 157.32 512.846 207.172" +
+        "C512.846 215.258 511.781 223.096 509.787 230.553C526.112 246.887 536.209 269.446 536.209 294.364" +
+        "C536.209 336.131 507.841 371.272 469.322 381.573C459.021 420.091 423.881 448.458 382.114 448.458" +
+        "C357.197 448.458 334.636 438.362 318.302 422.038C310.846 424.032 303.008 425.097 294.923 425.097" +
+        "C245.07 425.097 204.656 384.682 204.656 334.83C204.656 326.744 205.719 318.905 207.714 311.448" +
+        "C191.389 295.114 181.293 272.555 181.293 247.638C181.293 205.871 209.66 170.73 248.179 160.429" +
+        "C258.48 121.91 293.621 93.5425 335.388 93.5425ZM289.933 215.379" +
+        "C286.192 208.618 277.676 206.17 270.915 209.911C264.153 213.652 261.705 222.167 265.446 228.928" +
+        "L290.102 273.486L265.58 315.843C261.708 322.531 263.991 331.091 270.678 334.963" +
+        "C277.366 338.835 285.928 336.553 289.8 329.865L316.68 283.433L316.995 282.869" +
+        "C320.04 277.186 320.107 270.367 317.172 264.626L316.868 264.056L289.933 215.379ZM371.177 307.745" +
+        "C363.45 307.745 357.185 314.01 357.185 321.738C357.185 329.466 363.45 335.731 371.177 335.731" +
+        "H437.862C445.59 335.731 451.855 329.465 451.855 321.738" +
+        "C451.855 314.01 445.59 307.745 437.862 307.745H371.177Z")
+
+    /// Reads the move, line, curve and close commands of an SVG path, absolute or relative. An outline that uses
+    /// another command is drawn up to it.
+    static func parse(_ d: String) -> CGPath {
+        var commands: [(Character, [CGFloat])] = []
+        var digits = ""
+        func flush() {
+            if let value = Double(digits), !commands.isEmpty { commands[commands.count - 1].1.append(CGFloat(value)) }
+            digits = ""
+        }
+        for character in d {
+            if character.isLetter {
+                flush()
+                commands.append((character, []))
+            } else if character == "-" || character == "+" {
+                flush()
+                digits.append(character)
+            } else if character == "." {
+                if digits.contains(".") { flush() }
+                digits.append(character)
+            } else if character.isNumber {
+                digits.append(character)
+            } else {
+                flush()
+            }
+        }
+        flush()
+
+        let path = CGMutablePath()
+        var at = CGPoint.zero, start = CGPoint.zero
+        for (command, values) in commands {
+            let relative = command.isLowercase
+            func point(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+                relative ? CGPoint(x: at.x + x, y: at.y + y) : CGPoint(x: x, y: y)
+            }
+            switch Character(command.lowercased()) {
+            case "m":
+                for index in stride(from: 0, to: values.count - 1, by: 2) {
+                    at = point(values[index], values[index + 1])
+                    if index == 0 {
+                        path.move(to: at)
+                        start = at
+                    } else {
+                        path.addLine(to: at)
+                    }
+                }
+            case "l":
+                for index in stride(from: 0, to: values.count - 1, by: 2) {
+                    at = point(values[index], values[index + 1])
+                    path.addLine(to: at)
+                }
+            case "h":
+                for value in values {
+                    at = CGPoint(x: relative ? at.x + value : value, y: at.y)
+                    path.addLine(to: at)
+                }
+            case "v":
+                for value in values {
+                    at = CGPoint(x: at.x, y: relative ? at.y + value : value)
+                    path.addLine(to: at)
+                }
+            case "c":
+                for index in stride(from: 0, to: values.count - 5, by: 6) {
+                    let first = point(values[index], values[index + 1])
+                    let second = point(values[index + 2], values[index + 3])
+                    let end = point(values[index + 4], values[index + 5])
+                    path.addCurve(to: end, control1: first, control2: second)
+                    at = end
+                }
+            case "z":
+                path.closeSubpath()
+                at = start
+            default:
+                return path
+            }
+        }
+        return path
+    }
+}
+
+// The mark of each agent's harness, drawn as vectors so it stays crisp at any size and needs no image file. Each is
+// one bare mark in its vendor's color on the black of the notch, as Usagebar shows them.
 final class HarnessLogoView: NSView {
+    static let known = ["claude", "cursor", "codex", "opencode", "windsurf", "generic"]
     let harnessId: String
     let tint: NSColor
 
@@ -1298,123 +1423,94 @@ final class HarnessLogoView: NSView {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) not implemented") }
 
+    /// Fill a vendor's outline as large as fits in `rect`. An SVG's y runs down, and this view's up.
+    private func fillOutline(_ ctx: CGContext, _ outline: MarkOutline, _ color: NSColor, in rect: CGRect) {
+        let scale = min(rect.width / outline.box.width, rect.height / outline.box.height)
+        var place = CGAffineTransform(translationX: rect.midX, y: rect.midY)
+            .scaledBy(x: scale, y: -scale)
+            .translatedBy(x: -outline.box.midX, y: -outline.box.midY)
+        guard let placed = outline.path.copy(using: &place) else { return }
+        ctx.addPath(placed)
+        ctx.setFillColor(color.cgColor)
+        ctx.fillPath(using: .evenOdd)
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
         ctx.setAllowsAntialiasing(true)
         ctx.setShouldAntialias(true)
-        let rect = bounds.insetBy(dx: 0.5, dy: 0.5)
-        let r = rect.width * 0.28
-        let bgPath = CGPath(roundedRect: rect, cornerWidth: r, cornerHeight: r, transform: nil)
+        let w = bounds.width
+        let center = CGPoint(x: bounds.midX, y: bounds.midY)
+        func at(_ degrees: CGFloat, _ distance: CGFloat) -> CGPoint {
+            let a = degrees * .pi / 180
+            return CGPoint(x: center.x + cos(a) * distance, y: center.y + sin(a) * distance)
+        }
+        func fill(_ color: NSColor, _ points: [CGPoint]) {
+            ctx.setFillColor(color.cgColor)
+            ctx.beginPath()
+            ctx.addLines(between: points)
+            ctx.closePath()
+            ctx.fillPath()
+        }
 
         switch harnessId {
         case "claude":
-            ctx.setFillColor(NSColor(srgbRed: 0.20, green: 0.11, blue: 0.08, alpha: 1).cgColor)
-            ctx.addPath(bgPath); ctx.fillPath()
-            ctx.setStrokeColor(NSColor(srgbRed: 0.88, green: 0.49, blue: 0.35, alpha: 0.45).cgColor)
-            ctx.setLineWidth(0.9); ctx.addPath(bgPath); ctx.strokePath()
-            // Claude 10-ray starburst sparkle
-            let cx = rect.midX, cy = rect.midY, outer = rect.width * 0.34, inner = rect.width * 0.10
-            ctx.setStrokeColor(NSColor(srgbRed: 0.92, green: 0.53, blue: 0.38, alpha: 1).cgColor)
-            ctx.setLineCap(.round)
-            ctx.setLineWidth(max(1.25, rect.width * 0.085))
-            for i in 0..<10 {
-                let angle = CGFloat(i) * (.pi * 2.0 / 10.0) + 0.15
-                let len = (i % 2 == 0) ? outer : outer * 0.80
-                ctx.move(to: CGPoint(x: cx + cos(angle) * inner * 0.4, y: cy + sin(angle) * inner * 0.4))
-                ctx.addLine(to: CGPoint(x: cx + cos(angle) * len, y: cy + sin(angle) * len))
-            }
-            ctx.strokePath()
-
-        case "cursor":
-            ctx.setFillColor(NSColor(srgbRed: 0.12, green: 0.12, blue: 0.14, alpha: 1).cgColor)
-            ctx.addPath(bgPath); ctx.fillPath()
-            ctx.setStrokeColor(NSColor(white: 1.0, alpha: 0.24).cgColor)
-            ctx.setLineWidth(0.9); ctx.addPath(bgPath); ctx.strokePath()
-            // Isometric 3D Cursor prism
-            let cx = rect.midX, cy = rect.midY, rad = rect.width * 0.34
-            func pt(_ deg: CGFloat) -> CGPoint {
-                let a = deg * .pi / 180.0
-                return CGPoint(x: cx + cos(a) * rad, y: cy + sin(a) * rad)
-            }
-            let top = pt(90), tr = pt(30), br = pt(-30), bot = pt(-90), bl = pt(-150), tl = pt(150), center = CGPoint(x: cx, y: cy)
-            // Left shaded facet
-            ctx.setFillColor(NSColor(white: 0.62, alpha: 1).cgColor)
-            ctx.beginPath(); ctx.move(to: center); ctx.addLine(to: tl); ctx.addLine(to: bl); ctx.addLine(to: bot); ctx.closePath(); ctx.fillPath()
-            // Right deeper facet
-            ctx.setFillColor(NSColor(white: 0.38, alpha: 1).cgColor)
-            ctx.beginPath(); ctx.move(to: center); ctx.addLine(to: bot); ctx.addLine(to: br); ctx.addLine(to: tr); ctx.closePath(); ctx.fillPath()
-            // Lit top facet + bright pointer sheen
-            ctx.setFillColor(NSColor.white.cgColor)
-            ctx.beginPath(); ctx.move(to: center); ctx.addLine(to: tr); ctx.addLine(to: top); ctx.addLine(to: tl); ctx.closePath(); ctx.fillPath()
+            // Claude's spark, in Claude's orange.
+            fillOutline(ctx, .claudeSpark, NSColor(srgbRed: 0.851, green: 0.467, blue: 0.341, alpha: 1), in: bounds)
 
         case "codex":
-            ctx.setFillColor(NSColor(srgbRed: 0.06, green: 0.17, blue: 0.14, alpha: 1).cgColor)
-            ctx.addPath(bgPath); ctx.fillPath()
-            ctx.setStrokeColor(NSColor(srgbRed: 0.18, green: 0.83, blue: 0.66, alpha: 0.45).cgColor)
-            ctx.setLineWidth(0.9); ctx.addPath(bgPath); ctx.strokePath()
-            // 6-petal OpenAI / Codex geometric bloom
-            let cx = rect.midX, cy = rect.midY, ring = rect.width * 0.16, pr = rect.width * 0.16
-            ctx.setStrokeColor(NSColor(srgbRed: 0.30, green: 0.90, blue: 0.72, alpha: 1).cgColor)
-            ctx.setLineWidth(max(1.1, rect.width * 0.075))
-            for i in 0..<6 {
-                let a = CGFloat(i) * (.pi / 3.0)
-                let px = cx + cos(a) * ring, py = cy + sin(a) * ring
-                ctx.addEllipse(in: CGRect(x: px - pr, y: py - pr, width: pr * 2, height: pr * 2))
-            }
-            ctx.strokePath()
+            // Codex's glyph, a cloud with a prompt cut out of it, in white.
+            fillOutline(ctx, .codexGlyph, NSColor(white: 0.98, alpha: 1), in: bounds)
+
+        case "cursor":
+            // A cube seen from a corner, in greys, with one white face shaped like the head of an arrow.
+            let r = w * 0.50
+            let top = at(90, r), topRight = at(30, r), bottomRight = at(-30, r)
+            let bottom = at(-90, r), bottomLeft = at(-150, r), topLeft = at(150, r)
+            fill(NSColor(white: 0.40, alpha: 1), [top, topRight, topLeft])
+            fill(NSColor(white: 0.54, alpha: 1), [topLeft, center, bottom, bottomLeft])
+            fill(NSColor(white: 0.30, alpha: 1), [topRight, bottomRight, bottom])
+            fill(NSColor(white: 0.80, alpha: 1), [topRight, bottom, center])
+            fill(NSColor(white: 0.99, alpha: 1), [topLeft, topRight, center])
 
         case "opencode":
-            ctx.setFillColor(NSColor(srgbRed: 0.11, green: 0.13, blue: 0.17, alpha: 1).cgColor)
-            ctx.addPath(bgPath); ctx.fillPath()
-            ctx.setStrokeColor(NSColor(white: 1.0, alpha: 0.24).cgColor)
-            ctx.setLineWidth(0.9); ctx.addPath(bgPath); ctx.strokePath()
-            // Geometric `>_` terminal mark
-            let w = rect.width, h = rect.height
-            ctx.setStrokeColor(NSColor(srgbRed: 0.52, green: 0.88, blue: 0.98, alpha: 1).cgColor)
-            ctx.setLineWidth(max(1.3, w * 0.095))
-            ctx.setLineCap(.round); ctx.setLineJoin(.round)
-            ctx.move(to: CGPoint(x: rect.minX + w * 0.24, y: rect.minY + h * 0.66))
-            ctx.addLine(to: CGPoint(x: rect.minX + w * 0.46, y: rect.minY + h * 0.50))
-            ctx.addLine(to: CGPoint(x: rect.minX + w * 0.24, y: rect.minY + h * 0.34))
-            ctx.move(to: CGPoint(x: rect.minX + w * 0.52, y: rect.minY + h * 0.34))
-            ctx.addLine(to: CGPoint(x: rect.minX + w * 0.76, y: rect.minY + h * 0.34))
-            ctx.strokePath()
+            // The "o" of its block letters: a squared ring, its lower half filled in.
+            let outer = CGRect(x: center.x - w * 0.34, y: center.y - w * 0.46, width: w * 0.68, height: w * 0.92)
+            let inner = outer.insetBy(dx: w * 0.16, dy: w * 0.16)
+            ctx.setFillColor(NSColor(white: 0.42, alpha: 1).cgColor)
+            ctx.fill(CGRect(x: inner.minX, y: inner.minY, width: inner.width, height: inner.height * 0.55))
+            ctx.addRect(outer)
+            ctx.addRect(inner)
+            ctx.setFillColor(NSColor(white: 0.96, alpha: 1).cgColor)
+            ctx.fillPath(using: .evenOdd)
 
         case "windsurf":
-            ctx.setFillColor(NSColor(srgbRed: 0.05, green: 0.17, blue: 0.19, alpha: 1).cgColor)
-            ctx.addPath(bgPath); ctx.fillPath()
-            ctx.setStrokeColor(NSColor(srgbRed: 0.13, green: 0.83, blue: 0.78, alpha: 0.45).cgColor)
-            ctx.setLineWidth(0.9); ctx.addPath(bgPath); ctx.strokePath()
-            let w = rect.width, h = rect.height
-            ctx.setStrokeColor(NSColor(srgbRed: 0.16, green: 0.86, blue: 0.82, alpha: 1).cgColor)
-            ctx.setLineWidth(max(1.4, w * 0.10))
-            ctx.setLineCap(.round)
-            for offset in [0.0, 0.20] as [CGFloat] {
-                ctx.move(to: CGPoint(x: rect.minX + w * 0.22, y: rect.minY + h * (0.36 + offset)))
-                ctx.addCurve(
-                    to: CGPoint(x: rect.minX + w * 0.78, y: rect.minY + h * (0.48 + offset)),
-                    control1: CGPoint(x: rect.minX + w * 0.42, y: rect.minY + h * (0.64 + offset)),
-                    control2: CGPoint(x: rect.minX + w * 0.58, y: rect.minY + h * (0.24 + offset))
-                )
-            }
+            // Three leaning strokes that rise to the right, like a sail's seams.
+            ctx.setStrokeColor(NSColor(srgbRed: 0.35, green: 0.92, blue: 0.84, alpha: 1).cgColor)
+            ctx.setLineWidth(w * 0.14)
+            ctx.setLineCap(.butt)
+            ctx.setLineJoin(.miter)
+            let left = bounds.minX + w * 0.03, low = bounds.minY + w * 0.22, high = bounds.minY + w * 0.78
+            ctx.move(to: CGPoint(x: left, y: high))
+            ctx.addLine(to: CGPoint(x: left + w * 0.18, y: high))
+            ctx.addLine(to: CGPoint(x: left + w * 0.37, y: low))
+            ctx.addLine(to: CGPoint(x: left + w * 0.55, y: high))
+            ctx.addLine(to: CGPoint(x: left + w * 0.74, y: low))
+            ctx.addLine(to: CGPoint(x: left + w * 0.92, y: high))
             ctx.strokePath()
 
         default:
-            ctx.setFillColor(tint.withAlphaComponent(0.22).cgColor)
-            ctx.addPath(bgPath); ctx.fillPath()
-            ctx.setStrokeColor(tint.withAlphaComponent(0.55).cgColor)
-            ctx.setLineWidth(0.9); ctx.addPath(bgPath); ctx.strokePath()
-            if let sym = NSImage(systemSymbolName: "sparkles", accessibilityDescription: "Agent") {
-                let color = self.tint
-                let tinted = NSImage(size: NSSize(width: rect.width * 0.62, height: rect.height * 0.62), flipped: false) { dst in
-                    sym.draw(in: dst)
-                    color.set()
-                    dst.fill(using: .sourceAtop)
-                    return true
-                }
-                let s = rect.width * 0.62
-                tinted.draw(in: NSRect(x: rect.midX - s / 2, y: rect.midY - s / 2, width: s, height: s))
+            // A harness with no mark of its own: a spark of four points in the chat's own color.
+            ctx.setFillColor(tint.cgColor)
+            let long = w * 0.50, waist = w * 0.12
+            ctx.beginPath()
+            ctx.move(to: at(90, long))
+            for quarter in 0..<4 {
+                let turn = CGFloat(quarter) * 90
+                ctx.addQuadCurve(to: at(turn + 180, long), control: at(turn + 135, waist * 1.42))
             }
+            ctx.closePath()
+            ctx.fillPath()
         }
     }
 }
@@ -5438,6 +5534,21 @@ func renderPreview(to outputPath: String) -> Never {
             in: host, card: PermissionCard(sessionId: "demo", identity: demoAgents[0].identity, host: "Terminal",
                                            rows: demoRows.map(PermissionRow.init)), geo: fakeGeo)
     }
+    let marks = makeCentered { host in
+        let big: CGFloat = 44, small: CGFloat = 18, gap: CGFloat = 22, top: CGFloat = fakeGeo.notchHeight + 14
+        let width = CGFloat(HarnessLogoView.known.count) * (big + gap) - gap
+        for (index, harness) in HarnessLogoView.known.enumerated() {
+            let x = CGFloat(index) * (big + gap)
+            let tint = colorFromHex("#7C5CFF")
+            let large = HarnessLogoView(harnessId: harness, tint: tint, size: big)
+            large.setFrameOrigin(NSPoint(x: x + 36, y: small + 26))
+            let little = HarnessLogoView(harnessId: harness, tint: tint, size: small)
+            little.setFrameOrigin(NSPoint(x: x + 36 + (big - small) / 2, y: 12))
+            host.addSubview(large)
+            host.addSubview(little)
+        }
+        return CGSize(width: width + 48, height: top + big + small + 38)
+    }
     let cards: [(String, String, CardPlacement, CGFloat)] = [
         ("1. Active Agent Cursors Piled Tight on Left of Notch (occasional subtle alive wiggle)",
          "Tightly stacked colored dart cursors; move near or glide across to cycle screens",
@@ -5474,6 +5585,9 @@ func renderPreview(to outputPath: String) -> Never {
         ("6. What ucu needs, at a chat's first start while something is missing",
          "It says what is granted and opens the pane for what isn't. It grants nothing and asks macOS for nothing",
          .centered(perm.0, perm.1, perm.2), 340),
+        ("7. Whose agent it is: the mark of each harness, as large as it gets and as small",
+         "Claude Code, Cursor, Codex, opencode, Windsurf, and a harness with no mark of its own",
+         .centered(marks.0, marks.1, marks.2), 230),
     ]
 
     let pad: CGFloat = 24, gap: CGFloat = 18
