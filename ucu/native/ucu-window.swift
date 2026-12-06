@@ -1197,10 +1197,25 @@ final class Watcher {
             endTouch("ended")
         }
         if let name = command["touch"] as? String, let id = command["id"] {
-            beginTouch(name, number: command["window"] as? Int ?? 0, wait: command["wait"] as? Double ?? 8, id: id)
+            beginTouch(name, number: command["window"] as? Int ?? 0, wait: command["wait"] as? Double ?? 8, id: id,
+                       choosing: command["list"] as? Bool ?? false)
+        }
+        if command["choices"] != nil, let id = command["id"] {
+            readChoices(wait: command["wait"] as? Double ?? 1.5, unlike: command["unlike"] as? String,
+                        after: command["after"] as? Int, id: id)
+        }
+        if let name = command["touchPick"] as? String, let touch {
+            // The server presses a row now: the sheet that opens is the one it asked for, if it names that account.
+            (touch.picked, touch.says, touch.judged) = (true, name.isEmpty ? nil : name, false)
+            if touch.pressBy != nil { touch.pressBy = Date() + Self.touchPress }
+        }
+        if let name = command["dialog"] as? String, let id = command["id"] {
+            answerDialog(name, number: command["window"] as? Int ?? 0, press: command["press"] as? String,
+                         type: command["type"] as? String, id: id)
         }
         if command["touchWatch"] != nil, let id = command["id"] {
-            watchTouch(open: command["opens"] as? Double ?? 3, limit: command["limit"] as? Double ?? 90, id: id)
+            watchTouch(open: command["opens"] as? Double ?? 3, limit: command["limit"] as? Double ?? 90, id: id,
+                       says: command["says"] as? String)
         }
         if command["touchEnd"] != nil { endTouch("ended") }
         if let text = command["ask"] as? String {
@@ -1524,6 +1539,16 @@ final class Watcher {
         // asked for and is only finishing: Safari's stays for 1.4 s more, saying it is done, and needs no front for it.
         var buttons = [AXUIElement](), done = false
         var toldWaiting = false  // the user was told that a pause of theirs is waited for
+        // A browser lists the accounts it has saved for a page under the field that was pressed, in a window of its
+        // own, and asks for the touch in a sheet once one of them is pressed. So the list comes first here: it is
+        // never the sheet, and a sheet that opens before the server pressed a row is one nobody asked for.
+        var choosesFirst = false, picked = false, lists = Set<Int>()
+        // The server waits for the list's rows: for a list that reads otherwise than one it has seen, after it
+        // pressed a row of that one, or for another list than the one it has seen, after it pressed the field again.
+        var choosing: (id: Any, until: Date, unlike: String?, after: Int?)?
+        var says: String?  // what the sheet has to say to be the one asked for: the name on the row that was pressed
+        var judged = false, cancelledAt = Date.distantPast, ending: String?, unfitSince: Date?
+        var notBefore = Date.distantPast  // until the user has had a moment to see what the notch asks
         init(app: NSRunningApplication, window: AXUIElement, number: Int) {
             (self.app, self.window, self.number) = (app, window, number)
         }
@@ -1537,6 +1562,13 @@ final class Watcher {
     // doesn't ask for. So each such key doubles the pause that is waited for, up to four seconds. The rest of what
     // their hands do stops for less, as none of it is lost. A touch on the sensor is none of these.
     static let touchQuiet = 0.8, touchBackOff = 4.0, touchIdle = 0.5, touchSettle = 1.0
+    // Before a list of accounts is put up nobody has been asked for anything yet, and a pause in a sentence is no
+    // pause meant for this: on 1 December 2026 three letters of the user's went into the login field in one. So
+    // the notch says first that a pause is waited for, and it has to be a longer one.
+    static let listQuiet = 1.5, listIdle = 0.8
+    // A user who was at work in the last few seconds sees the notch ask for a pause before any pause counts, so
+    // that the one that does is theirs to give. One who has been away gets no notice, and nothing waits for it.
+    static let listRecent = 5.0, listNotice = 1.2
     // What the user does is looked for a hundred times a second, so that a shortcut's key finds their app in front
     // again, and the sheet a third as often: it is the app that answers that.
     static let touchTick = 0.01, touchSheetTicks = 3
@@ -1586,7 +1618,9 @@ final class Watcher {
         if let sheet = children.first(where: { (attribute($0, kAXRoleAttribute) as String?) == kAXSheetRole }) {
             return (true, sheet)
         }
-        guard let frame = Self.frame(of: touch.window) else { return (false, nil) }
+        // Where accounts are chosen from a list first, only a sheet the app calls one counts: the list is a window
+        // that came since the press too, and in the moment before the app lists it, nothing tells it from a sheet.
+        guard !touch.choosesFirst, let frame = Self.frame(of: touch.window) else { return (false, nil) }
         let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
             as? [[String: Any]] ?? []
         let over = list.first { window in
@@ -1595,13 +1629,33 @@ final class Watcher {
                   let number = window[kCGWindowNumber as String] as? Int, number != touch.number,
                   !touch.known.contains(number) else { return false }
             let box = bounds(of: window)
-            return frame.insetBy(dx: -2, dy: -2).contains(box) && (box.width < frame.width || box.height < frame.height)
+            guard frame.insetBy(dx: -2, dy: -2).contains(box), box.width < frame.width || box.height < frame.height
+            else { return false }
+            return !isPopUpList(number, of: touch)
         }
         touch.sheetNumber = over?[kCGWindowNumber as String] as? Int
         return (over != nil, nil)
     }
 
-    func beginTouch(_ query: String, number: Int, wait: Double, id: Any) {
+    func beginTouch(_ query: String, number: Int, wait: Double, id: Any, choosing: Bool = false) {
+        // The server opens a list of accounts more than once in a call, with another name in the field: the
+        // browser keeps the front it has for that, so that the user's app isn't given the front and taken from it
+        // again in between. If the user got in meanwhile, the next pause of theirs is waited for as before.
+        if choosing, let touch, touch.choosesFirst, touch.number == number, !touch.sheet, !touch.picked,
+           touch.ending == nil, running(query)?.processIdentifier == touch.app.processIdentifier {
+            if let asked = touch.asked { emit(["id": asked.id, "state": "replaced"]) }
+            if let waiting = touch.choosing { emit(["id": waiting.id, "state": "replaced"]) }
+            touch.choosing = nil
+            if touch.armedAt != nil, touch.cameForward {
+                (touch.asked, touch.pressBy) = (nil, Date() + Self.touchPress)
+                return emit(["id": id, "state": "armed"])
+            }
+            (touch.asked, touch.pressBy, touch.toldWaiting, touch.since) = ((id, Date() + wait), nil, false, Date())
+            if Self.touchInput.contains(where: { Self.secondsSince($0) < Self.listRecent }) {
+                touch.notBefore = Date() + Self.listNotice
+            }
+            return touchTick()
+        }
         endTouch("replaced")
         if let lent { return emit(["id": id, "state": "lent", "front": lent.app.localizedName ?? "?"]) }
         guard let app = running(query), let window = window(of: app, numbered: number) else {
@@ -1612,10 +1666,21 @@ final class Watcher {
         AXUIElementSetMessagingTimeout(window, 0.3)  // an app that is busy mustn't hold up giving the front back
         let touch = Touch(app: app, window: window, number: number)
         touch.known = Self.windowNumbers(of: app.processIdentifier)
+        touch.choosesFirst = choosing
+        if choosing { _ = rowWords(for: app) }  // read now, while the user's app still has the front
+        if choosing, Self.touchInput.contains(where: { Self.secondsSince($0) < Self.listRecent }) {
+            touch.notBefore = Date() + Self.listNotice
+        }
         self.touch = touch
         touch.timer = Timer.scheduledTimer(withTimeInterval: Self.touchTick, repeats: true) { [self] _ in touchTick() }
-        if sheet(on: touch)?.open == true {  // an earlier call's, which nobody touched: no press is needed
-            touch.sheet = true
+        if let left = sheet(on: touch), left.open {  // an earlier call's, which nobody touched
+            if choosing {  // it asks for some account's touch, and which one is to be chosen again: it goes first
+                let how = cancel(left.element, of: touch)
+                self.touch = nil
+                touch.timer?.invalidate()
+                return emit(["id": id, "state": "left", "cancelled": how != nil])
+            }
+            touch.sheet = true  // a passkey's: no press is needed
             touch.pressBy = Date() + Self.touchPress
             return emit(["id": id, "state": "sheet"])
         }
@@ -1638,12 +1703,233 @@ final class Watcher {
         return found
     }
 
-    func watchTouch(open: Double, limit: Double, id: Any) {
+    func watchTouch(open: Double, limit: Double, id: Any, says: String? = nil) {
         guard let touch else { return emit(["id": id, "state": "none"]) }
         if let asked = touch.asked { emit(["id": asked.id, "state": "replaced"]) }
-        (touch.asked, touch.pressBy) = (nil, nil)
+        if let choosing = touch.choosing { emit(["id": choosing.id, "state": "replaced"]) }
+        (touch.asked, touch.pressBy, touch.choosing) = (nil, nil, nil)
+        if let says, !says.isEmpty, says != touch.says { (touch.says, touch.judged) = (says, false) }
+        touch.picked = true
         touch.watch = (id, Date() + open, Date() + limit)
         if touch.sheet { emit(["event": "touch", "sheet": true, "armed": touch.cameForward, "text": sheetText(touch)]) }
+    }
+
+    // MARK: the accounts a browser lists under a field
+
+    // Whether a window of the app's that came since the press is a list put up under a field. The app says so
+    // itself: to it such a list is no window. Safari's list of saved accounts is a scroll area that holds a table.
+    func isPopUpList(_ number: Int, of touch: Touch) -> Bool {
+        if touch.lists.contains(number) { return true }
+        guard let element = window(of: touch.app, numbered: number),
+              let role: String = attribute(element, kAXRoleAttribute), role != kAXWindowRole else { return false }
+        touch.lists.insert(number)
+        return true
+    }
+
+    static func firstTable(in element: AXUIElement) -> AXUIElement? {
+        var queue = [element], visited = 0
+        while visited < queue.count, visited < 30 {
+            let item = queue[visited]
+            visited += 1
+            if [kAXTableRole, kAXOutlineRole, kAXListRole].contains(attribute(item, kAXRoleAttribute) ?? "") { return item }
+            queue += (attribute(item, kAXChildrenAttribute) as [AXUIElement]?) ?? []
+        }
+        return nil
+    }
+
+    static func texts(in row: AXUIElement) -> [String] {
+        var found = [String](), queue = [row], visited = 0
+        while visited < queue.count, visited < 24 {
+            let item = queue[visited]
+            visited += 1
+            if (attribute(item, kAXRoleAttribute) as String?) == kAXStaticTextRole {
+                if let value: String = attribute(item, kAXValueAttribute), !value.isEmpty { found.append(value) }
+            } else {
+                queue += (attribute(item, kAXChildrenAttribute) as [AXUIElement]?) ?? []
+            }
+        }
+        return found
+    }
+
+    // Under its accounts Safari's list has a row that leads on, and two such rows look alike: one shows the rest of
+    // the accounts saved for the site, in the same list, and the other opens every password the user has, which
+    // nobody presses here. Only their words differ, and those are in the user's language, or in the one they chose
+    // for Safari. So the words are read from Safari's own tables, in every language it has: the row for all
+    // passwords, the row for the rest of a site's, and that row where it names the site. The system's own AutoFill
+    // words its row for all passwords the same way, and is read too. Where no table can be read, no row is known,
+    // and none is pressed. Measured on Safari 27.2, 1 December 2026.
+    struct RowWords {
+        var all = Set<String>(), rest = Set<String>(), restAround = [(before: String, after: String)]()
+
+        func leads(_ text: String) -> String? {
+            if all.contains(text) { return "all" }
+            if rest.contains(text) { return "rest" }
+            let named = restAround.contains {
+                text.count > $0.before.count + $0.after.count && text.hasPrefix($0.before) && text.hasSuffix($0.after)
+            }
+            return named ? "rest" : nil
+        }
+    }
+
+    static let allPasswordsKeys = ["Other Passwords…", "Passwords…", "Passwords & Verification Codes…"]
+    static let restOfSiteKey = "Other Passwords for This Website…", restOfNamedSiteKey = "Other Passwords for %@…"
+    var rowWords = [pid_t: RowWords]()
+
+    func rowWords(for app: NSRunningApplication) -> RowWords {
+        if let known = rowWords[app.processIdentifier] { return known }
+        var words = RowWords()
+        var folders = ["/System/Library/PrivateFrameworks/Safari.framework/Versions/A/Resources",
+                       "/System/Cryptexes/OS/System/Library/PrivateFrameworks/Safari.framework/Versions/A/Resources"]
+        if let own = app.bundleURL?.appendingPathComponent("Contents/Frameworks/Safari.framework/Versions/A/Resources") {
+            folders.insert(own.path, at: 0)  // a Safari that brings its own
+        }
+        for folder in folders where words.rest.isEmpty {
+            let tables = (try? FileManager.default.contentsOfDirectory(atPath: folder)) ?? []
+            for name in tables where name.hasSuffix(".lproj") {
+                guard let table = NSDictionary(contentsOfFile: "\(folder)/\(name)/Localizable.strings") else { continue }
+                for key in Self.allPasswordsKeys { if let text = table[key] as? String { words.all.insert(text) } }
+                if let text = table[Self.restOfSiteKey] as? String { words.rest.insert(text) }
+                if let text = table[Self.restOfNamedSiteKey] as? String, let name = text.range(of: "%@") {
+                    words.restAround.append((String(text[..<name.lowerBound]), String(text[name.upperBound...])))
+                }
+            }
+        }
+        let system = "/System/Library/PrivateFrameworks/AutoFillUI.framework/Versions/A/Resources/Localizable.loctable"
+        for (_, table) in NSDictionary(contentsOfFile: system) ?? [:] {
+            guard let table = table as? [String: Any] else { continue }
+            for key in Self.allPasswordsKeys { if let text = table[key] as? String { words.all.insert(text) } }
+        }
+        rowWords[app.processIdentifier] = words
+        log("read how \(app.localizedName ?? "?") words the rows under its list of accounts: "
+            + "\(words.all.count) for all passwords, \(words.rest.count + words.restAround.count) for the rest of a site's")
+        return words
+    }
+
+    // The list the app has up under a field of the window, as its rows read from the top: the texts of each, and
+    // its middle, where a press chooses it. Safari's row for an account has two texts, the name and the site it was
+    // saved for, and a line between rows has none. A row with one text leads on, and says where to if its words are
+    // known: to the "rest" of the site's accounts, or to "all" the user's passwords. Nil when no such list is up.
+    func popUpList(of touch: Touch) -> (number: Int, rows: [[String: Any]])? {
+        guard let frame = Self.frame(of: touch.window) else { return nil }
+        let windows: [AXUIElement] = attribute(appElement(touch.app.processIdentifier), kAXWindowsAttribute) ?? []
+        for window in windows {
+            guard let role: String = attribute(window, kAXRoleAttribute), role != kAXWindowRole,
+                  let box = Self.frame(of: window), frame.insetBy(dx: -40, dy: -40).intersects(box) else { continue }
+            var found = CGWindowID(0)
+            guard Self.windowNumber?(window, &found) == .success, !touch.known.contains(Int(found)),
+                  let table = Self.firstTable(in: window) else { continue }
+            touch.lists.insert(Int(found))
+            var rows: [AXUIElement] = attribute(table, kAXRowsAttribute) ?? []
+            if rows.isEmpty {
+                rows = ((attribute(table, kAXChildrenAttribute) as [AXUIElement]?) ?? []).filter {
+                    (attribute($0, kAXRoleAttribute) as String?) == kAXRowRole
+                }
+            }
+            let words = rowWords(for: touch.app)
+            return (Int(found), rows.prefix(40).map { row in
+                let place = Self.frame(of: row) ?? .zero, texts = Self.texts(in: row)
+                var said: [String: Any] = ["texts": texts, "at": [Double(place.midX), Double(place.midY)],
+                                           "selected": flag(row, kAXSelectedAttribute)]
+                if texts.count == 1, let leads = words.leads(texts[0]) { said["to"] = leads }
+                return said
+            })
+        }
+        return nil
+    }
+
+    // How a list reads, as a number: the server sends it back to hear of the list once it reads otherwise.
+    static func reading(of rows: [[String: Any]]) -> String {
+        var sum: UInt64 = 5381
+        for row in rows {
+            for text in (row["texts"] as? [String] ?? []) + ["|"] {
+                for unit in text.utf8 { sum = sum &* 33 &+ UInt64(unit) }
+            }
+        }
+        return String(sum, radix: 16)
+    }
+
+    func readChoices(wait: Double, unlike: String?, after: Int?, id: Any) {
+        guard let touch else { return emit(["id": id, "state": "none"]) }
+        if let waiting = touch.choosing { emit(["id": waiting.id, "state": "replaced"]) }
+        touch.choosing = (id, Date() + wait, unlike, after)
+        if touch.pressBy != nil { touch.pressBy = Date() + Self.touchPress + wait }  // the server is at work on it
+        answerChoices(touch)
+    }
+
+    // The rows go out once the list is up and, when the server has seen one, once it reads otherwise than that one
+    // did: a row that was pressed, or a name in the field, changes it a moment later. A browser that lost the front
+    // has taken its list down, so then the server hears that the user got in.
+    func answerChoices(_ touch: Touch) {
+        guard let asked = touch.choosing else { return }
+        func reply(_ said: [String: Any]) {
+            touch.choosing = nil
+            emit(said.merging(["id": asked.id]) { first, _ in first })
+        }
+        guard touch.armedAt != nil, touch.cameForward else { return reply(["state": "interrupted"]) }
+        let found = popUpList(of: touch), reads = found.map { Self.reading(of: $0.rows) }
+        if let found, let reads, reads != asked.unlike, found.number != asked.after {
+            return reply(["state": "list", "window": found.number, "rows": found.rows, "reads": reads])
+        }
+        guard Date() >= asked.until else { return }
+        if let found, let reads, found.number != asked.after {  // the list the server pressed a row of, as it was
+            return reply(["state": "list", "window": found.number, "rows": found.rows, "reads": reads, "same": true])
+        }
+        reply(["state": "none"])
+    }
+
+    // Whether the app's keyboard is in the touch's own window, or in a sheet or list of it.
+    func keyboardIsIn(_ touch: Touch) -> Bool {
+        var current: AXUIElement? = attribute(appElement(touch.app.processIdentifier), kAXFocusedUIElementAttribute)
+        var steps = 0
+        while let element = current, steps < 16 {
+            if CFEqual(element, touch.window) { return true }
+            current = attribute(element, kAXParentAttribute)
+            steps += 1
+        }
+        return false
+    }
+
+    // A sheet nobody is coming for is cancelled: by the button its app says cancels it, or else by Escape, sent to
+    // the app's own process and only while the app's keyboard is in that window: at any other time the key would go
+    // to a page of the user's. Safari's sheet for filling a saved account names no such button and closes at
+    // Escape; its passkey sheet takes no key at all (both measured). Says how it was done, or nil when it wasn't.
+    @discardableResult
+    func cancel(_ sheet: AXUIElement?, of touch: Touch) -> String? {
+        guard -touch.cancelledAt.timeIntervalSinceNow > 0.4 else { return nil }
+        touch.cancelledAt = Date()
+        if let sheet, let button: AXUIElement = attribute(sheet, kAXCancelButtonAttribute) {
+            return AXUIElementPerformAction(button, kAXPressAction as CFString) == .success ? "button" : nil
+        }
+        guard keyboardIsIn(touch) else { return nil }
+        for down in [true, false] {
+            CGEvent(keyboardEventSource: nil, virtualKey: 53, keyDown: down)?.postToPid(touch.app.processIdentifier)
+        }
+        return "escape"
+    }
+
+    static func hasSecureField(_ sheet: AXUIElement) -> Bool {
+        var queue = [sheet], visited = 0
+        while visited < queue.count, visited < 60 {
+            let item = queue[visited]
+            visited += 1
+            if (attribute(item, kAXSubroleAttribute) as String?) == kAXSecureTextFieldSubrole { return true }
+            queue += (attribute(item, kAXChildrenAttribute) as [AXUIElement]?) ?? []
+        }
+        return false
+    }
+
+    // Why a sheet isn't one to hold for the user's touch, if it isn't. A key of theirs that ended a pause went to the
+    // browser, and Return at the sheet turns it into one that asks for the Mac's own password, in a field they
+    // can't see (measured on Safari, 1 December 2026). So the sheet has to have no such field. It also has to name
+    // the account whose row was pressed: nothing was seen to open one for another account, and Return with the
+    // list up sends the form instead of choosing a row, but a sheet for the wrong account would fill the wrong one.
+    func unfit(_ sheet: AXUIElement, for touch: Touch) -> String? {
+        if Self.hasSecureField(sheet) { return "password" }
+        guard let says = touch.says, !touch.judged else { return nil }
+        let text = contents(of: sheet).text
+        guard !text.isEmpty else { return nil }  // it is still drawing itself
+        touch.judged = true
+        return text.localizedCaseInsensitiveContains(says) ? nil : "wrong"
     }
 
     func sheetText(_ touch: Touch) -> String {
@@ -1651,9 +1937,16 @@ final class Watcher {
         return contents(of: element).text
     }
 
+    // Each time the front was taken in a pause that wasn't one, the next pause has to be twice as long, whatever
+    // the user's hands did to end it: a hand that rests on the mouse between two moves pauses for half a second
+    // again and again, and on 1 December 2026 the front went to the browser and back twelve times within two
+    // seconds of the time before, which the user saw as their app losing its focus for a moment.
     func isPause(for touch: Touch) -> Bool {
-        let quiet = min(Self.touchBackOff, Self.touchQuiet * pow(2, Double(touch.mistaken)))
-        return Self.secondsSince(.keyDown) >= quiet && !Self.touchInput.contains { Self.secondsSince($0) < Self.touchIdle }
+        let choosing = touch.choosesFirst && !touch.sheet  // no sheet yet, so nobody is reaching for the sensor
+        let base = choosing ? Self.listQuiet : Self.touchQuiet, idle = choosing ? Self.listIdle : Self.touchIdle
+        let longer = pow(2, Double(touch.mistaken))
+        let quiet = min(Self.touchBackOff, base * longer), still = min(Self.touchBackOff, idle * longer)
+        return Self.secondsSince(.keyDown) >= quiet && !Self.touchInput.contains { Self.secondsSince($0) < still }
     }
 
     func raise(_ touch: Touch) {
@@ -1754,15 +2047,33 @@ final class Watcher {
         let pid = touch.app.processIdentifier
         if touch.app.isTerminated { return endTouch("gone") }
         touch.ticks += 1
+        if touch.ticks % Self.touchSheetTicks == 0 { answerChoices(touch) }
         if touch.ticks % Self.touchSheetTicks == 0, let found = sheet(on: touch) {
-            if found.open, !touch.sheet {
+            if found.open, !touch.sheet, touch.choosesFirst, !touch.picked {
+                // No row was pressed yet, so nobody waits at this sheet, whatever opened it.
+                if cancel(found.element, of: touch) != nil {
+                    log("\(touch.app.localizedName ?? "?") asked for a touch before an account was chosen, in a "
+                        + "window out of sight: cancelled")
+                }
+            } else if found.open, !touch.sheet {
                 touch.sheet = true
                 let text = found.element.map { contents(of: $0).text } ?? ""
                 emit(["event": "touch", "sheet": true, "armed": touch.cameForward && touch.armedAt != nil, "text": text])
             } else if !found.open, touch.sheet {
-                return endTouch("closed")
+                return endTouch(touch.ending ?? "closed")
             }
-            if found.open, let element = found.element {
+            if found.open, touch.sheet, let element = found.element, touch.ending == nil,
+               let why = unfit(element, for: touch) {
+                touch.ending = why
+                touch.unfitSince = Date()
+                disarm(touch, why: "its sheet isn't the one to touch (\(why)), and is cancelled", telling: false)
+                emit(["event": "touch", "sheet": false, "state": why])
+            }
+            if let since = touch.unfitSince, found.open {
+                cancel(found.element, of: touch)
+                if -since.timeIntervalSinceNow > 2 { return endTouch(touch.ending ?? "failed") }  // it didn't go
+            }
+            if found.open, touch.sheet, touch.ending == nil, let element = found.element {
                 let live: [Bool?] = touch.buttons.map { attribute($0, kAXEnabledAttribute) }
                 if touch.buttons.isEmpty {
                     touch.buttons = Self.liveButtons(in: element)
@@ -1805,17 +2116,19 @@ final class Watcher {
                 touch.mistaken += 1
                 disarm(touch, why: "the user did something, and has their app back")
             } else if !isFront {
+                touch.mistaken += 1  // the user went to another app: that was no pause either
                 disarm(touch, why: "another app came forward")
             }
-        } else if !touch.done, touch.asked != nil || (touch.watch != nil && touch.sheet), lent == nil,
-                  isPause(for: touch) {
+        } else if !touch.done, touch.ending == nil, touch.asked != nil || (touch.watch != nil && touch.sheet),
+                  lent == nil, Date() >= touch.notBefore, isPause(for: touch) {
             arm(touch)
         }
         if let asked = touch.asked, Date() >= asked.until, !(touch.armedAt != nil && !touch.cameForward) {
             return endTouch("busy")
         }
         // A user who is busy isn't interrupted, and hears why nothing happens: the notch asks them to pause.
-        if touch.asked != nil, touch.armedAt == nil, !touch.toldWaiting, -touch.since.timeIntervalSinceNow > Self.touchTell {
+        if touch.asked != nil, touch.armedAt == nil, !touch.toldWaiting,
+           touch.choosesFirst || -touch.since.timeIntervalSinceNow > Self.touchTell {
             touch.toldWaiting = true
             emit(["event": "touch", "waiting": true])
         }
@@ -1832,15 +2145,20 @@ final class Watcher {
         guard let touch else { return }
         self.touch = nil
         touch.timer?.invalidate()
-        var cancelled = false
-        if touch.sheet, !["closed", "replaced", "gone"].contains(state), let element = sheet(on: touch)?.element,
-           let cancel: AXUIElement = attribute(element, kAXCancelButtonAttribute) {
-            cancelled = AXUIElementPerformAction(cancel, kAXPressAction as CFString) == .success
+        var cancelled = false, escaped = false
+        if touch.sheet, !["closed", "replaced", "gone"].contains(state), let found = sheet(on: touch), found.open {
+            touch.cancelledAt = .distantPast
+            let how = cancel(found.element, of: touch)
+            (cancelled, escaped) = (how == "button", how == "escape")
+        }
+        if let choosing = touch.choosing {
+            touch.choosing = nil
+            emit(["id": choosing.id, "state": state == "ended" ? "none" : state])
         }
         disarm(touch, why: "it ended: \(state)", telling: false)  // the notch goes dark, with nothing more to say
         let front = NSWorkspace.shared.frontmostApplication?.localizedName ?? "another app"
-        var said: [String: Any] = ["state": state, "sheet": touch.sheet, "cancelled": cancelled, "front": front,
-                                   "done": touch.done,
+        var said: [String: Any] = ["state": state, "sheet": touch.sheet, "cancelled": cancelled, "escaped": escaped,
+                                   "front": front, "done": touch.done,
                                    "interrupted": touch.mistaken, "held": (touch.held * 100).rounded() / 100,
                                    "waited": (-touch.since.timeIntervalSinceNow * 100).rounded() / 100]
         if let asked = touch.asked {
@@ -1858,6 +2176,88 @@ final class Watcher {
         if let app = known[key(query)], !app.isTerminated { return app }
         known[key(query)] = matching(query)
         return known[key(query)]
+    }
+
+    // MARK: a dialog over a window the user can't see
+
+    // A page's dialog, or its browser's, that came up over a window the chat has out of the user's sight, where no
+    // one sees it. It is a sheet of the window, a part of the window that says it is a dialog, outside the page
+    // itself, which can hold thousands of elements and things it calls dialogs, or another window of the app that is
+    // a dialog and lies over this one.
+    func dialog(over window: AXUIElement, of app: NSRunningApplication) -> AXUIElement? {
+        // A browser that holds a dialog is slow to answer, and this runs where a click on the Dock is heard too.
+        let until = Date() + 1.5
+        AXUIElementSetMessagingTimeout(window, 0.5)
+        if let sheets: [AXUIElement] = attribute(window, "AXSheets"), let sheet = sheets.first { return sheet }
+        var queue = [window], visited = 0
+        while visited < queue.count, visited < 400, Date() < until {
+            let element = queue[visited]
+            visited += 1
+            let role: String = attribute(element, kAXRoleAttribute) ?? ""
+            if role == "AXWebArea" { continue }
+            if visited > 1, (attribute(element, kAXSubroleAttribute) as String?) == kAXDialogSubrole { return element }
+            queue += attribute(element, kAXChildrenAttribute) as [AXUIElement]? ?? []
+        }
+        guard let frame = Self.frame(of: window) else { return nil }
+        let others: [AXUIElement] = attribute(appElement(app.processIdentifier), kAXWindowsAttribute) ?? []
+        return others.first { other in
+            guard !CFEqual(other, window), let lies = Self.frame(of: other),
+                  [kAXDialogSubrole, kAXSystemDialogSubrole].contains(attribute(other, kAXSubroleAttribute) ?? "")
+            else { return false }
+            return frame.contains(CGPoint(x: lies.midX, y: lies.midY))
+        }
+    }
+
+    // What the dialog says, the buttons that answer it, and the field a prompt has for an answer.
+    func parts(of dialog: AXUIElement) -> (text: String, buttons: [(name: String, element: AXUIElement)],
+                                           field: AXUIElement?) {
+        let controls: Set<String> = [kAXCloseButtonSubrole, kAXMinimizeButtonSubrole, kAXZoomButtonSubrole,
+                                     kAXFullScreenButtonSubrole]
+        var texts = [String](), buttons = [(name: String, element: AXUIElement)](), field: AXUIElement?
+        var queue = [dialog], visited = 0
+        while visited < queue.count, visited < 150 {
+            let element = queue[visited]
+            visited += 1
+            let role: String = attribute(element, kAXRoleAttribute) ?? ""
+            if role == kAXStaticTextRole || role == kAXTextAreaRole {
+                if let value: String = attribute(element, kAXValueAttribute), !value.isEmpty, !texts.contains(value) {
+                    texts.append(value)
+                }
+            } else if role == kAXTextFieldRole {
+                field = field ?? element
+            } else if role == kAXButtonRole, let name: String = attribute(element, kAXTitleAttribute), !name.isEmpty,
+                      !controls.contains(attribute(element, kAXSubroleAttribute) ?? "") {
+                buttons.append((name, element))
+            }
+            queue += attribute(element, kAXChildrenAttribute) as [AXUIElement]? ?? []
+        }
+        return (String(texts.joined(separator: " ").prefix(400)), Array(buttons.prefix(6)), field)
+    }
+
+    // Says what dialog is over the window, and presses one of its buttons when asked to, after typing into its field.
+    // Only over a window on an agent's desktop: a dialog before the user is theirs to answer.
+    func answerDialog(_ query: String, number: Int, press: String?, type: String?, id: Any) {
+        guard let app = running(query), let window = window(of: app, numbered: number) else {
+            return emit(["id": id, "dialog": NSNull(), "state": "unknown"])
+        }
+        guard Self.isOnAgentDesktop(window) else { return emit(["id": id, "dialog": NSNull(), "state": "inSight"]) }
+        guard let dialog = dialog(over: window, of: app) else { return emit(["id": id, "dialog": NSNull()]) }
+        let found = parts(of: dialog)
+        var reply: [String: Any] = ["id": id, "dialog": ["text": found.text, "buttons": found.buttons.map(\.name),
+                                                         "field": found.field != nil]]
+        if let press {
+            if let type, let field = found.field {
+                AXUIElementSetAttributeValue(field, kAXValueAttribute as CFString, type as CFString)
+            }
+            let button = found.buttons.first { $0.name == press }
+            reply["pressed"] = button.map {
+                AXUIElementPerformAction($0.element, kAXPressAction as CFString) == .success
+            } ?? false
+            if reply["pressed"] as? Bool == true {
+                log("pressed \"\(press)\" in a dialog of \(app.localizedName ?? "?") over a window on the agent's desktop")
+            }
+        }
+        emit(reply)
     }
 
     // MARK: quiet launches
