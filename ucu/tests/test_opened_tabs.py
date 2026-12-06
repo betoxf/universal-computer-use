@@ -91,6 +91,22 @@ class OpenedNoteTest(unittest.TestCase):
         self.assertIn('- "Sign in" https://id.test/login', said)
         self.assertIn("If not, it is the user's", said)
 
+    def test_what_opens_while_a_step_reads_or_waits_isnt_taken_for_its_doing(self):
+        window = {"window_id": 77, "tab_index": 1, "title": "News", "url": "https://n.test"}
+        proxy = WatchingProxy(self)
+        proxy.safari(op="open", url="https://a.test")
+        self.opened(proxy, tabs=[self.TAB], windows=[window])  # the user opened these while the agent read
+        self.assertNotIn("opened", texts(proxy.safari(op="read")))
+        self.opened(proxy, tabs=[self.TAB], windows=[window])
+        self.assertNotIn("opened", texts(proxy.safari(op="wait", text="x")))
+        self.assertTrue(proxy.safari_calls("read")[-1]["watch"])
+        proxy.chrome(op="open", url="https://a.test")  # in the chat's own window a tab is its page's at any step
+        self.opened(proxy, tabs=[self.TAB], windows=[window], since=True)
+        said = texts(proxy.chrome(op="read"))
+        self.assertIn("Your page opened a tab in your window since your last step", said)
+        self.assertNotIn("New", said)  # but a window that came while it read is somebody else's
+        self.assertNotIn("n.test", said)
+
     def test_each_step_of_several_says_what_it_opened(self):
         proxy = WatchingProxy(self)
         proxy.chrome(op="open", url="https://a.test")

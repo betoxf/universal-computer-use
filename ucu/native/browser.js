@@ -72,7 +72,10 @@ function run(argv) {
     const mine = request.calm || request.plain;
     const earlier = mine ? calm(request, true) : [];  // what the page raised since the last step, by a timer say
     let stood = null;
-    try { stood = mine && IN_PAGE.test(request.op) ? standing(request) : null; } catch (e) { /* no window named */ }
+    // Only for a server that asks: one from before this reads nothing of it, and its steps pay nothing for it.
+    try {
+      stood = request.watch && mine && IN_PAGE.test(request.op) ? standing(request) : null;
+    } catch (e) { /* no window named */ }
     const reply = { ok: true, result: op(request) };
     if (request.at) reply.own = settle(request);
     // After the step the switch goes into the page it loaded, and the reply says what the page raised. A step that

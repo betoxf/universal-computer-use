@@ -410,7 +410,9 @@ reports a tab that came a moment after the one before returned. In the agent's o
 page's, and the agent goes on in it by its `tab_index`. Where you have tabs too, in Safari or in a Chrome window that
 is on your screen, the note says a tab opened and that it may be yours, and the agent opens the address in a tab of
 its own instead of working in that one. A tab that lands beside a Safari page on the agent's desktop still goes to
-your window, as before, and the agent is told so. A new window is reported the same way, by the step it opened during.
+your window, as before, and the agent is told so. A new window is reported by the step it opened during. Among your
+tabs, and for every new window, only a step that acts in the page counts as a cause: a click, typing, a script or an
+upload. What opens while the agent reads or waits is taken for yours, and it hears nothing of it.
 
 **Coming to Safari always gets you a window.** While a page is away, Safari has a window you can't see, so it opens
 none when you click its Dock icon or switch to it. With no window of your own on screen that would get you nothing.
