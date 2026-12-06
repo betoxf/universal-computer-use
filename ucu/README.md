@@ -533,6 +533,7 @@ Sensitive actions don't need to interrupt your window or put passwords and API k
 ./ucu vault add github --kind login --domain github.com --username you@example.com
 ./ucu vault remove github
 ./ucu island demo passkey   # preview passkey, approve, login, or toast live
+~/.local/bin/ucu-island self-test   # checks how the island answers a run of agent steps, with nothing on screen
 ```
 
 ### Several agents

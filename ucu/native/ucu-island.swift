@@ -2178,6 +2178,15 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
     private var lastCaptureAt: [String: Date] = [:]
     private var capturingSessions = Set<String>()
     private weak var livePreviewImageView: NSImageView?
+    private weak var hoverActionLabel: NSTextField?
+    private weak var hoverCursorView: NSView?
+    private var hoverBoxSize = CGSize.zero
+    var offscreen = false           // a self-test draws the island without putting it on a screen
+    private(set) var hoverDraws = 0  // times the hover preview was drawn whole
+    var hoverActionText: String? { hoverActionLabel?.stringValue }
+    var hoverKeepsPicture: Bool { livePreviewImageView != nil }
+    private(set) var hoverRefreshSession: String?  // the agent whose window is pictured again while it is hovered
+    var hoveredSession: String? { hoveredAgentId }
     private var toastActive = false
     private let captureQueue = DispatchQueue(label: "ucu.island.preview", qos: .userInitiated)
 
@@ -2358,8 +2367,9 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
             previewImages.removeValue(forKey: sessionId)
             lastCaptureAt.removeValue(forKey: sessionId)
             if hoveredAgentId == sessionId {
+                // The preview goes on to another agent, and so does the picturing: it went on for the one that left.
                 hoveredAgentId = activeAgents.first?.sessionId
-                if hoveredAgentId == nil { stopHoverRefresh() }
+                if let next = hoveredAgentId { startHoverRefresh(for: next) } else { stopHoverRefresh() }
             }
         } else if let idx = activeAgents.firstIndex(where: { $0.sessionId == sessionId }) {
             let pictured = activeAgents[idx].pictureTarget
@@ -2589,7 +2599,7 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
         }
     }
 
-    private func hoverAgent(_ sessionId: String) {
+    func hoverAgent(_ sessionId: String) {
         guard active == nil, passkey == nil, permissionCard == nil else { return }
         cancelHoverExit()
         let changed = (hoveredAgentId != sessionId)
@@ -2648,29 +2658,53 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
     private func scheduleHoverExit() {
         guard hoveredAgentId != nil else { return }
         hoverExitTimer?.invalidate()
-        hoverExitTimer = Timer.scheduledTimer(withTimeInterval: 0.18, repeats: false) { [weak self] _ in
+        let timer = Timer(timeInterval: 0.18, repeats: false) { [weak self] _ in
             guard let self else { return }
+            self.hoverExitTimer = nil
+            if self.pointerIsOverIsland() { return }
             self.hoveredAgentId = nil
             self.stopHoverRefresh()
             if self.active == nil && self.passkey == nil && !self.toastActive {
                 self.showIdleState()
             }
         }
+        RunLoop.main.add(timer, forMode: .common)
+        hoverExitTimer = timer
     }
 
     private func startHoverRefresh(for sessionId: String) {
         stopHoverRefresh()
+        hoverRefreshSession = sessionId
         requestCapture(for: sessionId)
-        hoverRefreshTimer = Timer.scheduledTimer(withTimeInterval: 0.45, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 0.45, repeats: true) { [weak self] _ in
             guard let self, self.hoveredAgentId == sessionId else { return }
+            // The island is drawn again and changes its size under a pointer that doesn't move, and no event says
+            // whether the pointer is still over it: where the pointer is says so.
+            if !self.offscreen, !self.pointerIsOverIsland() {
+                self.scheduleHoverExit()
+                return
+            }
             self.requestCapture(for: sessionId)
         }
+        RunLoop.main.add(timer, forMode: .common)
+        hoverRefreshTimer = timer
     }
 
+    // The view the picture is shown in goes with the preview it is part of, and not here: dropped here, as it was,
+    // a new picture reached the preview only when the whole preview was drawn anew.
     private func stopHoverRefresh() {
         hoverRefreshTimer?.invalidate()
         hoverRefreshTimer = nil
-        livePreviewImageView = nil
+        hoverRefreshSession = nil
+    }
+
+    /// Whether the pointer is over the island or just beside it.
+    private func pointerIsOverIsland(pad: CGFloat = 10) -> Bool {
+        guard let panel, panel.isVisible, let backdrop else { return false }
+        let island = backdrop.islandRect
+        let onScreen = NSRect(x: panel.frame.minX + island.minX, y: panel.frame.minY + island.minY,
+                              width: island.width, height: island.height)
+        return onScreen.insetBy(dx: -pad, dy: -pad).contains(NSEvent.mouseLocation)
     }
 
     private func requestCapture(for sessionId: String) {
@@ -2690,7 +2724,7 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
                 self.previewImages[sessionId] = img
                 if self.hoveredAgentId == sessionId {
                     // A box drawn without a picture holds the page's name in its place: it is drawn anew with it.
-                    if first { self.renderAgentHover(now) } else { self.livePreviewImageView?.image = img }
+                    if first { self.renderAgentHover(now) } else { self.refreshAgentHover(now) }
                 }
             }
         }
@@ -2974,7 +3008,7 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
             )
             panel.setFrame(start, display: false)
             panel.alphaValue = 0.0
-            panel.orderFrontRegardless()
+            if !offscreen { panel.orderFrontRegardless() }
         }
         // Futuristic elastic spring morph out of the hardware notch
         NSAnimationContext.runAnimationGroup { ctx in
@@ -3131,11 +3165,48 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
     // 0b. Symmetrical Centered Hover Live Preview (ONLY while hovering — resting pile stays strictly on the left!).
     //     Larger, clearer, proportional live viewport right beneath the notch with instant hover & glide cycling.
     private func renderAgentHover(_ agent: ActiveAgent) {
+        // Every step an agent takes is told here, several times a second. Drawn anew for each, the preview faded
+        // in and glowed without end, and its cursors were made again under the pointer. It is drawn whole only
+        // when what it is made of changes: whose it is, who is in the pile, and whether there is a picture. The
+        // line that says what the agent does, its picture and its cursor are changed in place.
+        let pictured = previewImages[agent.sessionId] != nil
+        let scene = "hover:\(agent.sessionId) \(agent.identity.harnessId) \(agent.identity.agent) \(agent.app) "
+            + "picture=\(pictured) cursor=\(agent.cursorNorm != nil && !agent.unpictured) "
+            + (pictured ? "" : "\(agent.windowTitle) \(agent.note) ")
+            + activeAgents.map { "\($0.sessionId) \($0.identity.color)" }.joined(separator: ",")
+        if shownScene == scene, offscreen || panel?.isVisible == true, livePreviewImageView != nil {
+            refreshAgentHover(agent)
+            return
+        }
+        hoverDraws += 1
         let geo = NotchGeometry.detect()
         let (_, _, host) = ensurePanel()
         let size = populateAgentHover(in: host, agents: activeAgents, selected: agent,
                                       thumbnail: previewImages[agent.sessionId], geo: geo)
         present(width: size.width, height: size.height, geometry: geo, allowKey: false, glowColor: agent.identity.color)
+        shownScene = scene
+    }
+
+    /// Bring the preview that is up to date with its agent, without drawing it anew.
+    private func refreshAgentHover(_ agent: ActiveAgent) {
+        hoverActionLabel?.stringValue = "· " + agent.action
+        if let image = previewImages[agent.sessionId] { livePreviewImageView?.image = image }
+        if let norm = agent.cursorNorm, let cursor = hoverCursorView {
+            let at = Self.hoverCursorPoint(norm, image: previewImages[agent.sessionId], box: hoverBoxSize)
+            cursor.setFrameOrigin(NSPoint(x: at.x - cursor.frame.width / 2, y: at.y - cursor.frame.height / 2))
+        }
+    }
+
+    /// Where an agent's cursor lies in the preview's box: its place in the window, in the picture as it is fitted.
+    static func hoverCursorPoint(_ norm: CGPoint, image: NSImage?, box: CGSize) -> CGPoint {
+        var fitted = CGRect(origin: .zero, size: box)
+        if let image, image.size.width > 0, image.size.height > 0 {
+            let scale = min(box.width / image.size.width, box.height / image.size.height)
+            let width = image.size.width * scale, height = image.size.height * scale
+            fitted = CGRect(x: (box.width - width) / 2, y: (box.height - height) / 2, width: width, height: height)
+        }
+        return CGPoint(x: max(10, min(box.width - 10, fitted.minX + norm.x * fitted.width)),
+                       y: max(10, min(box.height - 10, fitted.minY + (1.0 - norm.y) * fitted.height)))
     }
 
     @discardableResult
@@ -3239,17 +3310,11 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
         // Miniature colored dart cursor mapped cleanly into the aspect-fitted image rect. With no window pictured
         // there is no place in it to point at.
         if let norm = selected.cursorNorm, !selected.unpictured {
-            let fitted: CGRect = {
-                guard let img = thumbnail, img.size.width > 0, img.size.height > 0 else { return previewBox.bounds }
-                let scale = min(boxRect.width / img.size.width, boxRect.height / img.size.height)
-                let fw = img.size.width * scale, fh = img.size.height * scale
-                return CGRect(x: (boxRect.width - fw) / 2, y: (boxRect.height - fh) / 2, width: fw, height: fh)
-            }()
-            let cx = max(10, min(boxRect.width - 10, fitted.minX + norm.x * fitted.width))
-            let cy = max(10, min(boxRect.height - 10, fitted.minY + (1.0 - norm.y) * fitted.height))
+            let at = Self.hoverCursorPoint(norm, image: thumbnail, box: boxRect.size)
             let miniCursor = CursorDartView(sessionId: selected.sessionId, tint: selected.identity.color, size: 18)
-            miniCursor.frame = NSRect(x: cx - 9, y: cy - 9, width: 18, height: 18)
+            miniCursor.frame = NSRect(x: at.x - 9, y: at.y - 9, width: 18, height: 18)
             previewBox.addSubview(miniCursor)
+            hoverCursorView = miniCursor
         }
 
         // Frosted app pill in bottom-left + agent counter in bottom-right of thumbnail
@@ -3297,6 +3362,8 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
         actLabel.lineBreakMode = .byTruncatingTail
         actLabel.frame = NSRect(x: actX, y: footMidY - 8, width: actW, height: 16)
         host.addSubview(actLabel)
+        hoverActionLabel = actLabel
+        hoverBoxSize = boxRect.size
 
         return CGSize(width: innerW, height: totalH)
     }
@@ -5172,6 +5239,50 @@ func runDemo(_ kind: String) -> Never {
 }
 
 // Render a 2x Retina storyboard PNG of the real Swift AppKit Notch Island views across all 4 states & harnesses.
+/// Checks, with nothing put on a screen, what a picture can't show: how the island answers a run of events. It
+/// prints one line for each check and exits with 1 when one fails.
+func selfTest() -> Never {
+    _ = NSApplication.shared
+    NSApplication.shared.setActivationPolicy(.prohibited)
+    var failed = false
+    func check(_ name: String, _ passed: Bool, _ found: String) {
+        print("\(passed ? "ok  " : "FAIL") \(name): \(found)")
+        if !passed { failed = true }
+    }
+    func agent(_ controller: NotchIslandController, _ session: String, _ action: String, active: Bool = true) {
+        let identity = AgentIdentity(harness: "Claude Code", harnessId: "claude", agent: session,
+                                     color: colorFromHex("#D97757"))
+        controller.updateAgent(sessionId: session, pid: nil, identity: identity, active: active, app: "",
+                               windowTitle: "", cgWindowId: nil, action: action, cursorNorm: nil)
+    }
+
+    let controller = NotchIslandController()
+    controller.offscreen = true
+    agent(controller, "one", "step 0")
+    controller.hoverAgent("one")
+    let drawn = controller.hoverDraws
+    for step in 1...40 { agent(controller, "one", "step \(step)") }
+    check("an agent's steps don't draw the hover preview anew", controller.hoverDraws == drawn,
+          "\(controller.hoverDraws - drawn) draws for 40 steps")
+    check("the preview's line says the latest step", controller.hoverActionText == "· step 40",
+          controller.hoverActionText ?? "no line")
+    check("the preview keeps the view its picture is shown in", controller.hoverKeepsPicture,
+          controller.hoverKeepsPicture ? "kept" : "dropped")
+
+    agent(controller, "two", "step 0")
+    check("another agent joining draws it anew once", controller.hoverDraws == drawn + 1,
+          "\(controller.hoverDraws - drawn) draws")
+    agent(controller, "one", "", active: false)
+    check("when the hovered agent leaves, the preview and its picturing go on to the next",
+          controller.hoveredSession == "two" && controller.hoverRefreshSession == "two",
+          "hovered \(controller.hoveredSession ?? "none"), pictured \(controller.hoverRefreshSession ?? "none")")
+    agent(controller, "two", "", active: false)
+    check("when the last agent leaves, nothing is hovered or pictured",
+          controller.hoveredSession == nil && controller.hoverRefreshSession == nil,
+          "hovered \(controller.hoveredSession ?? "none"), pictured \(controller.hoverRefreshSession ?? "none")")
+    exit(failed ? 1 : 0)
+}
+
 func renderPreview(to outputPath: String) -> Never {
     _ = NSApplication.shared
     NSApplication.shared.setActivationPolicy(.prohibited)
@@ -5654,7 +5765,7 @@ func renderPreview(to outputPath: String) -> Never {
 
 let args = Array(CommandLine.arguments.dropFirst())
 guard let command = args.first else {
-    fail("usage: ucu-island serve | version | vault <list|add|remove> | demo <passkey|approve|login|toast|permissions> | render-preview <out.png>")
+    fail("usage: ucu-island serve | version | vault <list|add|remove> | demo <passkey|approve|login|toast|permissions> | render-preview <out.png> | self-test")
 }
 switch command {
 case "serve":
@@ -5668,6 +5779,8 @@ case "demo":
 case "render-preview":
     guard args.count >= 2 else { fail("usage: ucu-island render-preview <output.png>") }
     renderPreview(to: args[1])
+case "self-test":
+    selfTest()
 default:
     fail("unknown command \(command)")
 }
