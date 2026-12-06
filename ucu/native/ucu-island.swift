@@ -1988,6 +1988,11 @@ struct ActiveAgent {
 
 // Where a browser page of a chat's is, as its server says with the agent's state. `pictured` is nil when the server
 // says nothing of it: an older server, or a step in another app.
+/// Why a try gave no picture of an agent's window: none was found to take one of, or macOS gave none of it.
+enum PreviewMiss: String {
+    case noWindow, refused
+}
+
 struct PageHint {
     var pictured: Bool? = nil
     var note: String? = nil
@@ -2166,7 +2171,7 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
     private var menuInstalled = false
 
     // Active agents using the computer (piled cursors on the left side of the notch + hover live preview)
-    private var activeAgents: [ActiveAgent] = []
+    private(set) var activeAgents: [ActiveAgent] = []
     private var hoveredAgentId: String?
     private var cursorHitZones: [(String, CGRect)] = []
     private var hoverExitTimer: Timer?
@@ -2175,16 +2180,21 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
     private var globalMouseMonitor: Any?
     private var lastScrollCycle = Date.distantPast
     private var previewImages: [String: NSImage] = [:]
+    private var previewMisses: [String: PreviewMiss] = [:]  // why the last try gave no picture of an agent's window
     private var lastCaptureAt: [String: Date] = [:]
     private var capturingSessions = Set<String>()
     private weak var livePreviewImageView: NSImageView?
     private weak var hoverActionLabel: NSTextField?
     private weak var hoverCursorView: NSView?
+    private weak var hoverReasonLabel: NSTextField?
     private var hoverBoxSize = CGSize.zero
     var offscreen = false           // a self-test draws the island without putting it on a screen
     private(set) var hoverDraws = 0  // times the hover preview was drawn whole
     var hoverActionText: String? { hoverActionLabel?.stringValue }
     var hoverKeepsPicture: Bool { livePreviewImageView != nil }
+    var hoverShowsPicture: Bool { livePreviewImageView?.image != nil }
+    var hoverReasonText: String? { hoverReasonLabel?.stringValue }
+    private(set) var captureRequests = 0  // times a picture of an agent's window was asked for
     private(set) var hoverRefreshSession: String?  // the agent whose window is pictured again while it is hovered
     var hoveredSession: String? { hoveredAgentId }
     private var toastActive = false
@@ -2365,6 +2375,7 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
             activeAgents.removeAll { $0.sessionId == sessionId }
             lastWiggle[sessionId] = nil
             previewImages.removeValue(forKey: sessionId)
+            previewMisses.removeValue(forKey: sessionId)
             lastCaptureAt.removeValue(forKey: sessionId)
             if hoveredAgentId == sessionId {
                 // The preview goes on to another agent, and so does the picturing: it went on for the one that left.
@@ -2384,7 +2395,12 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
             if let cgWindowId, cgWindowId != 0 { activeAgents[idx].cgWindowId = cgWindowId }
             activeAgents[idx].take(page, namesApp: namesApp)
             // The picture kept is of the window the agent was in: it isn't shown for another, or for none.
-            if activeAgents[idx].pictureTarget != pictured { previewImages.removeValue(forKey: sessionId) }
+            // It is asked for again at once: the last try was for the window before.
+            if activeAgents[idx].pictureTarget != pictured {
+                previewImages.removeValue(forKey: sessionId)
+                previewMisses.removeValue(forKey: sessionId)
+                lastCaptureAt.removeValue(forKey: sessionId)
+            }
             if let action, !action.isEmpty, action != activeAgents[idx].action {
                 activeAgents[idx].action = action
                 moved = true
@@ -2710,23 +2726,63 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
     private func requestCapture(for sessionId: String) {
         guard !capturingSessions.contains(sessionId),
               let agent = activeAgents.first(where: { $0.sessionId == sessionId }) else { return }
-        capturingSessions.insert(sessionId)
+        captureRequests += 1
         lastCaptureAt[sessionId] = Date()
+        if offscreen { return }  // a self-test says what a try gave, with `tookPicture`
+        capturingSessions.insert(sessionId)
         captureQueue.async { [weak self] in
-            let img = Self.captureWindowThumbnail(for: agent)
+            let (img, miss) = Self.captureWindowThumbnail(for: agent)
             DispatchQueue.main.async {
-                guard let self else { return }
-                self.capturingSessions.remove(sessionId)
-                // The agent may have moved on meanwhile: a picture of where it was isn't shown as where it is.
-                guard let img, let now = self.activeAgents.first(where: { $0.sessionId == sessionId }),
-                      now.pictureTarget == agent.pictureTarget else { return }
-                let first = self.previewImages[sessionId] == nil
-                self.previewImages[sessionId] = img
-                if self.hoveredAgentId == sessionId {
-                    // A box drawn without a picture holds the page's name in its place: it is drawn anew with it.
-                    if first { self.renderAgentHover(now) } else { self.refreshAgentHover(now) }
-                }
+                self?.capturingSessions.remove(sessionId)
+                self?.tookPicture(of: agent, image: img, miss: miss)
             }
+        }
+    }
+
+    /// What a try at picturing an agent's window gave: the picture, or why there is none. A preview without a
+    /// picture says why in its place, so it is drawn anew when the first picture comes and when the reason changes.
+    func tookPicture(of agent: ActiveAgent, image: NSImage?, miss: PreviewMiss?) {
+        let sessionId = agent.sessionId
+        guard let now = activeAgents.first(where: { $0.sessionId == sessionId }) else { return }
+        // The agent may have moved on meanwhile: a picture of where it was isn't shown as where it is, and the
+        // window it is in now is pictured without waiting for its next step.
+        guard now.pictureTarget == agent.pictureTarget else {
+            requestCapture(for: sessionId)
+            return
+        }
+        let hovered = hoveredAgentId == sessionId
+        guard let image else {
+            // A window that was pictured keeps its last picture through a try that failed.
+            guard previewImages[sessionId] == nil, previewMisses[sessionId] != miss else { return }
+            previewMisses[sessionId] = miss
+            if hovered { renderAgentHover(now) }
+            return
+        }
+        let first = previewImages[sessionId] == nil
+        previewImages[sessionId] = image
+        previewMisses.removeValue(forKey: sessionId)
+        if hovered {
+            // A box drawn without a picture holds the page's name in its place: it is drawn anew with it.
+            if first { renderAgentHover(now) } else { refreshAgentHover(now) }
+        }
+    }
+
+    /// What a preview says in place of a picture: what the agent is in, and why no picture of it is shown.
+    static func emptyPreviewLines(for agent: ActiveAgent, miss: PreviewMiss?) -> (title: String, reason: String) {
+        let title = agent.windowTitle.isEmpty ? (agent.app.isEmpty ? "Working in background" : agent.app)
+            : agent.windowTitle
+        if agent.unpictured {
+            return (title, agent.note.isEmpty ? "No window of its own shows this page, so there is no picture"
+                : "\(agent.note), where it can't be pictured")
+        }
+        switch miss {
+        case .noWindow?:
+            return (title, agent.app.isEmpty ? "No window was found to picture"
+                : "No window of \(agent.app) was found to picture")
+        case .refused?:
+            return (title, "macOS gave no picture of this window")
+        case nil:
+            return (title, "Getting a picture…")
         }
     }
 
@@ -2763,8 +2819,8 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
         return matches.first?[kCGWindowNumber as String] as? CGWindowID
     }
 
-    static func captureWindowThumbnail(for agent: ActiveAgent) -> NSImage? {
-        guard let wid = resolveCGWindowID(for: agent) else { return nil }
+    static func captureWindowThumbnail(for agent: ActiveAgent) -> (NSImage?, PreviewMiss?) {
+        guard let wid = resolveCGWindowID(for: agent) else { return (nil, .noWindow) }
         let tmp = NSTemporaryDirectory() + "ucu-thumb-\(wid)-\(ProcessInfo.processInfo.processIdentifier).jpg"
         defer { try? FileManager.default.removeItem(atPath: tmp) }
         let task = Process()
@@ -2772,10 +2828,10 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
         task.arguments = ["-x", "-o", "-t", "jpg", "-l\(wid)", tmp]
         task.standardOutput = FileHandle.nullDevice
         task.standardError = FileHandle.nullDevice
-        do { try task.run() } catch { return nil }
+        do { try task.run() } catch { return (nil, .refused) }
         task.waitUntilExit()
-        guard task.terminationStatus == 0 else { return nil }
-        return NSImage(contentsOfFile: tmp)
+        guard task.terminationStatus == 0, let image = NSImage(contentsOfFile: tmp) else { return (nil, .refused) }
+        return (image, nil)
     }
 
     // A click on a chat's preview asks to see what that chat has of the app. Its window may be on the agent's
@@ -3172,7 +3228,7 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
         let pictured = previewImages[agent.sessionId] != nil
         let scene = "hover:\(agent.sessionId) \(agent.identity.harnessId) \(agent.identity.agent) \(agent.app) "
             + "picture=\(pictured) cursor=\(agent.cursorNorm != nil && !agent.unpictured) "
-            + (pictured ? "" : "\(agent.windowTitle) \(agent.note) ")
+            + (pictured ? "" : "\(agent.windowTitle) \(agent.note) \(previewMisses[agent.sessionId]?.rawValue ?? "-") ")
             + activeAgents.map { "\($0.sessionId) \($0.identity.color)" }.joined(separator: ",")
         if shownScene == scene, offscreen || panel?.isVisible == true, livePreviewImageView != nil {
             refreshAgentHover(agent)
@@ -3182,7 +3238,8 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
         let geo = NotchGeometry.detect()
         let (_, _, host) = ensurePanel()
         let size = populateAgentHover(in: host, agents: activeAgents, selected: agent,
-                                      thumbnail: previewImages[agent.sessionId], geo: geo)
+                                      thumbnail: previewImages[agent.sessionId], geo: geo,
+                                      miss: previewMisses[agent.sessionId])
         present(width: size.width, height: size.height, geometry: geo, allowKey: false, glowColor: agent.identity.color)
         shownScene = scene
     }
@@ -3211,8 +3268,11 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
 
     @discardableResult
     func populateAgentHover(in host: NSView, agents: [ActiveAgent], selected: ActiveAgent,
-                            thumbnail: NSImage?, geo: NotchGeometry) -> CGSize {
+                            thumbnail: NSImage?, geo: NotchGeometry, miss: PreviewMiss? = nil) -> CGSize {
         host.subviews.forEach { $0.removeFromSuperview() }
+        // The views taken out live on until the run loop turns: what the preview held isn't taken for what it holds.
+        hoverReasonLabel = nil
+        hoverCursorView = nil
         cursorHitZones = []
         let ear: CGFloat = geo.hasNotch ? 12 : 0
         let topH = max(geo.notchHeight, 34)
@@ -3291,20 +3351,22 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
         livePreviewImageView = imgView
 
         if thumbnail == nil {
-            let phTitle = selected.windowTitle.isEmpty ? (selected.app.isEmpty ? "Working in background" : selected.app) : selected.windowTitle
-            let ph = makeLabel(phTitle, size: 12, weight: .medium, color: NSColor(white: 1.0, alpha: 0.45))
+            // With no picture the box says what the agent is in and why none is shown, in type that reads at a
+            // glance: a faint line in a dark box looked like a preview that failed.
+            let lines = Self.emptyPreviewLines(for: selected, miss: miss)
+            let ph = makeLabel(lines.title, size: 13, weight: .semibold, color: NSColor(white: 1.0, alpha: 0.88))
             ph.alignment = .center
             ph.lineBreakMode = .byTruncatingTail
-            let lift: CGFloat = selected.note.isEmpty ? 0 : 10
-            ph.frame = NSRect(x: 16, y: (previewH - 16) / 2 + lift, width: boxRect.width - 32, height: 16)
+            ph.frame = NSRect(x: 16, y: previewH / 2 + 6, width: boxRect.width - 32, height: 18)
             previewBox.addSubview(ph)
-            if !selected.note.isEmpty {  // where the page is, when no window of its own shows it
-                let place = makeLabel(selected.note, size: 11, weight: .regular, color: NSColor(white: 1.0, alpha: 0.32))
-                place.alignment = .center
-                place.lineBreakMode = .byTruncatingTail
-                place.frame = NSRect(x: 16, y: (previewH - 16) / 2 - 10, width: boxRect.width - 32, height: 15)
-                previewBox.addSubview(place)
-            }
+            let reason = makeLabel(lines.reason, size: 11.5, weight: .regular, color: NSColor(white: 1.0, alpha: 0.60))
+            reason.alignment = .center
+            reason.lineBreakMode = .byWordWrapping
+            reason.maximumNumberOfLines = 2
+            reason.cell?.wraps = true
+            reason.frame = NSRect(x: 24, y: previewH / 2 - 30, width: boxRect.width - 48, height: 32)
+            previewBox.addSubview(reason)
+            hoverReasonLabel = reason
         }
 
         // Miniature colored dart cursor mapped cleanly into the aspect-fitted image rect. With no window pictured
@@ -5249,11 +5311,12 @@ func selfTest() -> Never {
         print("\(passed ? "ok  " : "FAIL") \(name): \(found)")
         if !passed { failed = true }
     }
-    func agent(_ controller: NotchIslandController, _ session: String, _ action: String, active: Bool = true) {
+    func agent(_ controller: NotchIslandController, _ session: String, _ action: String, active: Bool = true,
+               app: String = "", window: CGWindowID? = nil, page: PageHint = PageHint()) {
         let identity = AgentIdentity(harness: "Claude Code", harnessId: "claude", agent: session,
                                      color: colorFromHex("#D97757"))
-        controller.updateAgent(sessionId: session, pid: nil, identity: identity, active: active, app: "",
-                               windowTitle: "", cgWindowId: nil, action: action, cursorNorm: nil)
+        controller.updateAgent(sessionId: session, pid: nil, identity: identity, active: active, app: app,
+                               windowTitle: "", cgWindowId: window, action: action, cursorNorm: nil, page: page)
     }
 
     let controller = NotchIslandController()
@@ -5280,6 +5343,50 @@ func selfTest() -> Never {
     check("when the last agent leaves, nothing is hovered or pictured",
           controller.hoveredSession == nil && controller.hoverRefreshSession == nil,
           "hovered \(controller.hoveredSession ?? "none"), pictured \(controller.hoverRefreshSession ?? "none")")
+
+    // A preview with no picture says why. Each way of having none is told apart, and the picture replaces the line.
+    func record(_ session: String) -> ActiveAgent { controller.activeAgents.first { $0.sessionId == session }! }
+    let said = { controller.hoverReasonText ?? "no line" }
+    agent(controller, "tab", "Reading a.test", app: "Safari",
+          page: PageHint(pictured: false, note: "In a tab of your Safari window"))
+    controller.hoverAgent("tab")
+    check("a page in no window of its own says where it is and that it can't be pictured",
+          said() == "In a tab of your Safari window, where it can't be pictured", said())
+    agent(controller, "tab", "", active: false)
+
+    agent(controller, "app", "Click \u{201C}Save\u{201D}", app: "Notes", window: 41)
+    controller.hoverAgent("app")
+    check("before the first try the preview says a picture is on its way", said() == "Getting a picture…", said())
+    var draws = controller.hoverDraws
+    controller.tookPicture(of: record("app"), image: nil, miss: .noWindow)
+    check("a window that isn't found is named as the reason", said() == "No window of Notes was found to picture",
+          said())
+    controller.tookPicture(of: record("app"), image: nil, miss: .noWindow)
+    check("the same reason again draws nothing anew", controller.hoverDraws == draws + 1,
+          "\(controller.hoverDraws - draws) draws")
+    controller.tookPicture(of: record("app"), image: nil, miss: .refused)
+    check("a picture macOS doesn't give is named as the reason", said() == "macOS gave no picture of this window",
+          said())
+
+    let before = record("app"), asked = controller.captureRequests
+    agent(controller, "app", "Click \u{201C}Done\u{201D}", app: "Notes", window: 42)
+    check("a new window is pictured at once, with the reason for the old one gone",
+          controller.captureRequests == asked + 1 && said() == "Getting a picture…",
+          "\(controller.captureRequests - asked) asked, \(said())")
+    let picture = NSImage(size: NSSize(width: 40, height: 30))
+    controller.tookPicture(of: before, image: picture, miss: nil)
+    check("a picture of the window the agent left isn't shown, and its new one is asked for",
+          !controller.hoverShowsPicture && controller.captureRequests == asked + 2,
+          "shown \(controller.hoverShowsPicture), \(controller.captureRequests - asked) asked")
+    controller.tookPicture(of: record("app"), image: picture, miss: nil)
+    check("the first picture takes the reason's place",
+          controller.hoverShowsPicture && controller.hoverReasonText == nil,
+          "shown \(controller.hoverShowsPicture), line \(controller.hoverReasonText ?? "none")")
+    draws = controller.hoverDraws
+    controller.tookPicture(of: record("app"), image: nil, miss: .refused)
+    check("a try that fails later keeps the picture there is",
+          controller.hoverShowsPicture && controller.hoverDraws == draws,
+          "shown \(controller.hoverShowsPicture), \(controller.hoverDraws - draws) draws")
     exit(failed ? 1 : 0)
 }
 
