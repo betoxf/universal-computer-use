@@ -20,7 +20,7 @@ import LocalAuthentication
 import QuartzCore
 import Security
 
-let VERSION = "ucu-island 1"
+let VERSION = "ucu-island 2"  // 2: a notice for a macOS dialog, in the banner's place
 let APP_SUPPORT = NSHomeDirectory() + "/Library/Application Support/ucu"
 let SOCKET_PATH = ProcessInfo.processInfo.environment["UCU_ISLAND_SOCKET"] ?? (APP_SUPPORT + "/island.sock")
 let LOCK_PATH = ProcessInfo.processInfo.environment["UCU_ISLAND_LOCK"] ?? (APP_SUPPORT + "/island.lock")
@@ -1816,6 +1816,10 @@ struct PasskeyBanner {
     var prompt: String
     let detail: String
     var phase: TouchPhase = .ready
+    // What the banner is for: a touch of the sensor, or ("dialog") a dialog of macOS's that only the user can
+    // answer, which `label` names. That one shows no Touch ID mark and stays until its chat says the dialog went.
+    var mark = "touch"
+    var label = ""
 }
 
 // The Touch ID mark at the left of the banner, and what it does in each phase: it breathes while it waits, sends
@@ -2197,6 +2201,7 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
     private(set) var captureRequests = 0  // times a picture of an agent's window was asked for
     private(set) var hoverRefreshSession: String?  // the agent whose window is pictured again while it is hovered
     var hoveredSession: String? { hoveredAgentId }
+    var bannerMark: String? { passkey?.mark }
     private var toastActive = false
     private let captureQueue = DispatchQueue(label: "ucu.island.preview", qos: .userInitiated)
 
@@ -2287,8 +2292,11 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
     }
 
     func setPasskey(active isActive: Bool, identity: AgentIdentity, prompt: String?, detail: String?,
-                    timeout: TimeInterval, phase: TouchPhase = .ready) {
+                    timeout: TimeInterval, phase: TouchPhase = .ready, mark: String = "touch", label: String = "") {
         guard isActive else {
+            // A banner goes only for what lit it: a dialog that went leaves a touch that is being asked for, and
+            // a sheet that closed leaves the notice of a dialog.
+            if let lit = passkey, lit.mark != mark { return }
             if passkeyFinishing { return }  // it goes by itself once it has said that it is done
             passkeyTimer?.invalidate()
             passkeyTimer = nil
@@ -2296,15 +2304,18 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
             if active == nil { showIdleState() }
             return
         }
+        if mark == "dialog", let lit = passkey, lit.mark != mark { return }  // a touch that is asked for stays
         passkeyTimer?.invalidate()
         passkeyFinishing = false
         if phase == .done { return finishPasskey(identity: identity) }
-        let banner = PasskeyBanner(identity: identity,
-                                   prompt: prompt?.isEmpty == false ? prompt! : "Please touch the key",
-                                   detail: detail ?? "", phase: phase)
-        let shown = passkey != nil
+        let asked = mark == "dialog" ? "Needs your answer" : "Please touch the key"
+        let banner = PasskeyBanner(identity: identity, prompt: prompt?.isEmpty == false ? prompt! : asked,
+                                   detail: detail ?? "", phase: phase, mark: mark, label: label)
+        let shown = passkey != nil && passkey?.mark == mark
         passkey = banner
-        passkeyTimer = Timer.scheduledTimer(withTimeInterval: max(5, min(timeout, 120)), repeats: false) { [weak self] _ in
+        // A dialog can wait for its answer longer than a sheet waits for a touch.
+        let longest: TimeInterval = mark == "dialog" ? 600 : 120
+        passkeyTimer = Timer.scheduledTimer(withTimeInterval: max(5, min(timeout, longest)), repeats: false) { [weak self] _ in
             self?.setPasskey(active: false, identity: identity, prompt: nil, detail: nil, timeout: 0)
         }
         guard active == nil else { return }
@@ -2395,11 +2406,12 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
             if let cgWindowId, cgWindowId != 0 { activeAgents[idx].cgWindowId = cgWindowId }
             activeAgents[idx].take(page, namesApp: namesApp)
             // The picture kept is of the window the agent was in: it isn't shown for another, or for none.
-            // It is asked for again at once: the last try was for the window before.
+            // While its preview is open it is asked for again at once: the last try was for the window before.
+            // An agent nobody looks at is pictured no more often than before.
             if activeAgents[idx].pictureTarget != pictured {
                 previewImages.removeValue(forKey: sessionId)
                 previewMisses.removeValue(forKey: sessionId)
-                lastCaptureAt.removeValue(forKey: sessionId)
+                if hoveredAgentId == sessionId { lastCaptureAt.removeValue(forKey: sessionId) }
             }
             if let action, !action.isEmpty, action != activeAgents[idx].action {
                 activeAgents[idx].action = action
@@ -2747,7 +2759,7 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
         // The agent may have moved on meanwhile: a picture of where it was isn't shown as where it is, and the
         // window it is in now is pictured without waiting for its next step.
         guard now.pictureTarget == agent.pictureTarget else {
-            requestCapture(for: sessionId)
+            if hoveredAgentId == sessionId { requestCapture(for: sessionId) }
             return
         }
         let hovered = hoveredAgentId == sessionId
@@ -3437,8 +3449,11 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
         let (_, _, host) = ensurePanel()
         let size = populatePasskey(in: host, banner: banner, geo: geo, animate: true)
         let rose = NSColor(srgbRed: 1.0, green: 0.27, blue: 0.42, alpha: 1.0)
-        present(width: size.width, height: size.height, geometry: geo, allowKey: false, glowColor: rose)
+        present(width: size.width, height: size.height, geometry: geo, allowKey: false,
+                glowColor: banner.mark == "dialog" ? Self.dialogAmber : rose)
     }
+
+    static let dialogAmber = NSColor(srgbRed: 1.0, green: 0.72, blue: 0.22, alpha: 1.0)
 
     @discardableResult
     func populatePasskey(in host: NSView, banner: PasskeyBanner, geo: NotchGeometry, animate: Bool) -> CGSize {
@@ -3448,14 +3463,30 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
         let innerW: CGFloat = max(geo.notchWidth + 320, 508)
         let totalW = innerW + ear * 2
 
-        // Left wing: the Touch ID mark, which shows what the sheet is doing, and "Touch ID"
+        // Left wing: the Touch ID mark, which shows what the sheet is doing, and "Touch ID". For a dialog of
+        // macOS's it is a mark of a dialog and whose it is: nothing there is for a finger.
         let leftX = ear + 16
-        let badge = TouchIDBadgeView(size: 22, phase: banner.phase, animated: animate)
-        badge.setFrameOrigin(NSPoint(x: leftX, y: round((topH - 22) / 2)))
-        host.addSubview(badge)
+        let forDialog = banner.mark == "dialog"
+        var badge: TouchIDBadgeView? = nil
+        if forDialog {
+            let sign = NSImageView(frame: NSRect(x: leftX, y: round((topH - 20) / 2), width: 22, height: 20))
+            sign.image = NSImage(systemSymbolName: "exclamationmark.bubble.fill", accessibilityDescription: "Dialog")
+            sign.contentTintColor = Self.dialogAmber
+            sign.imageScaling = .scaleProportionallyUpOrDown
+            host.addSubview(sign)
+        } else {
+            let touch = TouchIDBadgeView(size: 22, phase: banner.phase, animated: animate)
+            touch.setFrameOrigin(NSPoint(x: leftX, y: round((topH - 22) / 2)))
+            host.addSubview(touch)
+            badge = touch
+        }
 
-        let tidLabel = makeLabel("Touch ID", size: 12.5, weight: .semibold, color: NSColor(white: 1.0, alpha: 0.92))
-        tidLabel.frame = NSRect(x: leftX + 28, y: (topH - 16) / 2, width: 92, height: 16)
+        let leftEnd = geo.hasNotch ? (totalW / 2.0 - geo.notchWidth / 2.0 - 8) : (leftX + 120)
+        let tidLabel = makeLabel(forDialog ? (banner.label.isEmpty ? "macOS asks" : banner.label) : "Touch ID",
+                                 size: 12.5, weight: .semibold, color: NSColor(white: 1.0, alpha: 0.92))
+        tidLabel.lineBreakMode = .byTruncatingTail
+        tidLabel.frame = NSRect(x: leftX + 28, y: (topH - 16) / 2, width: forDialog ? max(92, leftEnd - leftX - 28) : 92,
+                                height: 16)
         host.addSubview(tidLabel)
 
         // Right wing: what is asked of the user, or what the sheet is doing
@@ -4556,9 +4587,10 @@ final class IslandDaemon {
                 let prompt = req["prompt"] as? String
                 let detail = req["detail"] as? String
                 let phase = TouchPhase(rawValue: req["state"] as? String ?? "") ?? .ready
+                let mark = req["mark"] as? String ?? "touch", label = req["label"] as? String ?? ""
                 DispatchQueue.main.async {
                     self.island.setPasskey(active: active, identity: identity, prompt: prompt,
-                                           detail: detail, timeout: timeout, phase: phase)
+                                           detail: detail, timeout: timeout, phase: phase, mark: mark, label: label)
                 }
                 return ["ok": true, "active": active]
 
@@ -5387,6 +5419,34 @@ func selfTest() -> Never {
     check("a try that fails later keeps the picture there is",
           controller.hoverShowsPicture && controller.hoverDraws == draws,
           "shown \(controller.hoverShowsPicture), \(controller.hoverDraws - draws) draws")
+
+    agent(controller, "idle", "step 0", app: "Notes", window: 51)
+    let unwatched = controller.captureRequests
+    agent(controller, "idle", "step 1", app: "Notes", window: 52)
+    check("an agent nobody hovers isn't pictured again for each window it goes to",
+          controller.captureRequests == unwatched, "\(controller.captureRequests - unwatched) asked")
+    agent(controller, "app", "", active: false)
+    agent(controller, "idle", "", active: false)
+
+    // The banner is one place for two things: a touch that is asked for, and the notice of a dialog of macOS's.
+    let who = AgentIdentity(harness: "Claude Code", harnessId: "claude", agent: "one", color: colorFromHex("#D97757"))
+    func banner(_ on: Bool, _ mark: String) {
+        controller.setPasskey(active: on, identity: who, prompt: nil, detail: nil, timeout: 60, mark: mark)
+    }
+    let lit = { controller.bannerMark ?? "none" }
+    banner(true, "dialog")
+    check("the notice of a dialog lights the banner", lit() == "dialog", lit())
+    banner(false, "touch")
+    check("a sheet that closed leaves the notice of a dialog", lit() == "dialog", lit())
+    banner(false, "dialog")
+    check("the notice goes when its dialog went", lit() == "none", lit())
+    banner(true, "touch")
+    banner(true, "dialog")
+    check("a touch that is asked for isn't replaced by a notice", lit() == "touch", lit())
+    banner(false, "dialog")
+    check("a dialog that went leaves the touch that is asked for", lit() == "touch", lit())
+    banner(false, "touch")
+    check("the touch banner goes as before", lit() == "none", lit())
     exit(failed ? 1 : 0)
 }
 
@@ -5656,6 +5716,12 @@ func renderPreview(to outputPath: String) -> Never {
     let t1 = touchCard(.ready, "Sign in to github.com")
     let t2 = touchCard(.reading, "Signing in…")
     let t3 = touchCard(.done, "Done")
+    let d0 = makeCentered { host in
+        controller.populatePasskey(in: host, banner: PasskeyBanner(identity: demoAgents[0].identity,
+                                                                   prompt: "Needs your answer", detail: "",
+                                                                   mark: "dialog", label: "macOS asks"),
+                                   geo: fakeGeo, animate: false)
+    }
     let s2 = makeCentered { host in
         let req = InteractiveRequest(
             identity: demoAgents[0].identity,
@@ -5788,6 +5854,8 @@ func renderPreview(to outputPath: String) -> Never {
          .centered(t2.0, t2.1, t2.2), 126),
         ("3d. Touch ID, done", "A check mark pops in, then the island closes",
          .centered(t3.0, t3.1, t3.2), 126),
+        ("3e. A dialog of macOS's that only the user can answer", "It stays until the dialog is gone, then closes",
+         .centered(d0.0, d0.1, d0.2), 126),
         ("4a. Quick Approval (Resting) — ONLY Google G logo on left, [✓ Allow] [✕] [⌄] on right",
          "Ultra-minimal single-liner; Always allow everywhere is ON by default; click ⌄ to toggle options",
          .asymmetric(54, s2.0, s2.1, s2.2), 126),

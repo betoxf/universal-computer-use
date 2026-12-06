@@ -228,6 +228,13 @@ same way, and system dialogs such as password prompts too:
 [ucu: Safari opened a dialog titled "Sign in". Its text: "Enter your password". Buttons: "Cancel", "OK". To act on it, pass its title as `window`.]
 ```
 
+A dialog that macOS itself puts up, such as a password or permission prompt, belongs to a system process, and UCU
+presses nothing in one: what it asks is yours to decide. The agent is told what it says, and asks you at the notch
+with `ask_user` and `kind: "dialog"`. The notch then shows "macOS asks: Needs your answer" until you have answered or
+closed the dialog itself, and the agent's call returns at that moment. If the dialog is still up when the call's time
+runs out, the notice goes and the agent is told later when the dialog does. A dialog that came up on the agent's
+private desktop can't be answered by anyone, and the agent is told to say so in its reply instead of asking.
+
 The server sends the usage rules in its MCP `instructions`, so clients get them without their own config.
 
 ### Staying out of your way

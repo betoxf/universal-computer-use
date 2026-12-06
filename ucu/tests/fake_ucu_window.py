@@ -67,6 +67,8 @@ def relay_reports():
         while True:
             line = handle.readline()
             if line:
+                if "quit" in json.loads(line):  # the helper stops, as when it crashes
+                    os._exit(0)
                 try:
                     send(json.loads(line))
                 except OSError:  # the proxy went away

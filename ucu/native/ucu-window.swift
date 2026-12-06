@@ -848,6 +848,8 @@ final class Watcher {
     var seenWindows = [pid_t: [AXUIElement]]()
     var seenDialogs = Set<Int>()
     var activeAuthDialogs = Set<Int>()  // on-screen biometric/passkey system dialogs driving the notch indicator
+    var openDialogs = [Int: String]()   // the system dialogs the agent was told of that are still up, and whose
+    var dialogMisses = [Int: Int]()     // scans in a row that didn't find one of them
     var known = [String: NSRunningApplication]()  // finding a running app takes ~15 ms, and agents get apps often
     var keptHidden = Set<pid_t>()
     let desktop = AgentDesktop()
@@ -912,7 +914,9 @@ final class Watcher {
         scanDialogs(reporting: false)
         Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [self] _ in
             if Date() < busyUntil { scan() }
-            else if Date() < guardUntil || !activeAuthDialogs.isEmpty { scanDialogs(reporting: Date() < guardUntil) }
+            else if Date() < guardUntil || !activeAuthDialogs.isEmpty || !openDialogs.isEmpty {
+                scanDialogs(reporting: Date() < guardUntil)
+            }
         }
         Timer.scheduledTimer(withTimeInterval: Self.focusTick, repeats: true) { [self] _ in
             if Date() < guardUntil { guardWindow() }
@@ -2597,8 +2601,9 @@ final class Watcher {
         }
     }
 
-    func report(_ window: AXUIElement?, owner: String, kind: String, main: Bool = false) {
+    func report(_ window: AXUIElement?, owner: String, kind: String, main: Bool = false, more: [String: Any] = [:]) {
         var event: [String: Any] = ["event": "window", "app": owner, "kind": kind, "main": main]
+        event.merge(more) { _, new in new }
         if let window {
             let found = contents(of: window)
             event["title"] = title(window)
@@ -2616,16 +2621,27 @@ final class Watcher {
             as? [[String: Any]] ?? []
         var told = Set<String>()
         var visibleAuth = Set<Int>()
+        var visible = Set<Int>()
         for window in list {
             guard let owner = window[kCGWindowOwnerName as String] as? String, Self.dialogOwners.contains(owner),
                   let id = window[kCGWindowNumber as String] as? Int else { continue }
+            visible.insert(id)
             if Self.authDialogOwners.contains(owner) {
                 visibleAuth.insert(id)
             }
             guard seenDialogs.insert(id).inserted, reporting, told.insert(owner).inserted,
                   let pid = window[kCGWindowOwnerPID as String] as? Int else { continue }
             let found: [AXUIElement] = attribute(appElement(pid_t(pid)), kAXWindowsAttribute) ?? []
-            report(found.first, owner: owner, kind: "system dialog")
+            // The agent is told which dialog this is, so that it can ask the user to answer it and hear when it
+            // went, and whether it lies on an agent's desktop, where the user can't see it to answer.
+            var more: [String: Any] = ["dialog": id]
+            if let frame = (window[kCGWindowBounds as String] as? NSDictionary)
+                .flatMap({ CGRect(dictionaryRepresentation: $0) }),
+               AgentDesktop.isOutOfSight(CGPoint(x: frame.midX, y: frame.minY + 10)) {
+                more["outOfSight"] = true
+            }
+            openDialogs[id] = owner
+            report(found.first, owner: owner, kind: "system dialog", more: more)
             if Self.authDialogOwners.contains(owner) {
                 activeAuthDialogs.insert(id)
                 var event: [String: Any] = ["event": "auth_prompt", "active": true, "app": owner]
@@ -2642,6 +2658,20 @@ final class Watcher {
             if activeAuthDialogs.isEmpty {
                 emit(["event": "auth_prompt", "active": false])
             }
+        }
+        // A dialog the agent was told of went: it was answered or closed. One scan that misses it proves nothing,
+        // since a window is off the list for a moment while its Space changes. The report carries no "event", so
+        // that a server from before it existed says nothing of it to its agent.
+        for (id, owner) in openDialogs {
+            if visible.contains(id) {
+                dialogMisses[id] = nil
+                continue
+            }
+            dialogMisses[id, default: 0] += 1
+            guard dialogMisses[id, default: 0] >= 2 else { continue }
+            openDialogs[id] = nil
+            dialogMisses[id] = nil
+            emit(["gone": "dialog", "app": owner, "dialog": id])
         }
     }
 

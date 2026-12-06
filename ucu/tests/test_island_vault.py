@@ -38,6 +38,7 @@ class FakeIslandProxy(WatchingProxy):
         self.next_request = {"decision": "filled", "username": "beto@login.test",
                              "secret": "typed-in-notch-pass-99", "remember": True}
         self.passkey_events = []
+        self.island_version = "fake-island 1"
 
         sock_path = Path(self.home.name) / "Library/Application Support/ucu/island.sock"
         sock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -81,7 +82,8 @@ class FakeIslandProxy(WatchingProxy):
         self.island_requests.append(req)
         op = req.get("op")
         if op == "ping":
-            return {"ok": True, "version": "fake-island 1", "biometrics": True, "has_secrets": bool(self.vault_entries)}
+            return {"ok": True, "version": self.island_version, "biometrics": True,
+                    "has_secrets": bool(self.vault_entries)}
         if op == "passkey":
             self.passkey_events.append(req)
             return {"ok": True, "active": bool(req.get("active", True))}

@@ -263,6 +263,20 @@ WINDOW_ADVICE = {"sheet": "It is part of its window, so look shows it.",
                  "system dialog": "It may need the user; you can't count on reaching it.",
                  "main": "It is the app's main window now, so look shows it.",
                  "other": "To act on it, pass its title as `window`."}
+# A dialog of macOS's own, such as a password or permission prompt, belongs to a system process the agent can't
+# press in. The helper says which dialog it is, so the agent can ask the user to answer it and hear when it went.
+DIALOG_ASK = ("It is the user's to answer, and you can't count on reaching it: `ask_user` with kind \"dialog\" asks "
+              "them at the notch to answer it, and returns once it is gone.")
+DIALOG_HIDDEN = ("It is on your private desktop, where the user can't see it, and ucu can't bring it to them: tell "
+                 "them in your reply what it asks.")
+DIALOG_GONE_NOTE = "[ucu: The dialog that {} opened{} is gone: it was answered or closed.]"
+NO_DIALOG = ("No dialog of macOS's that ucu told you of is open now. A dialog of an app's own you press yourself: "
+             "`act` with its title as `window`, after `ask_user` with kind \"approve\" where the answer is the "
+             "user's to give.")
+ISLAND_WITH_DIALOG_NOTICE = 2  # the notch app's version from which its banner can stand for a dialog
+# The system processes whose dialogs ask for a touch or a password. The helper lights the notch's Touch ID banner
+# for those by itself, and puts it out when they go: no notice of the agent's is put in its place.
+AUTH_DIALOG_OWNERS = {"securityagent", "coreautha", "authenticationservicesagent"}
 WINDOW_NOTES_LIMIT = 3  # a burst of windows should not flood a result
 WINDOW_HELPER = Path.home() / ".local/bin/ucu-window"
 USAGE_RULES = """ucu rules:
@@ -396,14 +410,14 @@ WINDOW_TOOLS.append(
      "inputSchema": WINDOW_TOOLS[-1]["inputSchema"]})
 WINDOW_TOOLS.extend([
     {"name": "ask_user",
-     "description": "Ask at the MacBook notch without stealing focus or stopping your turn (e.g. \"Continue with "
+     "description": "Ask at the notch without stealing focus or stopping your turn (e.g. \"Continue with "
                     "Google\" or creating an API key). `kind`: `approve` (default, Approve/Show/Deny), `passkey` "
                     "(with `browser`: presses the page's passkey button out of the user's sight and waits for their "
-                    "touch), or `touch_id`. Pass `browser` or `app`+`window` for Show; `remember_key` offers session "
-                    "remember.",
+                    "touch), `touch_id`, or `dialog`. Pass `browser` or `app`+`window` for Show; `remember_key` offers "
+                    "session remember.",
      "inputSchema": {"type": "object", "required": ["title"], "properties": {
          "title": {"type": "string"}, "detail": {"type": "string"},
-         "kind": {"enum": ["approve", "passkey", "touch_id"]}, "active": {"type": "boolean"},
+         "kind": {"enum": ["approve", "passkey", "touch_id", "dialog"]}, "active": {"type": "boolean"},
          "browser": {"enum": ["safari", "chrome"]}, "app": {"type": "string"}, "window": {"type": "string"},
          "domain": {"type": "string"}, "touch_id": {"type": "boolean"},
          "remember_key": {"type": "string"}, "global_key": {"type": "string"}, "timeout_seconds": {"type": "number"}}}},
@@ -801,7 +815,7 @@ class IslandClient:
             return reply["text"]
         return text
 
-    def passkey(self, active, prompt=None, detail="", timeout=60, state=None):
+    def passkey(self, active, prompt=None, detail="", timeout=60, state=None, mark=None, label=None):
         """Show or clear the Touch ID banner, without waiting for the notch. What is asked goes out in the order it
         was asked: a banner cleared just after it was lit would otherwise stay lit when the two overtake each other.
         `state` is what its mark shows: "waiting" while the finger isn't read, "ready" while it is, and "done" once
@@ -811,6 +825,8 @@ class IslandClient:
             payload["prompt"] = prompt
         if state:
             payload["state"] = state
+        if mark:  # what the banner stands for, when it isn't a touch: "dialog", with whose it is as `label`
+            payload.update({"mark": mark, "label": label or ""})
         self.banners.append(payload)
         threading.Thread(target=self.send_banners, daemon=True).start()
 
@@ -941,7 +957,11 @@ def window_note(report):
         parts.append(f"Its text: {quoted(' '.join(text.split())[:300])}")
     if buttons:
         parts.append("Buttons: " + ", ".join(quoted(button) for button in buttons))
-    parts.append(WINDOW_ADVICE.get(kind) or WINDOW_ADVICE["main" if report.get("main") else "other"])
+    if kind == "system dialog" and report.get("dialog") is not None \
+            and app_key(report.get("app") or "") not in AUTH_DIALOG_OWNERS:
+        parts.append(DIALOG_HIDDEN if report.get("outOfSight") else DIALOG_ASK)
+    else:
+        parts.append(WINDOW_ADVICE.get(kind) or WINDOW_ADVICE["main" if report.get("main") else "other"])
     return f"[ucu: {'. '.join(parts)}]"
 
 
@@ -2262,6 +2282,9 @@ class WindowWatcher:
         self.ids = itertools.count(1)
         self.waiting = {}  # request id -> [event set on the reply, the reply]
         self.notes = []    # notes for the next `js` result
+        self.dialogs = {}  # the dialogs of macOS's own that are open, as the helper told of them, by its number
+        self.answered = set()  # those of them that the helper saw go
+        self.dialog_change = threading.Condition()
         self.expected = {}  # (app_key, "window" or "focus") -> until when the agent knows about such reports
         self.desktop = None  # where the agent's desktop was last seen; it goes with the helper
         self.rested = None   # the helper told the turn is over: it goes, unless it keeps ucu's apps out of sight
@@ -2305,10 +2328,21 @@ class WindowWatcher:
             elif "came" in message:  # the user came to a browser the chat works in: what comes of it is the news
                 if self.clicked:
                     self.clicked(message)
+            elif message.get("gone") == "dialog":
+                self.dialog_went(message.get("dialog"))
             elif "event" in message and not self.is_expected(message):
                 if message["event"] == "taken":
                     self.taken(message.get("names") or [])
+                if message.get("kind") == "system dialog" and message.get("dialog") is not None:
+                    with self.dialog_change:
+                        self.dialogs[message["dialog"]] = {
+                            "app": str(message.get("app") or ""), "title": str(message.get("title") or ""),
+                            "text": " ".join(str(message.get("text") or "").split()),
+                            "hidden": bool(message.get("outOfSight"))}
                 self.note(window_note(message))
+        with self.dialog_change:  # without a helper nobody says when one goes: nothing waits for that
+            self.dialogs.clear()
+            self.dialog_change.notify_all()
         code = process.wait()
         with self.lock:
             if self.process is process:  # one from before it could watch fails at once, and isn't started again
@@ -2316,6 +2350,39 @@ class WindowWatcher:
             waiting, self.waiting = self.waiting, {}
         for slot in waiting.values():
             slot[0].set()
+
+    def dialog_went(self, number):
+        """A dialog of macOS's own that the agent was told of is gone. An agent that is asking the user to answer
+        it hears so as the answer to its call, and any other in its next result."""
+        with self.dialog_change:
+            dialog = self.dialogs.pop(number, None)
+            if dialog:
+                self.answered.add(number)
+            self.dialog_change.notify_all()
+        if dialog and not dialog.get("asked"):
+            title = f", titled {quoted(dialog['title'])}," if dialog["title"] else ""
+            self.note(DIALOG_GONE_NOTE.format(dialog["app"] or "macOS", title))
+
+    def open_dialog(self, app=None):
+        """The dialog of macOS's own that came last and is still open, of `app` if one is named: its number and
+        what the helper told of it. None when there is none."""
+        with self.dialog_change:
+            for number, dialog in reversed(list(self.dialogs.items())):
+                if not app or app_key(app) == app_key(dialog["app"]):
+                    return number, dict(dialog)
+        return None
+
+    def wait_for_dialog(self, number, timeout):
+        """Wait until the dialog is gone. Returns True when the helper saw it go, False while it is still open,
+        and None when the helper stopped meanwhile, so that nothing says what became of it."""
+        with self.dialog_change:
+            if number in self.dialogs:
+                self.dialogs[number]["asked"] = True
+            self.dialog_change.wait_for(lambda: number not in self.dialogs, timeout)
+            if number in self.dialogs:
+                self.dialogs[number]["asked"] = False  # the agent hears of it later, in a result of another call
+                return False
+            return True if number in self.answered else None
 
     def send(self, message):
         with self.lock:
@@ -3029,6 +3096,42 @@ class Server:
             return not failed
         return False
 
+    DIALOG_ANSWERED = "The dialog is gone: the user answered or closed it. Read what your app shows now."
+    DIALOG_LOST = ("ucu's helper stopped while it waited, so nothing says whether the dialog was answered. Read what "
+                   "your app shows now.")
+    DIALOG_WAITING = ("The dialog was still open after {} seconds, and the notch no longer asks. Do other work and "
+                      "ask again, or tell the user in your reply what it asks.")
+
+    def ask_about_dialog(self, app, detail, timeout):
+        """Ask the user at the notch to answer a dialog of macOS's own, and wait until it is gone. ucu presses
+        nothing in such a dialog: what it asks is the user's to decide, on the dialog itself. The notice at the
+        notch stays while the dialog is up and goes with it. Returns None when the notch app is from before it
+        had such a notice."""
+        found = self.windows.open_dialog(app)
+        if found is None:
+            raise ToolError(NO_DIALOG)
+        number, dialog = found
+        if dialog["hidden"]:
+            raise ToolError("That dialog is on your private desktop, where the user can't see it, and ucu can't "
+                            "bring it to them: tell them in your reply what it asks.")
+        # A dialog that asks for a touch or a password lights the notch by itself, and is only waited for.
+        notice = app_key(dialog["app"]) not in AUTH_DIALOG_OWNERS
+        version = str((self.island.try_call({"op": "ping"}, 1.5, True) or {}).get("version") or "")
+        if notice and (not version.rsplit(" ", 1)[-1].isdigit()
+                       or int(version.rsplit(" ", 1)[-1]) < ISLAND_WITH_DIALOG_NOTICE):
+            return None
+        if notice:
+            self.island.passkey(True, detail=detail or dialog["text"][:200], timeout=timeout, mark="dialog",
+                                label="macOS asks")
+        try:
+            gone = self.windows.wait_for_dialog(number, timeout)
+        finally:
+            if notice:
+                self.island.passkey(False, mark="dialog")
+        note = {True: self.DIALOG_ANSWERED, False: self.DIALOG_WAITING.format(int(timeout)), None: self.DIALOG_LOST}
+        result = {"kind": "dialog", "answered": bool(gone), "note": note[gone]}
+        return [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}]
+
     def notch_ask(self, arguments):
         title = str(arguments.get("title") or "").strip()
         if not title:
@@ -3051,6 +3154,15 @@ class Server:
             return self.passkey_sign_in(workspace, arguments, host_of(located.get("url")) or domain or badge, "asked",
                                         limit=timeout)
 
+        said = None
+        if kind == "dialog":
+            answered = self.ask_about_dialog(app, detail, timeout)
+            if answered is not None:
+                return answered
+            # A notch app from before its banner could stand for a dialog asks the plain way: the user answers the
+            # dialog, then says so at the notch.
+            said = "The notch asked the user to answer the dialog and to press Approve once they had."
+            title, detail = "Answer the dialog macOS shows, then approve here", detail or title
         can_show = (browser in self.browsers) or bool(app and arguments.get("window"))
         req = {
             "op": "approve",
@@ -3063,11 +3175,11 @@ class Server:
             "touch_id": bool(arguments.get("touch_id") or kind == "touch_id"),
             "timeout_seconds": timeout,
         }
-        if arguments.get("remember_key"):
+        if arguments.get("remember_key") and not said:
             req["remember_key"] = str(arguments["remember_key"])
             req["remember_label"] = f"Always allow on {badge}"
-        global_key = arguments.get("global_key")
-        if not global_key:
+        global_key = None if said else arguments.get("global_key")  # nothing remembered answers for a dialog
+        if not global_key and not said:
             # Automatically offer "Always allow everywhere" for OAuth sign-in prompts like "Continue with Google".
             oauth_match = re.search(r"\b(?:continue|sign\s*in|log\s*in)\s+with\s+(google|apple|github|microsoft)\b",
                                     f"{title} {detail}", re.IGNORECASE)
@@ -3083,6 +3195,8 @@ class Server:
         reply = self.island.call(req, timeout=timeout + 15)
         decision = reply.get("decision") or "denied"
         result = {"decision": decision}
+        if said:
+            result["note"] = said
         if reply.get("remembered"):
             result["remembered"] = True
         if reply.get("scope"):
