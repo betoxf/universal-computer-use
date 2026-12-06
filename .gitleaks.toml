@@ -101,7 +101,7 @@ regexes = [
   '''^MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAuCWBS2z2\+a3hnhKPrCDc\+\+Sh6cVRPIZsBTXiOFEG1mdbuTuR3RRK4FUrC9QbJcf67Alxl\+mBshBWFQagOuA4JOCpjee9FRmpVqqbDlA9MWbRfuFWJL80BPEizHX0Pfb9L\+pRmKfS3OYbeYB9WpMXkyAdcUe\+7pRA3HEIHnJo0HLVelFLg/AlRiaxao73U7dWcEAW53ZUxu0XhNJ5XxPH2/HLjp8L3XGqVxUUi7cNGmorhXUPasS5mLdP/kY8Np3QqKH2CgT72QBGvJUwk/ECYplz1QZ4OfbsldFvX3g7FTi\+wT4zvvdWBB83n/daYtLK4JpUA1HZLdoLuc6/kAJ7HQIDAQAB$''',
   # What the vault's tests store, fill and paste: passwords and keys that open nothing. Each is allowed by its exact
   # value, so a real key of the same shape is still found.
-  '''^(sk-proj-supersecret987654|sk-proj-rotated9999|sk_live_secretvalue999|sk-test-12345678|apple-passwords-touchid-secret|ultra-secret-password-42|typed-in-notch-pass-99|tok-native-99887766|pw-secret-12345|pw-work-22|pw-personal-11|my-secret-pw|gh-secret-99)$''',
+  '''^(sk-proj-supersecret987654|sk-proj-rotated9999|sk_live_secretvalue999|sk-test-12345678|apple-passwords-touchid-secret|ultra-secret-password-42|typed-in-notch-pass-99|tok-native-99887766|pw-secret-12345|pw-work-22|pw-personal-11|my-secret-pw|gh-secret-99|in-the-vault-pass-1)$''',
 ]
 paths = [
   '''(^|/)target/''',
