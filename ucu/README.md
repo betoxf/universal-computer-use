@@ -287,7 +287,17 @@ then carries a label in the chat's color, "Waiting for you: Sign in", with a Don
 
 - The label shows while you are in that window, also after the agent's turn has ended to wait for you. With a sheet
   or a dialog of the app's over the window, such as a prompt to answer, it sits above the window instead of on it.
-- Done tells the agent you are finished. It hears it with its next step, so say so in the chat too if it has stopped.
+- Done tells the agent you are finished. The call that asked waits for it, for 120 seconds unless the agent passes
+  another `timeout_seconds` (up to 600, and 0 to not wait), so the agent's turn stays open and it goes on the moment
+  you click. If the wait runs out, the label stays, and the agent asks again in the same words to keep waiting:
+  nothing comes forward a second time. UCU can't start a turn that has ended. If the agent has stopped, it hears your
+  Done with its next step, so say so in the chat too.
+- With your Done the agent is told what changed in the window while you were at it. UCU reads the window as the label
+  goes up and again when you click. For an app that is the lines of its window that are new or gone. For a page it
+  is the address and title if they changed, and the text, fields, buttons and links that are new or gone. A page
+  that went to another address is told by address and title alone. A field for a password, a one-time code or a
+  card is named, with "(filled)" once it holds something, and what you typed in it is never read. Your keys and
+  clicks are not recorded: the agent learns the result, not how you got there.
 - The label goes when you click Done, when the agent goes on working in that app, when the window closes, or when the
   chat ends.
 - While the label is there, a step of the agent's in that app waits while you type, click or scroll in it, and is

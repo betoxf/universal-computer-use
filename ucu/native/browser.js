@@ -810,10 +810,18 @@ const OPS = {
           // Pages often hide their file input behind a button of their own; `upload` still needs it.
           if ((style.display === "none" || style.visibility === "hidden") && el.type !== "file" || el.disabled) continue;
           const id = "c" + (++n);
-          el.setAttribute("data-ucu-ref", id);
+          // A reading the agent didn't ask for leaves the refs it holds on the elements they name.
+          if (!a.untagged) el.setAttribute("data-ucu-ref", id);
+          // What the user typed into a field for a password, a one-time code or a card stays theirs: such a
+          // field is told by its name, and whether it is filled.
+          const named = el.getAttribute("aria-label") || el.placeholder || el.title || el.name || "";
+          const secret = el.type === "password"
+            || /one-time-code|password|cc-/.test(el.getAttribute("autocomplete") || "")
+            || /otp|one.?time|passcode|verif|2fa|cvv|cvc|card.?num|ssn/i.test((el.name || "") + " " + (el.id || ""))
+            || (el.getAttribute("inputmode") === "numeric" && el.maxLength > 0 && el.maxLength <= 8);
           out.push({
             ref: id, tag: el.tagName.toLowerCase(), type: el.type || el.getAttribute("role") || undefined,
-            text: (el.innerText || el.value || el.getAttribute("aria-label") || el.placeholder || el.title || el.name || "").trim().slice(0, 100),
+            text: (secret ? named + (el.value ? " (filled)" : "") : el.innerText || el.value || named).trim().slice(0, 100),
             href: el.href || undefined,
           });
           if (out.length >= 300) break;
@@ -821,7 +829,8 @@ const OPS = {
         return out;
       }
       return clip((root.innerText || "").replace(/\n{3,}/g, "\n\n"));
-    }, { what: req.what || "text", selector: req.selector || null, max_chars: req.max_chars || 20000 });
+    }, { what: req.what || "text", selector: req.selector || null, max_chars: req.max_chars || 20000,
+         untagged: !!req.untagged });
     return Object.assign(describe(win, tab, req.tab_index), { content: result });
   },
 

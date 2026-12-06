@@ -1234,11 +1234,15 @@ final class Watcher {
             if !text.isEmpty, let app, let window {
                 let name = app.localizedName ?? "?"
                 ask.show(text, on: app, window: window, color: cursor.color) { [self] clicked in
-                    if clicked { emit(["event": "done", "app": name]) }
+                    // A window that closed ends the ask too. That report has no "event", so that a server from
+                    // before it reads nothing into it.
+                    emit(clicked ? ["event": "done", "app": name] : ["gone": "ask", "app": name])
                     restIfDone()
                 }
             } else {
                 ask.hide()
+                // Nothing shows what was asked, on a window that isn't there: the server needn't wait for a Done.
+                if !text.isEmpty { emit(["gone": "ask", "app": command["app"] as? String ?? ""]) }
                 restIfDone()
             }
         }

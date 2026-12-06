@@ -24,6 +24,7 @@ $HOME/login-name, and what the browser filled is read from $HOME/login-filled, w
 "password" that isn't true is something a key of the user's left in the field, which carries no mark of the browser's.
 With $HOME/form-sent the page has gone on by the time its login field is looked for a second time.
 
+$HOME/page-shows holds what a page has become, as JSON with url, title, text and parts: every `read` gives that.
 $HOME/page-dialogs holds what a chat's own page raised and answered by itself, as a JSON list. The next step in such
 a page (one whose request has `calm`) reports it in its reply, once, as browser.js does.
 
@@ -246,6 +247,11 @@ def answer(request, state, reply):
         return {"closed": True}
     if op == "select_tab":
         return {"changed": False}
+    shows = os.path.join(os.environ["HOME"], "page-shows")
+    if op == "read" and os.path.exists(shows):  # what the page has become, under the user's hands for one
+        page = json.load(open(shows))
+        return {"url": page["url"], "title": page["title"],
+                "content": page["parts"] if request.get("what") == "interactive" else page["text"]}
     if op == "read" and request.get("what") == "interactive":
         return {"url": "https://a.test/start", "content": [
             {"ref": "c1", "tag": "a", "text": "Docs", "href": "https://a.test/docs"},
