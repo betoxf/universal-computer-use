@@ -90,6 +90,14 @@ takes in that browser, and there is nothing to turn on before. `--json` prints t
 exits with 1 when something is missing. Not in the list yet: Touch ID and Safari's AutoFill settings, which a sign-in
 with a saved account needs. ucu asks for no Input Monitoring.
 
+When you turn on Screen Recording, macOS may offer to quit the app that runs your agent. Choose **Later**: quitting
+it ends its chats. ucu takes each picture, and reads each grant, with a process that starts then, so it is built to
+need no restart. A picture an agent asks for while Screen Recording is missing waits for you: the notch lists the
+permission, and the picture is taken once you grant it, within 90 seconds, so the agent's step goes on by itself. It
+doesn't wait where you closed the list on Screen Recording before, and the agent is told what to tell you. That a
+picture works before the app is quit hasn't been measured on a fresh grant yet: if it still fails after you grant
+it, quit the app and open it again.
+
 When a chat starts and something is missing, the notch shows the same list. A row that has a pane in System Settings
 gets an **Open Settings** button, and the row turns green once you grant it. The list grants nothing and asks macOS
 for nothing. It stays while the chat reads it again, every 3 s for up to 5 minutes, and goes by itself after that or
