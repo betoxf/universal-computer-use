@@ -252,7 +252,9 @@ Sensitive steps don't interrupt your window or put passwords and API keys into t
 - **Encrypted vault:** logins and captured API keys live in an AES-256-GCM vault whose key is in the macOS Keychain.
   A login you type at the notch is kept there. An agent gets an id and a masked preview, never the secret.
 - **Permission list:** when a chat starts and something is missing, the notch lists what each permission is for and
-  opens the right pane. UCU grants nothing itself.
+  opens the right pane. UCU grants nothing itself. A screenshot that needs Screen Recording waits there for your
+  grant and is then taken. If macOS offers to quit the app once you grant it, choose **Later**: quitting it ends the
+  chat.
 
 The pictures in these two sections are the notch app's own drawing of each state, with sample names.
 `~/.local/bin/ucu-island render-preview notch.png` draws them all into a file and puts nothing on your screen.
