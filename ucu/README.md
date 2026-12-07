@@ -548,7 +548,8 @@ Sensitive actions don't need to interrupt your window or put passwords and API k
 
   Safari lists its accounts only while it is the app in front, so ucu waits for a pause of yours, a longer one than
   for a touch (1.5 s after a key, 0.8 s after the mouse). If you were at work in the last 5 seconds, the notch says
-  `"Pause a moment"` first, and no pause counts until it has said so for 1.2 s. While Safari has the front your
+  `"Pause to sign in"` first, and no pause counts until it has said so for 1.2 s. That banner stays up and
+  changes to the sheet's `"Sign in to …"` once the touch is asked for. While Safari has the front your
   app's window looks inactive, and a key you press then goes to Safari and is lost to your app: your next key or
   move gives your app the front back. Under an empty field Safari lists what it
   suggests, with a row that shows the rest of the site's accounts, which ucu presses to read them all. The row that

@@ -143,7 +143,7 @@ TOUCH_ASK = "Touch ID to sign in to {}"
 LIST_OPEN = 1.5       # seconds the browser has to put up its list of saved accounts: Safari took 0.3 to 0.5
 LIST_GROWS = 1.0      # and to show the rest of them once the row that leads to them is pressed
 LIST_TRIES = 3        # times the list is opened in one call, when the user got in or the wrong sheet came up
-LIST_PAUSE = "Pause a moment"  # what the notch says while the user types and no account is chosen yet
+LIST_PAUSE = "Pause to sign in"  # what the notch says while the user types and no account is chosen yet
 FILL_SHEET_OPENS = 2  # seconds the browser has to ask for the touch once a row is pressed: Safari took 0.5 to 0.9
 FILL_SETTLES = 2      # seconds it has to finish filling once it began: Safari typed a password in 0.06 to 0.12
 # Seconds a page has to leave a sign-in form in a frame once the touch is given: Apple's took 4.
@@ -3297,13 +3297,12 @@ class Server:
             self.island.passkey(active=False)
             return
         if touching.get("choosing"):  # no account is chosen yet, so no touch is asked for: a pause, at the most
+            # It stays up once the pause has come: the sheet's own words take its place a moment later, and a
+            # banner that went and came back in between read as two things (the user, 7 December 2026).
             if message.get("waiting") and touching.get("shown") != LIST_PAUSE:
                 touching["shown"] = LIST_PAUSE
                 self.island.passkey(active=True, prompt=LIST_PAUSE, detail=touching["host"],
                                     timeout=touching["limit"], state="waiting")
-            elif message.get("armed") and touching.get("shown"):
-                touching["shown"] = None
-                self.island.passkey(active=False)
             return
         if message.get("waiting"):  # no sheet yet: it opens in their next pause, which the notch asks for
             touching["lit"] = True
