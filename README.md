@@ -5,8 +5,8 @@
   </picture>
 
   <h3>Universal Computer Use</h3>
-  <p><strong>MCP server that lets Claude Code, opencode and other agents use your Mac apps in the background, without moving the mouse or taking focus.</strong></p>
-  <p>Fast, light on tokens, and ready for any MCP client. Built on <a href="https://github.com/vercel-labs/agent-desktop">agent-desktop</a> from Vercel Labs.</p>
+  <p><strong>Your agents work in your Mac's apps, and you don't get interrupted.</strong></p>
+  <p>An MCP server that lets Claude Code, opencode and other agents click, type and read in the background: your pointer doesn't move and your window keeps the focus. Built on <a href="https://github.com/vercel-labs/agent-desktop">agent-desktop</a> from Vercel Labs.</p>
 
   <p>
     <a href="ucu/LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-2563EB" alt="Apache-2.0 license"></a>
@@ -39,6 +39,12 @@
 </p>
 
 ## Why UCU
+
+**The main difference: agents don't interrupt you.** Computer use usually takes over the pointer and the screen, so
+you wait while the agent works. UCU's agents work in the background, in apps you aren't looking at or on a private
+desktop you never see, while you keep typing in your own window. When an agent needs you, for an approval or a touch,
+it asks at the notch and your window keeps the focus. The few steps that can still reach you are listed under
+[Will an agent ever interrupt me?](#faq)
 
 | Capability | What it gives you |
 | --- | --- |
@@ -325,10 +331,17 @@ encrypted vault, logs and backups stay in `~/Library/Application Support/ucu/` a
 
 ## FAQ
 
+**Will an agent ever interrupt me?**
+Rarely, and never in the middle of your typing. Reading, clicking and typing in an app happen in the background. Three
+things can reach you. A scroll or a drag at a position needs the real pointer, and a drag the front too, so UCU waits
+until you have done nothing for a moment, makes the step, and gives both back. A Touch ID sign-in in Safari needs
+Safari to be the app in front while your finger is read, which UCU does in a pause of yours with nothing on your
+screen moving. And when you have to act in an app yourself, such as to sign in, the agent brings that window to you
+and says what it needs.
+
 **Does it move my mouse or take my keyboard?**
-No. Reading, clicking and typing work on apps in the background. A scroll or a drag at a position needs the real
-pointer, so UCU waits until you have done nothing for a moment, makes the step, and puts the pointer back where you
-had it.
+No. Reading, clicking and typing work on apps in the background. The one exception is a scroll or a drag at a
+position, described above: the pointer goes back where you had it.
 
 **Which agents does it work with?**
 `./ucu install` sets up Claude Code, and opencode if it is installed. Any other client that speaks MCP over stdio can
