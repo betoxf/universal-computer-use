@@ -104,7 +104,7 @@ class FakeIslandProxy(WatchingProxy):
                             "source": "site_pref", **({"account": acct or pref.get("account")} if (acct or pref.get("account")) else {})}
                 if pref["method"] == "passkey" and has_pk:
                     return {"ok": True, "action": "passkey", "auto": True, "source": "site_pref"}
-                if pref["method"] == "saved_account" and pref.get("account"):
+                if pref["method"] == "saved_account" and pref.get("account") and req.get("saved_accounts") and not acct:
                     return {"ok": True, "action": "saved_account", "account": pref["account"], "auto": True,
                             "source": "site_pref", **({"kind": pref["kind"]} if pref.get("kind") else {})}
             for prov in oauth:
@@ -112,6 +112,9 @@ class FakeIslandProxy(WatchingProxy):
                     return {"ok": True, "action": "oauth", "provider": prov, "auto": True, "source": "global_oauth"}
             return {"ok": True, "action": "ask"}
         if op == "set_auth_pref":
+            had, rule = self.auth_prefs.get((req.get("domain") or "").lower()), req.get("only_if")
+            if had and (rule == "unset" or (rule == "same_method" and had["method"] != req.get("method"))):
+                return {"ok": True, "kept": False}
             self.auth_prefs[(req.get("domain") or "").lower()] = {
                 "method": req.get("method"), "provider": req.get("provider"), "account": req.get("account"),
                 "kind": req.get("kind")}

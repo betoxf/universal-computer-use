@@ -20,10 +20,14 @@ FRAMED = "https://a.test/framed"
 
 
 class AccountChoiceTest(unittest.TestCase):
-    def at_login(self, accounts, url="https://a.test/login", choice=None, usual=None, **saved):
+    def at_login(self, accounts, url="https://a.test/login", choice=None, usual=None, browser="safari", plan="",
+                 **saved):
         with mock.patch.dict(os.environ, {"UCU_FRAME_SETTLES": "1.5"}):
             proxy = FakeIslandProxy(self)
+        proxy.island_version = "fake-island 3"
         home = Path(proxy.home.name)
+        if plan:
+            (home / "touch").write_text(plan)
         (home / "page-in-sight").touch()
         (home / "saved-accounts").write_text(json.dumps({"accounts": accounts, **saved}))
         if url == FRAMED:
@@ -32,12 +36,12 @@ class AccountChoiceTest(unittest.TestCase):
             proxy.next_choice = {"decision": "chosen", "index": choice} if isinstance(choice, int) else {"decision": choice}
         if usual:
             proxy.auth_prefs["a.test"] = {"method": "saved_account", "provider": None, **usual}
-        proxy.safari(op="open", url=url)
+        getattr(proxy, browser)(op="open", url=url)
         return proxy
 
     @staticmethod
-    def fill(proxy, **arguments):
-        reply = proxy.vault(op="fill", browser="safari", **arguments)
+    def fill(proxy, browser="safari", **arguments):
+        reply = proxy.vault(op="fill", browser=browser, **arguments)
         return json.loads(proxy.text(reply)), reply
 
     @staticmethod
@@ -142,6 +146,50 @@ class AccountChoiceTest(unittest.TestCase):
         said, _reply = self.fill(proxy)
         self.assertEqual(self.asked(proxy)[0]["options"][1]["detail"], "Password, saved for b.test")
         self.assertEqual(said["account"], "bob@a.test")  # the user chose it, knowing where it is from
+        self.assertEqual(self.kept(proxy), (None, None, None))  # and is asked again: it is never taken unasked
+
+    def test_another_browser_signs_in_as_it_did_before_the_site_had_an_account(self):
+        proxy = self.at_login([ANA, BOB], url="https://a.test/login?oauth", browser="chrome",
+                              usual={"account": "bob@a.test"})
+        proxy.remembered_keys.add("oauth:google")
+        said, reply = self.fill(proxy, browser="chrome")
+        self.assertFalse(reply["result"]["isError"], said)
+        self.assertEqual((said["method"], said["provider"]), ("oauth", "Google"))
+
+    def test_signs_in_as_before_where_the_browsers_list_cant_be_read(self):
+        proxy = self.at_login([ANA, BOB], url="https://a.test/login?oauth", plan="old",
+                              usual={"account": "bob@a.test"})
+        proxy.remembered_keys.add("oauth:google")
+        said, reply = self.fill(proxy)
+        self.assertFalse(reply["result"]["isError"], said)
+        self.assertEqual((said["method"], said["provider"]), ("oauth", "Google"))
+        self.assertEqual(self.presses(proxy), [])
+
+    def test_the_sites_account_comes_before_a_provider_allowed_everywhere(self):
+        proxy = self.at_login([ANA, BOB], url="https://a.test/login?oauth", usual={"account": "bob@a.test"})
+        proxy.remembered_keys.add("oauth:google")
+        said, _reply = self.fill(proxy)
+        self.assertEqual((said["method"], said["account"]), ("saved_account", "bob@a.test"))
+
+    def test_an_account_filled_unasked_doesnt_replace_another_way_the_site_signs_in(self):
+        proxy = self.at_login([ANA])
+        proxy.auth_prefs["a.test"] = {"method": "oauth", "provider": "google", "account": None}
+        said, _reply = self.fill(proxy)
+        self.assertEqual(said["filled"], ["username", "password"])
+        self.assertEqual(self.kept(proxy)[0], "oauth")
+
+    def test_the_users_own_choice_replaces_another_way_the_site_signs_in(self):
+        proxy = self.at_login([ANA, BOB], choice=1)
+        proxy.auth_prefs["a.test"] = {"method": "oauth", "provider": "google", "account": None}
+        self.fill(proxy)
+        self.assertEqual(self.kept(proxy), ("saved_account", "bob@a.test", None))
+
+    def test_a_notch_app_from_before_is_told_to_keep_nothing(self):
+        proxy = self.at_login([ANA])
+        proxy.island_version = "fake-island 2"
+        said, _reply = self.fill(proxy)
+        self.assertEqual(said["filled"], ["username", "password"])
+        self.assertEqual([request for request in proxy.island_requests if request["op"] == "set_auth_pref"], [])
 
     def test_in_a_frame_the_kind_chosen_is_the_row_pressed_and_kept(self):
         proxy = self.at_login([KEY, ANA_HERE, BOB_HERE], url=FRAMED, choice=1)

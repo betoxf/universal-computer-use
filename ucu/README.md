@@ -526,8 +526,12 @@ Sensitive actions don't need to interrupt your window or put passwords and API k
   the notch asks you `"Which account?"` with one row for each, and your click on a row is the answer. Safari's list
   is taken down while you read, so your app has the front back, and opened again for the account you chose. The
   notch app keeps the account that signed in as that site's (in `auth-prefs.json`, beside the vault), and the next
-  sign-in there takes it without asking and comes before a login in ucu's own vault. An account the agent names
-  with `account` is filled without a question and doesn't replace the one the site has. When you close the
+  sign-in there in Safari takes it without asking, before a login in ucu's own vault, the page's passkey button and
+  a provider you allowed everywhere. Where Safari's list can't be read, in a tab of yours for one, and in Chrome,
+  the site signs in as it did before. Only your own choice at the notch replaces another way the site signs in,
+  such as a remembered "Continue with Google". An account the agent names with `account` is filled without a
+  question and replaces nothing the site has. An account saved for another site is never kept, so you are asked
+  about it each time. When you close the
   question, nothing is filled and the agent is told so. When nobody answers in 90 seconds, when Safari lists more
   than six accounts, or when the notch app is from before it could ask, the agent gets the names as `accounts`
   and calls `fill` again with `account`. A name the page already holds, in

@@ -157,6 +157,7 @@ ACCOUNTS_NOTE = ("{} has these accounts saved for this site, and none was filled
 ACCOUNTS_MORE = " It may have more of them than it listed: the user name of any of those works as `account` too."
 ACCOUNT_DECLINED = ("The notch asked the user which of the accounts {} has saved for this site to sign in with, and "
                     "they chose none. Ask them how they want to sign in.")
+ISLAND_WITH_ACCOUNTS = 3  # the notch app's version from which it keeps a site's saved account
 CHOICE_ROWS = 6       # accounts the notch asks about at once: with more, the agent hears their names instead
 CHOICE_NOTE = "{} fills it at your touch. The agent never sees the password."
 ACCOUNT_MISTAKEN = ("Each time an account's row was pressed, {} filled nothing or asked for the touch for something "
@@ -3535,18 +3536,21 @@ class Server:
 
             # 1) Check smart per-site sign-in plan (remembered Google/Passkey preference, global Google rule,
             #    saved account chooser, learned 2-step email identity, or saved Vault login matching optional `account`)!
-            plan = {}
+            tried = False  # the browser's own accounts were asked for already
             if not arguments.get("id") and not arguments.get("force_prompt"):
-                plan = self.island.try_call({
-                    "op": "auth_plan",
-                    "domain": host,
-                    "context_domain": context_domain,
-                    "account": account,
-                    "oauth": avail_oauth,
-                    "passkey": has_passkey,
-                    "password": has_password,
-                    "quick_login": quick,
-                }, timeout=5.0, start=True) or {}
+                asked = {"op": "auth_plan", "domain": host, "context_domain": context_domain, "account": account,
+                         "oauth": avail_oauth, "passkey": has_passkey, "password": has_password, "quick_login": quick}
+                # The account of the browser's own that signed in here before comes first, where no other is asked
+                # for and the browser's list can be read. Where it can't, the plan is made again without it.
+                own = workspace.tool == "safari" and not account and not arguments.get("use_browser_passwords")
+                plan = self.island.try_call({**asked, **({"saved_accounts": True} if own else {})},
+                                            timeout=5.0, start=True) or {}
+                if plan.get("action") == "saved_account":
+                    tried = True
+                    offered = self.saved_account(workspace, arguments, host, account, timeout, plan)
+                    if offered is not None:
+                        return offered
+                    plan = self.island.try_call(asked, timeout=5.0, start=True) or {}
                 plan_action = plan.get("action")
                 if plan_action == "oauth" and plan.get("auto"):
                     provider = plan.get("provider") or "Google"
@@ -3562,16 +3566,8 @@ class Server:
                     return self.passkey_sign_in(workspace, arguments, host, plan.get("source"))
                 # Passkey available on the page (and no site preference / saved login / quick session took priority):
                 # auto-click Passkey immediately so the user only taps Touch ID!
-                if has_passkey and plan_action not in ("password", "oauth", "quick_login", "saved_account"):
+                if has_passkey and plan_action not in ("password", "oauth", "quick_login"):
                     return self.passkey_sign_in(workspace, arguments, host, "passkey_auto")
-
-            # The account of the browser's own that signed in here before comes first, where no other was asked for.
-            usual = plan if plan.get("action") == "saved_account" and plan.get("account") else None
-            tried = bool(usual and not account and not arguments.get("use_browser_passwords"))
-            if tried:
-                offered = self.saved_account(workspace, arguments, host, account, timeout, usual)
-                if offered is not None:
-                    return offered
 
             resolved = self.island.call({
                 "op": "vault_resolve",
@@ -3598,7 +3594,7 @@ class Server:
                                 "a password is still required afterwards.",
                     }, ensure_ascii=False)}]
                 if not arguments.get("force_prompt") and not arguments.get("use_browser_passwords") and not tried:
-                    offered = self.saved_account(workspace, arguments, host, account, timeout, usual)
+                    offered = self.saved_account(workspace, arguments, host, account, timeout)
                     if offered is not None:
                         return offered
                 if arguments.get("use_browser_passwords"):
@@ -3882,6 +3878,7 @@ class Server:
         if self.windows.ask({"choices": True}, SITUATION_TIMEOUT) is None:
             return None  # a helper from before it could read such a list says nothing
         wanted = str(account or "").strip() or None
+        named = bool(wanted)  # the agent said which account
         limit = max(10, min(float(limit or TOUCH_LIMIT), TOUCH_LIMIT))
         until, turn = time.monotonic() + limit, None
         typing, before, seen = wanted, None, None  # what goes into the field, what it held, the last list's window
@@ -3979,9 +3976,12 @@ class Server:
                     interrupted += 1
                     continue
                 if outcome is not None:
-                    # The site's account from now on, unless the agent named another than the one it has.
-                    if pick or not known or not account:
-                        self.learn_account(host, chosen, outcome)
+                    # The site's account from now on. Only the user's own choice replaces another way of signing
+                    # in that the site has, and a name the agent gave replaces nothing. An account saved for
+                    # another site is never the one taken unasked, so it isn't kept.
+                    if self.same_site(chosen["site"], address):
+                        self.learn_account(host, chosen, outcome,
+                                           None if pick else "unset" if named else "same_method")
                     return outcome
                 mistaken += 1  # the sheet that came up wasn't this account's, and is gone: once more, by its name
                 typing, wanted = chosen["user"], wanted or chosen["user"]
@@ -4018,13 +4018,18 @@ class Server:
             return accounts[index]
         return "denied" if reply.get("decision") == "denied" else None
 
-    def learn_account(self, host, chosen, outcome):
+    def learn_account(self, host, chosen, outcome, only_if=None):
         """Have the notch app keep the account that just signed in as this site's: the next sign-in here takes it
-        without asking which. Nothing is kept of a sign-in that filled nothing."""
+        without asking which. Nothing is kept of a sign-in that filled nothing. `only_if` says what it may take the
+        place of: "unset" nothing, "same_method" another saved account, None whatever the site has. A notch app
+        from before it kept such accounts would write over the site's entry whatever is asked, so it isn't told."""
         said = json.loads(outcome[0]["text"])
-        if said.get("signed_in") or said.get("filled"):
+        if not (said.get("signed_in") or said.get("filled")):
+            return
+        version = str((self.island.try_call({"op": "ping"}, 1.5) or {}).get("version") or "").rsplit(" ", 1)[-1]
+        if version.isdigit() and int(version) >= ISLAND_WITH_ACCOUNTS:
             self.island.try_call({"op": "set_auth_pref", "domain": host, "method": "saved_account",
-                                  "account": chosen["user"],
+                                  "account": chosen["user"], **({"only_if": only_if} if only_if else {}),
                                   **({"kind": chosen["kind"]} if chosen.get("kind") else {})}, timeout=2.0)
 
     def frame_state(self, workspace, arguments):

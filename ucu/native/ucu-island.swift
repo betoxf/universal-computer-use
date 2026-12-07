@@ -20,7 +20,8 @@ import LocalAuthentication
 import QuartzCore
 import Security
 
-let VERSION = "ucu-island 2"  // 2: a notice for a macOS dialog, in the banner's place
+// 2: a notice for a macOS dialog, in the banner's place. 3: asks which of several, and keeps a site's saved account
+let VERSION = "ucu-island 3"
 let APP_SUPPORT = NSHomeDirectory() + "/Library/Application Support/ucu"
 let SOCKET_PATH = ProcessInfo.processInfo.environment["UCU_ISLAND_SOCKET"] ?? (APP_SUPPORT + "/island.sock")
 let LOCK_PATH = ProcessInfo.processInfo.environment["UCU_ISLAND_LOCK"] ?? (APP_SUPPORT + "/island.lock")
@@ -513,12 +514,16 @@ final class VaultStore {
         return nil
     }
 
+    /// `onlyIf` keeps what the site has: "unset" writes only where it has nothing, "same_method" also over an
+    /// entry of the same method. False when nothing was written.
+    @discardableResult
     func setAuthPref(domain: String, method: String, provider: String? = nil, account: String? = nil,
-                     kind: String? = nil) {
+                     kind: String? = nil, onlyIf: String? = nil) -> Bool {
         lock.lock(); defer { lock.unlock() }
         ensureAuthPrefsLoadedLocked()
-        guard let host = normalizeHost(domain) else { return }
+        guard let host = normalizeHost(domain) else { return false }
         let existing = authPrefs[host]
+        if let existing, onlyIf == "unset" || (onlyIf == "same_method" && existing.method != method) { return false }
         let chosenAccount = (account?.isEmpty == false) ? account : existing?.account
         authPrefs[host] = AuthPref(
             method: method,
@@ -528,6 +533,7 @@ final class VaultStore {
             kind: (kind?.isEmpty == false) ? kind : nil
         )
         persistAuthPrefsLocked()
+        return true
     }
 
     // Learned account profiles (most-used accounts & which sites/purposes they belong to).
@@ -4884,9 +4890,11 @@ final class IslandDaemon {
                     if pref.method == "passkey", hasPasskey {
                         return ["ok": true, "action": "passkey", "auto": true, "source": "site_pref"]
                     }
-                    // The account the browser has saved itself, which the user signed in with here before: the
-                    // caller looks for it in the browser's own list.
-                    if pref.method == "saved_account", let saved = pref.account, !saved.isEmpty {
+                    // The account the browser has saved itself, which the user signed in with here before: a
+                    // caller that can look for it in the browser's own list says so, and asks again without
+                    // when it isn't there.
+                    if pref.method == "saved_account", (req["saved_accounts"] as? Bool) ?? false,
+                       account?.isEmpty != false, let saved = pref.account, !saved.isEmpty {
                         var out: [String: Any] = ["ok": true, "action": "saved_account", "account": saved,
                                                   "auto": true, "source": "site_pref"]
                         if let kind = pref.kind { out["kind"] = kind }
@@ -4947,9 +4955,10 @@ final class IslandDaemon {
                       let method = req["method"] as? String, !method.isEmpty else {
                     return ["ok": false, "error": "missing domain or method"]
                 }
-                vault.setAuthPref(domain: domain, method: method, provider: req["provider"] as? String,
-                                  account: req["account"] as? String, kind: req["kind"] as? String)
-                return ["ok": true]
+                let kept = vault.setAuthPref(domain: domain, method: method, provider: req["provider"] as? String,
+                                             account: req["account"] as? String, kind: req["kind"] as? String,
+                                             onlyIf: req["only_if"] as? String)
+                return ["ok": true, "kept": kept]
 
             case "vault_list":
                 let items = try vault.list(
