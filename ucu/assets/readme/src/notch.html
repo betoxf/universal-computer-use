@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>UCU at the notch</title>
+<link rel="stylesheet" href="shared.css">
+<style>
+  .stage { width: 1100px; height: 772px; }
+  .col { position: absolute; top: 36px; width: 492px; display: grid; gap: 24px; }
+  .shot { border-radius: 16px; border: 5px solid #000; overflow: hidden; background: #000; box-shadow: var(--shadow); }
+  .shot img { display: block; width: 100%; }
+  html.dark .shot { outline: 1px solid rgba(240, 239, 236, 0.16); }
+  .item h3 { margin-top: 12px; font-size: 16px; font-weight: 700; letter-spacing: -0.01em; }
+  .item p { margin-top: 4px; font-size: 13px; line-height: 1.45; color: var(--ink-2); max-width: 470px; }
+</style>
+</head>
+<body>
+<div class="stage">
+  <div class="col" style="left: 44px;">
+    <div class="item">
+      <div class="shot"><img src="shots/cursors.png" alt=""></div>
+      <h3>Who is working</h3>
+      <p>Each working agent keeps its cursor at the left of the notch, in its own color.</p>
+    </div>
+    <div class="item">
+      <div class="shot"><img src="shots/preview.png" alt=""></div>
+      <h3>Look over an agent&rsquo;s shoulder</h3>
+      <p>Hover a cursor to see that agent&rsquo;s window and what it is doing. Click the preview to bring that app to you.</p>
+    </div>
+    <div class="item">
+      <div class="shot"><img src="shots/approve.png" alt=""></div>
+      <h3>Approve without switching apps</h3>
+      <p>A sensitive step waits for you here. Allow it once or everywhere, deny it, or view it first.</p>
+    </div>
+  </div>
+
+  <div class="col" style="left: 564px;">
+    <div class="item">
+      <div class="shot"><img src="shots/login.png" alt=""></div>
+      <h3>Type a login once</h3>
+      <p>Where nothing is saved, the notch takes the login and keeps it in the encrypted vault. The agent never sees it.</p>
+    </div>
+    <div class="item">
+      <div class="shot"><img src="shots/permissions.png" alt=""></div>
+      <h3>What a new chat still needs</h3>
+      <p>The list says what each permission is for and opens the right pane. UCU grants nothing itself.</p>
+    </div>
+  </div>
+</div>
+<script>if (location.search.includes("dark")) document.documentElement.classList.add("dark");</script>
+</body>
+</html>

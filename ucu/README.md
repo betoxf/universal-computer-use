@@ -1,4 +1,4 @@
-> The GitHub front page of this repository is the [root README](../README.md). This file is the UCU documentation to read from the `ucu/` folder; install and command examples here assume you are in `ucu/`.
+> The GitHub front page of this repository is the [root README](../README.md). This file is the full UCU reference; install and command examples here assume you are in `ucu/`.
 
 <div align="center">
   <picture>
