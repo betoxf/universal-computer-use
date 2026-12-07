@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>UCU at the notch</title>
+<link rel="stylesheet" href="shared.css">
+<style>
+  .stage { width: 1100px; height: 376px; }
+  .panel { position: absolute; top: 36px; width: 492px; }
+  .screen { position: relative; height: 248px; }
+  .bg { position: absolute; inset: 0; overflow: hidden; background: linear-gradient(135deg, #3a2a44 0%, #5a2f4b 36%, #2f3f7a 72%, #1f5f7a 100%); border: 6px solid #000; border-bottom-width: 0; border-radius: 20px 20px 0 0; -webkit-mask-image: linear-gradient(to bottom, #000 62%, transparent 100%); }
+  .menubar { position: absolute; left: 0; right: 0; top: 0; height: 27px; background: rgba(0, 0, 0, 0.28); }
+  .panel h3 { margin-top: 4px; font-size: 15px; font-weight: 700; letter-spacing: -0.01em; }
+  .panel p { margin-top: 5px; font-size: 12.5px; line-height: 1.45; color: var(--ink-2); max-width: 470px; }
+  .cap { position: relative; margin-top: -8px; }
+
+  .island { position: absolute; left: 50%; top: 6px; transform: translateX(-50%) scale(0.86); transform-origin: top center; background: #000; color: #fff; border-radius: 0 0 20px 20px; box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45); }
+  .island .band { height: 40px; display: flex; align-items: center; justify-content: space-between; padding: 0 16px; font-size: 12.5px; font-weight: 600; }
+  .island .band .left { display: flex; align-items: center; gap: 7px; color: rgba(255, 255, 255, 0.92); }
+  .touch { width: 508px; box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45), 0 14px 36px rgba(255, 69, 107, 0.38); }
+  .touch svg { width: 22px; height: 22px; }
+  .access { width: 546px; }
+  .access .band { font-size: 12px; }
+  .mark { width: 18px; height: 18px; border-radius: 5px; background: rgba(255, 255, 255, 0.14); display: grid; place-items: center; font-size: 10px; font-weight: 700; }
+  .row { position: relative; height: 40px; margin: 0 16px; border-top: 1px solid rgba(255, 255, 255, 0.10); padding-left: 24px; }
+  .row.first { border-top: 0; }
+  .row .glyph { position: absolute; left: 0; top: 12px; width: 16px; height: 16px; border-radius: 50%; display: grid; place-items: center; font-size: 10.5px; font-weight: 800; color: #000; }
+  .row .glyph.ok { background: #30d158; }
+  .row .glyph.no { background: #ff9f0a; }
+  .row .glyph.ask { background: transparent; border: 1.5px solid rgba(255, 255, 255, 0.45); color: rgba(255, 255, 255, 0.6); }
+  .row strong { display: block; padding-top: 5px; font-size: 12px; font-weight: 600; color: rgba(255, 255, 255, 0.95); }
+  .row.ok strong { color: rgba(255, 255, 255, 0.72); }
+  .row span { display: block; font-size: 10.5px; color: rgba(255, 255, 255, 0.52); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 1px; }
+  .row.opens strong, .row.opens span { max-width: 372px; }
+  .row .open { position: absolute; right: 0; top: 9px; width: 108px; height: 22px; border-radius: 11px; background: rgba(255, 255, 255, 0.14); font-size: 11px; font-weight: 600; display: grid; place-items: center; }
+  .foot { height: 44px; margin: 0 16px; border-top: 1px solid rgba(255, 255, 255, 0.10); display: flex; align-items: center; justify-content: space-between; font-size: 10.5px; color: rgba(255, 255, 255, 0.52); }
+  .foot b { width: 64px; height: 24px; border-radius: 12px; background: #fff; color: #000; font-size: 12px; font-weight: 600; display: grid; place-items: center; }
+</style>
+</head>
+<body>
+<div class="stage">
+  <div class="panel" style="left: 44px;">
+    <div class="screen">
+      <div class="bg"><div class="menubar"></div></div>
+      <div class="island touch">
+        <div class="band">
+          <div class="left">
+            <svg viewBox="0 0 22 22" fill="none" stroke="#ff456b" stroke-width="1.7" stroke-linecap="round"><path d="M4.2 8.2A7.6 7.6 0 0 1 11 3.6a7.6 7.6 0 0 1 6.8 4.6"/><path d="M3.6 12.4c0-4.1 3.3-5.9 7.4-5.9s7.4 1.8 7.4 5.9c0 1.7-.2 3-.6 4.2"/><path d="M6.4 16.9c.5-1.4.7-2.8.7-4.5 0-2.1 1.7-3.2 3.9-3.2s3.9 1.100 3.900 3.200c0 2.400-.400 4.300-1.100 6"/><path d="M11 12.200c0 2.700-.500 4.900-1.500 6.800"/></svg>
+            <span>Touch ID</span>
+          </div>
+          <span>Sign in to example.com</span>
+        </div>
+      </div>
+    </div>
+    <div class="cap">
+      <h3>A sign-in waits for your touch</h3>
+      <p>In Safari, the Touch ID sheet opens where you don&rsquo;t see it. The notch names the site, and the agent never gets the password.</p>
+    </div>
+  </div>
+
+  <div class="panel" style="left: 564px;">
+    <div class="screen">
+      <div class="bg"><div class="menubar"></div></div>
+      <div class="island access">
+        <div class="band"><div class="left"><span class="mark">A</span><span>ucu access</span></div><span>2 to grant</span></div>
+        <div class="row ok first"><i class="glyph ok">&#10003;</i><strong>Accessibility</strong><span>For reading apps and pressing in them: look, act, list_windows, focus_window, and every sign-in</span></div>
+        <div class="row opens"><i class="glyph no">!</i><strong>Screen Recording</strong><span>System Settings &gt; Privacy &amp; Security &gt; Screen &amp; System Audio Recording: turn on Terminal, then restart it</span><div class="open">&#9881;&#xFE0E; Open Settings</div></div>
+        <div class="row opens"><i class="glyph no">!</i><strong>Control of Safari</strong><span>System Settings &gt; Privacy &amp; Security &gt; Automation: under Terminal, turn on Safari</span><div class="open">&#9881;&#xFE0E; Open Settings</div></div>
+        <div class="row"><i class="glyph ask">?</i><strong>Safari: Allow JavaScript from Apple Events</strong><span>Safari &gt; Settings &gt; Advanced: show features for web developers, then Develop &gt; Allow JavaScript from Apple Events. ucu can&rsquo;t read this setting: a step in Safari says if it is off</span></div>
+        <div class="foot"><span>These belong to Terminal. You grant them: ucu asks for nothing.</span><b>Later</b></div>
+      </div>
+    </div>
+    <div class="cap">
+      <h3>What a new chat still needs</h3>
+      <p>The list says what each permission is for and opens the right pane. UCU grants nothing itself.</p>
+    </div>
+  </div>
+</div>
+<script>if (location.search.includes("dark")) document.documentElement.classList.add("dark");</script>
+</body>
+</html>

@@ -28,5 +28,6 @@ git checkout main && git merge upstream/main
 ```
 
 `ucu/` keeps UCU's own README, tests and license notice. It runs on this repo's engine. The repository's front page on
-GitHub is `.github/README.md`, so the root `README.md` stays upstream's and merges without conflicts. `main` also
-carries upstream's open PR #436, so that chats on different apps don't wait for each other, until upstream merges it.
+GitHub is the root `README.md`, which is UCU's: when a merge from upstream changes that file, keep this repository's.
+`main` also carries upstream's open PR #436, so that chats on different apps don't wait for each other, until upstream
+merges it.

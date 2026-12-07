@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>How UCU works</title>
+<link rel="stylesheet" href="shared.css">
+<style>
+  .stage { width: 1100px; height: 470px; }
+  .col { position: absolute; top: 40px; }
+  .col h2 { font-size: 11px; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; color: var(--ink-3); margin-bottom: 14px; }
+  .box { background: var(--card); border: 1px solid var(--line); border-radius: 14px; box-shadow: 0 6px 18px rgba(0, 0, 0, 0.07); }
+  html.dark .box { box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35); }
+
+  .agents { left: 48px; width: 190px; }
+  .agents .box { padding: 12px 14px; margin-bottom: 10px; font-size: 14px; font-weight: 600; display: flex; align-items: center; gap: 9px; }
+  .agents .box b { width: 9px; height: 9px; border-radius: 50%; display: block; flex: none; }
+  .agents p { margin-top: 14px; font-size: 12.5px; line-height: 1.45; color: var(--ink-3); }
+
+  .ucu { left: 330px; width: 392px; }
+  .server { padding: 16px 18px 14px; }
+  .server h3 { font-size: 16px; font-weight: 700; letter-spacing: -0.01em; display: flex; align-items: baseline; gap: 8px; }
+  .server h3 span { font-size: 11.5px; font-weight: 500; color: var(--ink-3); }
+  .server ul { list-style: none; margin-top: 10px; display: grid; grid-template-columns: 1fr 1fr; gap: 6px 14px; }
+  .server li { font-size: 13px; color: var(--ink-2); padding-left: 13px; position: relative; line-height: 1.35; }
+  .server li::before { content: ""; position: absolute; left: 0; top: 6px; width: 5px; height: 5px; border-radius: 50%; background: var(--ink-3); }
+  .parts { margin-top: 12px; display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .part { padding: 11px 13px; }
+  .part code { font-size: 13.5px; font-weight: 600; }
+  .part small { display: block; font-size: 11.5px; color: var(--ink-3); margin: 2px 0 5px; }
+  .part p { font-size: 12.5px; line-height: 1.35; color: var(--ink-2); }
+
+  .mac { left: 814px; width: 238px; }
+  .desk { position: relative; height: 158px; border-radius: 14px; margin-bottom: 12px; }
+  .desk.private { border: 1.5px dashed var(--line-2); background: var(--skeleton-2); }
+  .desk.yours { height: 170px; background: #0b0b0b; padding: 6px; box-shadow: var(--shadow); border-radius: 16px; }
+  html.dark .desk.yours { background: #000; outline: 1px solid rgba(240, 239, 236, 0.16); }
+  .desk .glass { position: relative; width: 100%; height: 100%; border-radius: 10px; overflow: hidden; background: linear-gradient(135deg, #f3d9c4 0%, #e9b9a6 34%, #b9a4d6 68%, #8fb0e6 100%); }
+  html.dark .desk .glass { background: linear-gradient(135deg, #3a2a44 0%, #5a2f4b 36%, #2f3f7a 72%, #1f5f7a 100%); }
+  .desk .tag { position: absolute; left: 12px; top: 9px; font-size: 11.5px; font-weight: 600; color: var(--ink-2); }
+  .desk.yours .tag { left: 10px; top: auto; bottom: 8px; color: #fff; text-shadow: 0 1px 3px rgba(0, 0, 0, 0.5); }
+  .island { position: absolute; left: 50%; top: 0; transform: translateX(-50%); width: 176px; height: 22px; background: #000; border-radius: 0 0 11px 11px; color: #fff; font-size: 8.5px; font-weight: 600; display: flex; align-items: center; justify-content: space-between; padding: 0 9px; }
+  .island u { text-decoration: none; background: #fff; color: #000; border-radius: 6px; padding: 1.5px 6px; }
+
+  svg.wires { position: absolute; left: 0; top: 0; width: 1100px; height: 470px; pointer-events: none; }
+  .wires path { fill: none; stroke: var(--ink-3); stroke-width: 1.5; }
+  .wires text { font-size: 12px; fill: var(--ink-2); font-weight: 500; }
+</style>
+</head>
+<body>
+<div class="stage">
+  <svg class="wires" viewBox="0 0 1100 470">
+    <defs><marker id="tip" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M1 1.5 9 5 1 8.5" style="fill: none; stroke: var(--ink-3); stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round"/></marker></defs>
+    <path d="M246 108H322" marker-end="url(#tip)"/>
+    <text x="284" y="99" text-anchor="middle">look, act</text>
+    <path d="M322 146H246" marker-end="url(#tip)"/>
+    <text x="284" y="166" text-anchor="middle">short text,</text>
+    <text x="284" y="180" text-anchor="middle">what changed</text>
+    <path d="M730 150H806" marker-end="url(#tip)"/>
+    <text x="768" y="127" text-anchor="middle">reads, clicks,</text>
+    <text x="768" y="141" text-anchor="middle">keys</text>
+    <path d="M730 366H806" marker-end="url(#tip)"/>
+    <text x="768" y="343" text-anchor="middle">asks you</text>
+    <text x="768" y="357" text-anchor="middle">at the notch</text>
+  </svg>
+
+  <div class="col agents">
+    <h2>Your agent</h2>
+    <div class="box"><b style="background: var(--red)"></b>Claude Code</div>
+    <div class="box"><b style="background: var(--green)"></b>opencode</div>
+    <div class="box"><b style="background: var(--blue)"></b>Any MCP client</div>
+    <p>Each chat runs its own server over stdio, with its own engine and its own cursor color.</p>
+  </div>
+
+  <div class="col ucu">
+    <h2>UCU</h2>
+    <div class="box server">
+      <h3>MCP server <span class="mono">ucu-proxy.py</span></h3>
+      <ul>
+        <li>Windows as short numbered text</li>
+        <li>Only what changed after a step</li>
+        <li>Your deny list, and a log of use</li>
+        <li>Secrets scrubbed from what it reads</li>
+      </ul>
+    </div>
+    <div class="parts">
+      <div class="box part"><code class="mono">ucu-engine</code><small>Rust &middot; agent-desktop</small><p>Reads apps and presses in them through accessibility.</p></div>
+      <div class="box part"><code class="mono">ucu-window</code><small>Swift</small><p>Holds the private desktop, watches windows, draws cursors.</p></div>
+      <div class="box part"><code class="mono">browser.js</code><small>and a Chrome extension</small><p>Works in tabs of its own in Safari and Chrome.</p></div>
+      <div class="box part"><code class="mono">ucu-island</code><small>Swift</small><p>Asks you at the notch and keeps the encrypted vault.</p></div>
+    </div>
+  </div>
+
+  <div class="col mac">
+    <h2>Your Mac</h2>
+    <div class="desk private">
+      <div class="tag">Agent&rsquo;s private desktop</div>
+      <div class="window" style="left: 14px; top: 36px; width: 96px; height: 104px;"><div class="bar"><i></i><i></i><i></i></div><div style="padding: 9px; display: grid; gap: 6px;"><span class="sk" style="width: 52px;"></span><span class="sk soft"></span><span class="sk soft" style="width: 60px;"></span><span class="sk soft"></span></div></div>
+      <div class="window" style="left: 124px; top: 52px; width: 98px; height: 88px;"><div class="bar"><i></i><i></i><i></i></div><div style="padding: 9px; display: grid; gap: 6px;"><span class="sk" style="width: 40px;"></span><span class="sk soft"></span><span class="sk soft" style="width: 56px;"></span></div></div>
+    </div>
+    <div class="desk yours">
+      <div class="glass">
+        <div class="island"><span>Agent asks to proceed</span><u>Allow</u></div>
+        <div class="window" style="left: 16px; top: 38px; width: 128px; height: 86px;"><div class="bar"><i></i><i></i><i></i></div><div style="padding: 9px; display: grid; gap: 6px;"><span class="sk" style="width: 62px;"></span><span class="sk soft"></span><span class="sk soft" style="width: 84px;"></span></div></div>
+        <svg class="pointer" style="left: 118px; top: 92px;" viewBox="0 0 16 22"><path d="M1 1v16.5l4.4-4 3 7 2.6-1.1-3-6.9h6z" fill="#0b0b0b" stroke="#fff" stroke-width="1.4" stroke-linejoin="round"/></svg>
+        <div class="tag">Your screen</div>
+      </div>
+    </div>
+  </div>
+</div>
+<script>if (location.search.includes("dark")) document.documentElement.classList.add("dark");</script>
+</body>
+</html>

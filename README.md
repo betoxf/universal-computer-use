@@ -1,13 +1,41 @@
 <div align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="ucu/assets/brand/ucu-logo-dark.svg">
-    <img src="ucu/assets/brand/ucu-logo-light.svg" alt="UCU: Universal Computer Use" width="220">
+    <img src="ucu/assets/brand/ucu-logo-light.svg" alt="UCU: Universal Computer Use" width="260">
   </picture>
 
   <h3>Universal Computer Use</h3>
   <p><strong>MCP server that lets Claude Code, opencode and other agents use your Mac apps in the background, without moving the mouse or taking focus.</strong></p>
   <p>Fast, light on tokens, and ready for any MCP client. Built on <a href="https://github.com/vercel-labs/agent-desktop">agent-desktop</a> from Vercel Labs.</p>
+
+  <p>
+    <a href="ucu/LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-2563EB" alt="Apache-2.0 license"></a>
+    <img src="https://img.shields.io/badge/macOS-only-111827" alt="macOS only">
+    <img src="https://img.shields.io/badge/MCP-server-111827" alt="MCP server">
+    <img src="https://img.shields.io/badge/engine-Rust-B7410E" alt="Rust engine">
+    <img src="https://img.shields.io/badge/server-Python%203.9%2B-3776AB" alt="Python 3.9 or newer">
+  </p>
+
+  <p>
+    <a href="#install">Install</a> ·
+    <a href="#quick-start">Quick start</a> ·
+    <a href="#see-it-work">See it work</a> ·
+    <a href="#tools">Tools</a> ·
+    <a href="#how-it-works">How it works</a> ·
+    <a href="#at-the-notch">At the notch</a> ·
+    <a href="#how-fast-it-is">Speed</a> ·
+    <a href="#faq">FAQ</a> ·
+    <a href="ucu/README.md">Full reference</a> ·
+    <a href="FORK.md">Fork notes</a>
+  </p>
 </div>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="ucu/assets/readme/hero-dark.png">
+    <img src="ucu/assets/readme/hero-light.png" alt="Illustration: on your screen you type in your own window while an agent's blue cursor works in a window behind it. On the agent's private desktop, out of your sight, the same chat works in Calculator and in a browser." width="880">
+  </picture>
+</p>
 
 ## Why UCU
 
@@ -25,6 +53,179 @@
 | Light on tokens and round trips | The model reads short numbered text and only what changed, acts by name, and does many steps in one call. |
 | You choose the apps | Every app is approved except the ones you deny, with one command. |
 | Shows who did what | Every app a chat uses is logged with the agent and folder that used it. |
+
+## Install
+
+You need:
+
+- macOS, with the Xcode Command Line Tools (`xcode-select --install`)
+- Rust, through [rustup](https://rustup.rs)
+- Python 3.9 or newer
+- [Claude Code](https://claude.com/claude-code), with the `claude` command on your `PATH`
+
+```bash
+git clone https://github.com/betoxf/universal-computer-use.git
+cd universal-computer-use/ucu
+./ucu install
+./ucu doctor
+```
+
+UCU runs from the `ucu/` folder, so keep that clone. The `./ucu` commands in this README are run from `ucu/`. If
+`doctor` reports a problem, it says what to do next.
+
+<details>
+<summary><strong>What <code>./ucu install</code> changes</strong></summary>
+
+It backs up what it changes to `~/Library/Application Support/ucu/backups/<time>/`, then:
+
+- builds the engine to `~/.local/bin/ucu-engine` and the helper to `~/.local/bin/ucu-window`
+- writes the approval policy, unless you already have one
+- registers the `ucu` server in `~/.claude.json`
+- adds a `Stop` hook to `~/.claude/settings.json`, so UCU knows when Claude's turn ends
+- registers `ucu` in `~/.config/opencode/opencode.json`, if opencode is set up
+- lets UCU's Chrome extension start its host, if Chrome is set up
+
+</details>
+
+## Quick start
+
+1. **Install it** with the commands above, and check it with `./ucu doctor`.
+2. **Grant access to the app that runs your agent**, such as Terminal: Accessibility, and Screen Recording for
+   screenshots, in **System Settings > Privacy & Security**. `./ucu permissions` lists what is granted and what each
+   permission is for, and it asks macOS for nothing. When a chat starts and something is missing, the notch shows the
+   same list.
+3. **Start a new Claude Code session.** Open sessions need a restart to pick UCU up.
+4. **Ask for something in an app**, for example:
+
+   ```text
+   Open Calculator and work out 12 + 34.
+   ```
+
+   The agent reads Calculator, presses the keys and reads the answer. If Calculator was closed, it opens on the
+   agent's private desktop, so nothing moves on your screen.
+
+To make Claude Code prefer UCU over its built-in computer use, add this to your `~/.claude/CLAUDE.md`:
+
+```markdown
+To operate native Mac apps, use the `ucu` MCP server instead of the built-in computer-use tools.
+```
+
+## See it work
+
+<p align="center">
+  <img src="ucu/assets/demo.gif" alt="A terminal: an MCP client calls ucu's look on Calculator and gets its window as numbered text, then act clicks All Clear, 1, 2, Add, 3, 4 and Equals by name and gets back only what changed, 12 + 34 and 46, then look with find reads the answer, 46" width="600">
+</p>
+
+A real session, recorded as it ran in November 2026: an MCP client reads Calculator, works out 12 + 34 in one call,
+and reads the answer. Calculator is on the agent's private desktop, out of sight, and a session before the recording
+left it showing 7 × 6. To run it yourself: `python3 -I ucu/scripts/demo.py`.
+
+## Choosing which apps agents can use
+
+Agents can use every app except the ones you deny. A new install denies password managers, Keychain Access
+and System Settings.
+
+```bash
+./ucu deny "Mail"      # block an app
+./ucu allow "Mail"     # unblock it
+./ucu denied           # list the blocked apps
+```
+
+Changes apply at the next call, with no restart. Names match regardless of case, and a bundle id such as
+`com.apple.mail` works too. The list is in `~/Library/Application Support/ucu/policy.json`. If that file is missing or
+broken, no app is used, so a denied app can't slip through.
+
+The first use of each app by a chat, and every refusal, goes to `~/Library/Logs/ucu/approve.log`:
+
+```
+2026-10-31 14:02:11 claude-code:my-project allowed Google Chrome
+2026-10-31 14:02:40 opencode:website denied Mail
+```
+
+## Tools
+
+| Tool | What it does |
+| --- | --- |
+| `look` | Reads an app's window as short numbered text, then only what changed. `find` returns only the lines with a text, and `screenshot` adds a picture. |
+| `act` | Makes steps in order and returns what changed: click, type, press keys, choose from a menu, scroll, drag, wait and more. A step names its element by number, by name or by position. |
+| `list_windows` | Lists the windows of one app or of every app, and says where each is: on your screen, on an agent's desktop or on another Space. |
+| `focus_window` | Makes a window its app's main window. With `activate`, it brings the window to you when you ask to see it. |
+| `move_to_desktop` | Moves an app's windows to the agent's private desktop. |
+| `safari`, `chrome` | Work in the agent's own tabs: open, read, click, type, wait, upload and take a screenshot. |
+| `ask_user` | Asks you at the notch before a sensitive step, without taking focus or stopping the agent's turn. |
+| `vault` | Fills saved logins and captures or pastes API keys. The secret never enters the chat. |
+
+A step is `{do, on, ...}`, where `on` is a number from `look`, or `{do, name, ...}` with the element's name, which
+needs no `look` first:
+
+```json
+{"app": "Calculator", "steps": [{"do": "click", "on": 15}, {"do": "click", "name": "Equals"}]}
+```
+
+A model's round trip costs far more than the action it asks for, so the tools are made to save round trips: many steps
+go in one call, a named element is found in the window as it is now, and each answer carries only what changed. Every
+argument and rule is in the [full reference](ucu/README.md#tools).
+
+## How it works
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="ucu/assets/readme/how-it-works-dark.png">
+    <img src="ucu/assets/readme/how-it-works-light.png" alt="Diagram: Claude Code, opencode or any MCP client calls look and act on the UCU server and gets back short text and what changed. The server drives four parts: ucu-engine, ucu-window, browser.js and ucu-island. They read and press apps on the agent's private desktop, and ask you at the notch of your own screen." width="880">
+  </picture>
+</p>
+
+Each chat starts its own UCU server, which speaks MCP over stdio. The server turns a window into short numbered text,
+sends each step to the engine, and answers with what changed. The engine reads apps and presses in them through the
+macOS accessibility tree, so an app doesn't have to be in front. A helper holds the private desktop, a virtual display
+where closed apps open out of your sight, and the notch app asks you when a step needs your say.
+
+- **[Staying out of your way](ucu/README.md#staying-out-of-your-way):** every action works in the background, and an app that comes forward by itself is put
+  back. Steps that need the real pointer wait until your hands are still, and give it back afterwards.
+- **[The private desktop](ucu/README.md#the-private-desktop):** a virtual display of 1920 by 1200 that appears in System Settings > Displays while an agent
+  needs it. Click an app's Dock icon and its windows come back to your screen.
+- **[Safari and Chrome](ucu/README.md#safari-and-chrome):** agents work in tabs of their own while you keep yours. Changing one of your tabs needs you to
+  ask for it.
+- **[What an agent is told about you](ucu/README.md#what-an-agent-is-told-about-you):** which app you are in and whether you are typing, so it can choose when to work.
+  UCU keeps no history of what you did.
+- **[Several agents](ucu/README.md#several-agents):** each chat has its own engine and its own cursor color, and is told when another chat used the
+  same app in the last 3 minutes.
+
+| Path | What it does |
+| --- | --- |
+| `ucu/ucu` | The `install`, `uninstall`, `update`, `doctor`, `permissions`, `deny`, `allow`, `denied`, `vault` and `island` commands. |
+| `ucu/scripts/ucu-proxy.py` | The MCP server. It runs the engine, keeps the deny list, renders windows as short text, scrubs secrets and adds notes. |
+| `ucu/native/ucu-window.swift` | `ucu-window list/focus` and `ucu-window watch`, which opens apps hidden, reports new windows and auth prompts, holds the private desktop and draws each chat's cursor. |
+| `ucu/native/ucu-island.swift` | Shared per-user daemon (`~/.local/bin/ucu-island`) over `island.sock` that renders the MacBook Notch Dynamic Island and owns the Keychain-backed AES-GCM secret vault. |
+| `ucu/native/browser.js` | The browser side of the `safari` and `chrome` tools, run with `osascript`. |
+| `ucu/chrome-extension/` | UCU's Chrome extension, which makes the agent's window and loads addresses with Chrome staying behind. |
+| `ucu/scripts/ucu-chrome-host.py` | The extension's native messaging host. It relays between the extension and each chat's server over `~/Library/Application Support/ucu/chrome.sock`. |
+| [FORK.md](FORK.md) and the rest of this repository | [agent-desktop](https://github.com/vercel-labs/agent-desktop), the Rust engine UCU drives, with UCU's changes to it. |
+
+## At the notch
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="ucu/assets/readme/notch-dark.png">
+    <img src="ucu/assets/readme/notch-light.png" alt="Illustration of two notch states. Left: the notch shows a Touch ID mark and the words Sign in to example.com. Right: a list titled ucu access, 2 to grant, with rows for Accessibility, Screen Recording, Control of Safari and Safari's Allow JavaScript from Apple Events, Open Settings buttons, and a Later button." width="880">
+  </picture>
+</p>
+
+Sensitive steps don't interrupt your window or put passwords and API keys into the chat:
+
+- **Approvals:** for a step such as clicking `"Continue with Google"`, the notch opens without taking focus, and you
+  allow or deny it there, or with `⌃⌥↵` and `⌃⌥⎋`.
+- **Passkeys and saved accounts:** in Safari, the Touch ID sheet opens where you don't see it, the notch names the
+  site, and you touch the sensor. An account Safari has saved is filled by Safari itself, so UCU never gets the
+  password. In Chrome, the agent's window comes to you and you touch there.
+- **Encrypted vault:** logins and captured API keys live in an AES-256-GCM vault whose key is in the macOS Keychain.
+  An agent gets an id and a masked preview, never the secret.
+- **Permission list:** when a chat starts and something is missing, the notch lists what each permission is for and
+  opens the right pane. UCU grants nothing itself.
+- **Who is working:** each agent's cursor sits at the notch while it works. Hover one to see what that agent sees.
+
+`./ucu island demo passkey` previews a prompt, and `./ucu vault list` shows what the vault holds. Timings, limits and
+what was measured are in the [full reference](ucu/README.md#notch-island--encrypted-vault).
 
 ## How fast it is
 
@@ -59,556 +260,6 @@ that changes nothing on that page takes 1.1 s, and a screenshot of its 1280 x 90
 - **Raw clicks use a macOS function Apple doesn't document.** Without it, a click by position only reaches elements that
   can be pressed.
 
-## Requirements
-
-- macOS, with the Xcode Command Line Tools (`xcode-select --install`)
-- Rust, through [rustup](https://rustup.rs)
-- Python 3.9 or newer
-- [Claude Code](https://claude.com/claude-code), with the `claude` command on your `PATH`
-
-## Install
-
-```bash
-git clone https://github.com/betoxf/universal-computer-use.git
-cd universal-computer-use/ucu
-./ucu install
-./ucu doctor
-```
-
-UCU runs from the `ucu/` folder, so keep that clone, and it updates itself from there (see [Update](#update)). The `./ucu` commands in this README are run from `ucu/`. Start a new Claude Code
-session to pick it up; open sessions need a restart. If `doctor` reports a problem, it says what to do next. The app that
-runs Claude Code, such as Terminal, needs Accessibility permission in **System Settings > Privacy & Security >
-Accessibility**, and Screen Recording for screenshots.
-
-`./ucu permissions` lists what ucu's tools need from macOS and the browsers, what each is for, and whether it is
-granted: Accessibility, Screen Recording, control of Safari and of Chrome, and each browser's **Allow JavaScript from Apple Events**. It names the
-app the grants belong to, and it asks for nothing, so no prompt comes up. A `?` marks what ucu can't read, such as
-Safari's setting, and control of a browser that macOS hasn't asked about yet: macOS asks at the first step an agent
-takes in that browser, and there is nothing to turn on before. `--json` prints the same list for a program, and it
-exits with 1 when something is missing. Not in the list yet: Touch ID and Safari's AutoFill settings, which a sign-in
-with a saved account needs. ucu asks for no Input Monitoring.
-
-When a chat starts and something is missing, the notch shows the same list. A row that has a pane in System Settings
-gets an **Open Settings** button, and the row turns green once you grant it. The list grants nothing and asks macOS
-for nothing. It stays while the chat reads it again, every 3 s for up to 5 minutes, and goes by itself after that or
-once everything is granted. **Later** closes it and puts off what is still missing: the next chat lists it again only
-when something else is missing, or for another app that runs an agent. What was put off is in
-`~/Library/Application Support/ucu/permissions-put-off.json`; delete the file to see the list again.
-`./ucu island demo permissions` previews the card for 12 s.
-
-`./ucu install` backs up what it changes to `~/Library/Application Support/ucu/backups/<time>/`, then:
-
-- builds the engine to `~/.local/bin/ucu-engine` and the helper to `~/.local/bin/ucu-window`
-- writes the approval policy, unless you already have one
-- registers the `ucu` server in `~/.claude.json`
-- adds a `Stop` hook to `~/.claude/settings.json`, so UCU knows when Claude's turn ends
-- registers `ucu` in `~/.config/opencode/opencode.json`, if opencode is set up
-- lets UCU's Chrome extension start its host, if Chrome is set up (see [Safari and Chrome](#safari-and-chrome))
-
-To make Claude Code prefer UCU over its built-in computer use, add this to your `~/.claude/CLAUDE.md`:
-
-```markdown
-To operate native Mac apps, use the `ucu` MCP server instead of the built-in computer-use tools.
-```
-
-## Choosing which apps agents can use
-
-Agents can use every app except the ones you deny. A new install denies password managers, Keychain Access
-and System Settings.
-
-```bash
-./ucu deny "Mail"      # block an app
-./ucu allow "Mail"     # unblock it
-./ucu denied           # list the blocked apps
-```
-
-Changes apply at the next call, with no restart. Names match regardless of case, and a bundle id such as
-`com.apple.mail` works too. The list is in `~/Library/Application Support/ucu/policy.json`. If that file is missing or
-broken, no app is used, so a denied app can't slip through.
-
-The first use of each app by a chat, and every refusal, goes to `~/Library/Logs/ucu/approve.log`:
-
-```
-2026-10-31 14:02:11 claude-code:my-project allowed Google Chrome
-2026-10-31 14:02:40 opencode:website denied Mail
-```
-
-## Tools
-
-- `look {app, window?, find?, full?, screenshot?}`: an app's window as numbered text, then only what changed, up to 300
-  lines. `find` shows only the lines with a text, under what they are inside of, and `full` the whole tree.
-- `act {app, window?, steps, front?}`: steps in order, then what changed. It stops at the first step that fails.
-- `list_windows {app?}`: the windows of an app, or of every app, and which is the main window. It begins with a line
-  about you (see "What an agent is told about you"), and says of each window whether it is on your screen
-  (`user-screen`), on an agent's desktop (`private-desktop`) or on no screen (`off-screen`). Windows on a Space you
-  aren't looking at, such as an app in full screen, follow the list as `other-space`: the app's own list leaves those
-  out.
-- `focus_window {app, title, unfullscreen?, activate?, ask?}`: makes a window the main window. With `activate: true`,
-  the window comes to your screen and the front, when you ask to see it or have to do something in it. `ask` says on
-  the window what that is.
-- `move_to_desktop {app}`: moves an app's windows to the agent's private desktop.
-- `safari {op, ...}` and `chrome {op, ...}`: work in Safari and Google Chrome in the agent's own tabs.
-- `ask_user {title, detail?, kind?, browser?, app?, window?, domain?, touch_id?, remember_key?}`: drops a non-activating
-  black pill out of the MacBook notch so you can approve sensitive clicks (like "Continue with Google" or creating an API
-  key) without switching apps or stopping the agent's turn. With `kind: "passkey"` and `browser`, it signs in with your
-  passkey the way `vault` `fill` does: see "Passkey sign-in without the page" below.
-- `vault {op, ...}`: encrypted Keychain-backed credential and secret vault whose raw values never enter chat or process
-  arguments. `list` returns metadata only; `fill` autofills saved logins autonomously on matching domains, in Safari
-  has Safari fill an account it has saved in Passwords at your touch (see "Accounts Safari has saved, without the
-  page" below), or drops a compact notch form where you can enter a login and remember it for future times;
-  `capture` blindly captures a newly
-  created API key from a page element (or intercepts a Copy button's clipboard write without touching your clipboard) or a
-  native app and returns only its id and masked preview; `paste` injects a vault id into a browser field, native app field
-  (via `--stdin`), or local `.env` file. Known vault secrets are also scrubbed from `look` and browser `read` output.
-
-A step is `{do, on, ...}`, where `on` is a number from `look`, or `{do, name, ...}` with the element's name, which needs
-no `look` first:
-
-```json
-{"app": "Calculator", "steps": [{"do": "click", "on": 15}, {"do": "click", "name": "Equals"}]}
-```
-
-`do` is `click`, `double-click`, `right-click`, `triple-click`, `focus`, `toggle`, `check`, `uncheck`, `expand`,
-`collapse`, `clear`, `scroll-to`, `type` or `set-value` (with `text`), `select` (with `text`), `scroll` (with `direction`
-and `amount`), `press` (with `keys`), `menu` (with `text` such as `File > New Window`) or `wait` (until `text` shows in
-the window, for up to `amount` seconds; without `text` it pauses for `amount` seconds). For a click where there is
-neither number nor name, pass `xy` with pixels from a `look` screenshot: `click` and its kin, `scroll`, or `drag` with
-`to`, the place it ends.
-
-A scroll or a drag at a place takes the real pointer, and some apps take input only while they are in front. `act`
-makes those steps with the pointer, and brings the app to the front where it must. For an app that ignores steps made
-behind, the agent passes `front: true`:
-
-- None of this happens while you work. It waits until you have done nothing for a moment (1.5 seconds without a key,
-  a click or a scroll), for up to 8 seconds, and then tells the agent you are busy. An app that takes the keyboard
-  waits for a longer pause in your typing, 4 seconds without a key, because you type in bursts.
-- If you press a key while the app is in front for the agent's steps, the steps stop at the next one and your app
-  comes back. The agent's own keys go to its app alone, and don't count as yours.
-- A window stays where it is. One on the agent's desktop takes the pointer there, where you see none of it. For a
-  scroll that is all, and your app keeps the keyboard. For a drag, or with `front: true`, its app is also the active
-  one for the steps.
-- A window on your screen is raised over the others for the steps. Then your app, or the window of that app you were
-  in, is in front again.
-- The pointer is back where you had it afterwards, unless you moved it.
-- The front is taken only for the steps that need it, and given back before a `wait` step.
-- A step with the real pointer is made only if the window it is for is the one in front at that place.
-- A browser that holds your windows and the agent's own is never brought to the front for steps. A scroll works in
-  the agent's window where it is, and the browser tools do the rest.
-- If you click the app's window meanwhile, you have taken it over, and it stays as you have it. If you go to another
-  app, you stay there. Either way the remaining steps aren't made.
-- A window you are in already is worked in where it is.
-- One agent at a time has the front, across chats. A second one waits up to 8 seconds, then is told to try again.
-- If the server stops mid-step, `ucu-window` gives your app back by itself, 20 seconds after it last heard from it.
-
-A drag stays within one window: both of its places are in that window's picture.
-
-A model's round trip costs far more than the action it asks for, so these are made to save them. A named element is
-looked up in the window as it is now, waited for briefly if a step before brings it, and found again if the window
-changed under it. A name that fits several elements fails with their numbers. `menu` works on an app in the background,
-even a hidden one, and a wrong path answers with what that menu holds. An `act` on a window the model hasn't read
-returns the window, not a diff. A text that only repeats the element it is in, as a link's does, is left out.
-
-A number means the element the model saw under it. If the window was rebuilt since, UCU finds that element in the window
-as it is now and tries the step once more. A step that still fails says which element and why, in terms of these tools
-and not the engine's. When steps before it ran, or its number is out of date, the window as it is now comes with the
-error, so the model goes on without a `look`. `double-click`, `triple-click` and `right-click` go to where an element is
-when it takes no such action of its own, still in the background. A step that closes its window answers that it
-closed. A window named by its title is found once per call, so a step that changes the title, as a page that loads
-does, doesn't lose it.
-
-A screenshot is the window without its shadow, as a JPEG of one pixel per point. A window larger than models read as it
-is (1568 pixels on the long side, 1.15 megapixels) gets fewer. So a client doesn't shrink the picture, and `xy` is the
-place the model sees.
-
-When an app rejects an input it plays the macOS alert sound, which a person hears but an agent can't. UCU watches the
-system sound server's log and adds a note to the result. It needs no permission and hears no audio. New windows work the
-same way, and system dialogs such as password prompts too:
-
-```
-[ucu: Safari opened a dialog titled "Sign in". Its text: "Enter your password". Buttons: "Cancel", "OK". To act on it, pass its title as `window`.]
-```
-
-A dialog that macOS itself puts up, such as a password or permission prompt, belongs to a system process, and UCU
-presses nothing in one: what it asks is yours to decide. The agent is told what it says, and asks you at the notch
-with `ask_user` and `kind: "dialog"`. The notch then shows "macOS asks: Needs your answer" until you have answered or
-closed the dialog itself, and the agent's call returns at that moment. If the dialog is still up when the call's time
-runs out, the notice goes and the agent is told later when the dialog does. A dialog that came up on the agent's
-private desktop can't be answered by anyone, and the agent is told to say so in its reply instead of asking.
-
-The server sends the usage rules in its MCP `instructions`, so clients get them without their own config.
-
-### Staying out of your way
-
-When an agent uses a closed app, UCU makes the agent's private desktop, a screen you never see, and opens the app
-hidden. Its windows go to that desktop, and its Dock icon shows it is running. Most apps show nothing on your screens
-meanwhile. Some show a window in spite of being opened hidden, where they last had one: on the private desktop if an
-agent used the app there last, and otherwise on your screen for a moment. A hidden app shows itself wherever its
-windows are as soon as it comes forward, so UCU's apps live where showing shows you nothing, and a new window such an
-app opens joins it there at once. Agents read it, take screenshots and act on it as usual, clicks by position too. If your Mac can't make the
-private desktop, the app stays hidden instead, and goes back into hiding whenever it comes forward. A denied app stays
-closed.
-
-Agents never need the front: every action works in the background, and a shortcut such as Command-N runs through the
-app's menu, which works even on a hidden app. The usage rules tell agents to bring an app forward only when you ask to
-see it or be taken there, never to make an action work, and to leave your clipboard alone.
-
-Apps still come forward by themselves, such as Chrome when it opens a window or an extension's popup. UCU puts your app
-back, a tenth or two of a second later when the app came forward as it opened, and tells the agent: for an app it
-opened, whenever that happens while the chat runs; for an app you use too, while the chat works on it and for 10
-seconds after. When the agent's own step is what brings it forward, such as making its Chrome window, that always
-happens, unless you clicked a window of that app just then. Otherwise UCU leaves the app in front if you clicked,
-pressed a modifier key, or hold Return just before, or if your app is no longer in sight, because you may have switched
-apps or Spaces yourself. Typing in your app doesn't count, since that is when a stolen focus hurts most. An app UCU
-itself is opening is held back whatever you are doing, unless you click its Dock icon. Any other new app that starts
-during a call is held back too, unless you did anything since just before it started.
-
-An app whose windows the agent keeps on its private desktop is put back whenever it comes forward by itself with none
-of them in your sight, and not only for those 10 seconds: in front, it would have your keyboard in a window you can't
-see. A click or a modifier key just before still counts as you coming to it, and its windows come back to your screen.
-When the app it came forward over can't have the front back, because it has quit or the agent is moving it to its
-desktop, the front goes to the app whose window you see on top.
-
-Safari and Chrome are yours while an agent works in them, because it works in tabs or a window of its own. When no step of the
-agent's is bringing the browser forward, you are the one coming to it, so UCU leaves you there however you came: by a
-link you clicked a few seconds ago, the Dock, a launcher or a script.
-
-While you are in an app a chat drives, one of the agent's windows out of sight can get the keyboard, such as its Chrome
-window when it is made or shown. Your window gets it back at once, so your typing lands where you can see it.
-
-When you ask to see what the agent is doing, or to be taken there, `focus_window` with `activate: true` brings that
-window from the private desktop to your screen and to the front, and the browser tools' `show` brings you the agent's
-window, which you both use from then on. Besides the steps that need an app in front (see `act` above), that is the
-only way UCU brings anything forward. A window comes with the keyboard, so neither happens while you type: UCU waits
-for 4 seconds without a key, for up to 8 seconds, and then tells the agent you are typing.
-
-When the agent needs you to do something in a window, such as to sign in or type a password, it brings the window to
-you the same way and says what it needs: `focus_window` with `ask`, or the browser tools' `show` with `text`. The window
-then carries a label in the chat's color, "Waiting for you: Sign in", with a Done button:
-
-- The label shows while you are in that window, also after the agent's turn has ended to wait for you. With a sheet
-  or a dialog of the app's over the window, such as a prompt to answer, it sits above the window instead of on it.
-- Done tells the agent you are finished. The call that asked waits for it, for 120 seconds unless the agent passes
-  another `timeout_seconds` (up to 600, and 0 to not wait), so the agent's turn stays open and it goes on the moment
-  you click. If the wait runs out, the label stays, and the agent asks again in the same words to keep waiting:
-  nothing comes forward a second time. UCU can't start a turn that has ended. If the agent has stopped, it hears your
-  Done with its next step, so say so in the chat too.
-- With your Done the agent is told what changed in the window while you were at it. UCU reads the window as the label
-  goes up and again when you click. For an app that is the lines of its window that are new or gone. For a page it
-  is the address and title if they changed, and the text, fields, buttons and links that are new or gone. A page
-  that went to another address is told by address and title alone. A field for a password, a one-time code or a
-  card is named, with "(filled)" once it holds something, and what you typed in it is never read. Your keys and
-  clicks are not recorded: the agent learns the result, not how you got there.
-- The label goes when you click Done, when the agent goes on working in that app, when the window closes, or when the
-  chat ends.
-- While the label is there, a step of the agent's in that app waits while you type, click or scroll in it, and is
-  refused if you don't pause within 8 seconds.
-
-"Doing nothing" means no key, click or scroll: reading or watching counts as idle.
-
-Every time an app comes forward during agent work, `~/Library/Logs/ucu/focus.log` says what UCU did, naming the apps but
-no window titles, and `ucu doctor` sums up the last day.
-
-### What an agent is told about you
-
-So that an agent can choose when and where to work, UCU tells it where you are:
-
-- `list_windows` begins with a line such as `User: in Mail, window "Inbox", typing. Spaces: 2 desktops, full screen:
-  Safari; showing a desktop.` It names the app and the window you are in, says whether you are typing, active, or how
-  long you have been idle, and describes your Spaces: how many desktops, which apps are in full screen, and which you
-  are looking at.
-- When you move to another app, or into or out of full screen, the agent's next result ends with a note such as
-  `[ucu: The user is in Safari in full screen, idle 12 s.]` That note names the app only.
-
-It is a picture of this moment: UCU keeps no history of what you did. A window's title is left out for an app on the
-deny list, and what is in your windows is never read for this. These lines are part of the tool results, so they go to
-whichever model drives UCU. Spaces come from the window server through calls macOS doesn't document. Where those are
-missing, nothing is said of Spaces. The title of a window on another Space needs Screen Recording permission.
-
-### The private desktop
-
-Each chat that needs one gets a virtual display, called UCU Agent Desktop, 1920 by 1200. macOS treats its windows as on
-screen, so they keep rendering and take clicks, but nobody sees them. It touches your screens at one corner at most, so
-your pointer won't wander onto it, and it appears in System Settings > Displays while it exists.
-
-UCU creates it on first use and removes it 2 minutes after a turn ends, or when the chat closes. macOS moves the
-other chats' desktops when one goes, with their windows, and each chat follows its own. A chat whose apps UCU
-opened are still running keeps it between turns instead, with the guard that puts your app back, so none of them can
-come forward over you while the agent is away. When that chat closes, UCU quits the apps it opened and you never took
-over; one asking about unsaved changes stays open, hidden, until you look at it. If you click such an app in the Dock,
-its windows come back to your screen, where you can watch the agent work in it, and the app is yours from then on. UCU
-goes by the icon you clicked and not by how long ago you clicked: a busy app comes forward more than a second after the
-click, and an agent's step in between changes nothing. The agent is told the app is on your screen and to leave it
-there. The same click brings the windows back when the app is in front already with its windows out of your sight,
-where nothing comes forward for it, and so does a click on the agent's preview of the app at the notch. If virtual displays are not available, apps are
-shown behind your windows instead. A window of an agent's own left there when the desktop goes, such as its browser
-window after a crash, goes to the Dock rather than onto your screen.
-
-Your windows come first. An app you had open that an agent moves to its desktop is back where it was when the chat's
-turn ends, as it is when you click it in the Dock. macOS moves windows about when a display comes or goes, so a window
-of yours can land on an agent's desktop without anyone putting it there: UCU sends it back to your screen when it makes
-the desktop, when the displays change, and before the desktop goes, and never sends a window to the Dock that isn't the
-agent's own. A window that an earlier version left in the Dock with its place on a desktop that is gone gets a place on
-your screen again, so it comes out of the Dock where you can see it.
-
-### Safari and Chrome
-
-Agents use the `safari` and `chrome` tools, and UCU tells them to if they name the browser while you are in it. Several
-agents can work at once, and you keep browsing:
-
-- `list` shows every window and tab, yours too, and which are the agent's.
-- `open` loads a page in a new tab of the agent's own.
-- `navigate`, `read`, `click`, `type`, `wait` and `eval` work in the agent's tabs, in the background. `type` puts text
-  in through the browser's own text insertion, so the page gets input events the browser vouches for.
-  An `eval` script is the body of a function and may `await`. A tab that lands on a page with a password field says so,
-  and so does a `wait` that came to nothing there, so that the agent shows the tab to the user before asking them to
-  sign in.
-- `steps` runs several of these in one call, such as open, type, click, wait and read, and stops at the first that
-  fails. `read` with `what: "interactive"` lists a page's links and controls as one short line each.
-- `upload` gives a page local files without its file picker, which would need the browser in front: they go into a file
-  input as if chosen there, or are dropped on a drop zone. Agents confirm with you first.
-- `shot` takes a screenshot.
-- `close` closes one of the agent's tabs, or all of them. They also close when the chat ends.
-- Changing one of your tabs needs `allow_user_tab`, and the tab you are viewing also needs `allow_current_tab`. Agents are
-  told to use those only if you asked.
-
-**In Safari the agent's tabs are in your own window**, at its end and behind the tab you are on. Nothing marks them:
-they look like any tab. Safari has no hidden window of an agent's to stumble over: its Dock icon and the links you click
-in other apps do what they always do, and to see what the agent is doing, or to sign in for it, you click its tab.
-`show` brings that tab to the front when you ask. If you have no Safari window, the agent's first page opens one, behind
-what you are using.
-
-Safari has no ids for tabs, and you open, close and move tabs around the agent's. So each of its tabs carries a mark in
-its page's storage, which you don't see, and UCU finds the tab by it before every step. A page that goes to another
-site loses the mark, since Safari keeps such storage per site. UCU then takes the tab in the same place only if every
-other tab of the window is as it was and the page came there from the agent's page; without that proof the step fails,
-and the agent has to say which tab is its own, or open the page again. A step never runs in a tab that may be yours.
-
-A screenshot needs a tab that its window shows. While the agent's tab is behind yours, `shot` loads the same address
-in a window on the private desktop, takes the picture and closes that window again, so the picture is of a fresh copy:
-what the agent typed or opened in the page isn't in it. Safari's new window shows for an instant where yours are when
-it is made.
-
-Safari gives a page that isn't in sight, in a tab behind another or a window behind others, no animation frames and one
-timer tick a second, so an app that draws in them, such as Google's admin console, stands still. Some pages also act
-only on input the browser vouches for, which a click made by script isn't. For those the agent takes its tab `away`:
-the page loads in a window on the private desktop, where it is in sight and runs at full speed, and where `click` with
-`real` presses an element as you would: UCU finds where it is on that screen and clicks there. When a step waits in
-vain on a page that is paused, UCU tells the agent so, since from the page it only looks slow. When the turn ends the
-page is a tab in your window again. While it
-is away Safari has a window you don't see, so a link you click in another app can open there: UCU moves such a tab to
-your window at the agent's next step.
-
-A tab you may be looking at is never closed under you. When the agent takes away the tab your window shows, in a
-window with tabs of yours or after it showed you that tab, the tab stays open, and the agent goes on in a copy of its
-page. When the agent's page comes back, at `show` or when the turn ends, it comes into the tab that stayed open for you
-if that is still at its address. It comes into a new tab if you went on in yours, or if you are looking at yours and the
-agent's page has moved on, so that nothing changes under your eyes unless the agent shows it to you.
-
-**A page's dialogs don't stop the agent.** An agent's tab is behind yours, where a page's alert, confirm or prompt
-opens out of everyone's sight and holds the page until someone goes to that tab. Safari's "Are you sure you want to
-leave this page?" comes up over the window when the agent goes on to another page. In its own tab the agent gets
-neither. An alert returns at once. A confirm or a prompt is cancelled, unless the agent said for that step to accept
-it, with `dialogs: "accept"`. The agent is told what the page asked and what it got, as the page's text and not as an
-instruction. The page's warning about leaving is switched off, so the agent can go to another page or close the tab.
-An "accept" holds for its step alone. Wherever you can see the page, its dialogs are yours as ever: in the tab your
-window shows, in a page the agent showed you, and in every tab that stays with you once the agent's turn ends. This
-covers what a page raises once the agent has taken a step in it, in Safari and Chrome.
-
-A dialog that a page raises as it loads still comes up, and so does a prompt of the browser itself, such as one for
-the camera. Over a window the agent has on its private desktop, its step ends within about two seconds with what the
-dialog says and its buttons, where it used to wait 45 seconds and learn nothing. The agent then presses the button it
-names, with `dialog`, after asking you at the notch where the answer is yours to give. In a tab behind yours nothing
-reaches such a dialog, so there the agent still has to ask you to go to that tab.
-
-**A tab or window a page opens is told to the agent.** A link with a target, or a page's `window.open`, puts the page
-the agent asked for in a tab beside its own or in a new window, and the step that caused it returns as if nothing had
-happened. A step in a page now says what opened while it ran, with each tab's title and address, and the next step
-reports a tab that came a moment after the one before returned. In the agent's own Chrome window the new tab is its
-page's, and the agent goes on in it by its `tab_index`. Where you have tabs too, in Safari or in a Chrome window that
-is on your screen, the note says a tab opened and that it may be yours, and the agent opens the address in a tab of
-its own instead of working in that one. A tab that lands beside a Safari page on the agent's desktop still goes to
-your window, as before, and the agent is told so. A new window is reported by the step it opened during. Among your
-tabs, and for every new window, only a step that acts in the page counts as a cause: a click, typing, a script or an
-upload. What opens while the agent reads or waits is taken for yours, and it hears nothing of it.
-
-**Coming to Safari always gets you a window.** While a page is away, Safari has a window you can't see, so it opens
-none when you click its Dock icon or switch to it. With no window of your own on screen that would get you nothing.
-UCU answers the click at once, also in the middle of a long step of the agent's:
-
-- With a window of yours on screen, that window comes forward as always, and nothing of the agent's moves.
-- With a window of yours in the Dock or in another Space, that window comes back to you.
-- With no window of yours at all, the agent's window comes to your screen, in front, with its page as it is. It is
-  yours from then on: the agent keeps working in its tab there, and the tabs you open beside it are left alone.
-
-A click on the agent's preview at the notch asks for its page itself. With a window of yours on screen the page opens
-in a tab of that window, in front, and the agent moves into that tab at its next step, where the page loads again. With
-none, the agent's window comes as above. A page that is in a tab of your window already comes to the front there.
-
-You can put your own Safari window in the Dock while a page is away. It stays there, and the keyboard goes to the app
-whose window you see, not to the agent's page.
-
-**In Chrome each chat works in a window of its own**, on the private desktop whenever the agent works in it, where pages
-behave as on a screen and `look` and `act` reach it by its title, which is how an agent handles Chrome's own controls.
-It is hidden when the turn ends, stays for the next page when its tabs close, and closes when the chat ends. When you
-click Chrome's Dock icon, or switch to Chrome, with no window of your own on screen, a window of yours in the Dock comes
-back. If you have none, the chat's window comes to your screen, in front, as `show` does, and you use it there while
-the agent keeps working in it. A click on the agent's preview at the notch brings that window too.
-
-- `show` brings that window to your screen, in front, when you ask to see it or have to do something in it, such as
-  sign in. It is a normal window that you use, and the agent keeps working in the same one, so there is one page and no
-  copy. `hide` takes the window back out of sight; until then it stays with you, also after the chat ends.
-- While you have that window, you can open tabs in it. The agent finds its own tab again before each step, is told
-  which tabs are there and which one you are on, closes only its own tab there, and takes no screenshot that would
-  switch the tab you are on.
-
-Chrome comes forward for an instant when it makes the agent's window, once a chat, and UCU puts your app back at once.
-Tabs open blank and go to their page through the page itself, which keeps Chrome behind, when Chrome allows JavaScript
-from Apple Events. A page that runs none, such as one of Chrome's own, brings Chrome forward for an instant as well. An
-extension's popup closes once Chrome loses focus, so agents open its page in their tab instead, at
-`chrome-extension://<id>/<page>`.
-
-With UCU's own extension, Chrome doesn't come forward for either. AppleScript, which UCU drives Chrome with, can't make
-a window or set a tab's address without that, and an extension can: it makes the agent's window unfocused, already on
-the private desktop, in your own Chrome and profile, so the agent has your logins as before. Set it up once:
-
-1. Run `./ucu install`, which lets Chrome start the extension's host, `ucu/scripts/ucu-chrome-host.py`.
-2. In Chrome, open `chrome://extensions`, turn on **Developer mode**, click **Load unpacked** and choose this repository's
-   `ucu/chrome-extension` folder.
-
-The extension asks only for native messaging: it can't read your pages or history. It takes two requests from UCU, to
-make a window and to load an address in a tab; reading, clicking, typing and screenshots stay as they are. It connects
-when Chrome starts, or when you load it, so load it after `./ucu install`, or press its **Reload** afterwards. Whenever
-it doesn't answer, UCU does those two steps through AppleScript as before, with nothing to configure. To be rid of
-it, remove it at `chrome://extensions`.
-
-Safari needs **Safari > Settings > Advanced > Show features for web developers**, then **Develop > Allow JavaScript from
-Apple Events**. Chrome needs **View > Developer > Allow JavaScript from Apple Events** for everything that runs in a page.
-Both need permission for the app running Claude Code to control the browser, which macOS asks for the first time, and
-`shot` needs Screen Recording for that app. Clicks and typing are synthetic, so some logins ignore them.
-
-A native Open dialog, such as Chrome's Load unpacked, opens in the background and its sidebar works, but choosing a file
-in it needs the keyboard, so agents ask you to pick it. An unpacked extension loaded once can be reloaded in the background
-from the Reload button on `chrome://extensions`.
-
-### Notch Island & encrypted vault
-
-Sensitive actions don't need to interrupt your window or put passwords and API keys into chat:
-
-- **Active-agent cursor pile & hover preview:** whenever agents are driving the Mac, their exact colored UCU cursors
-  pile tightly onto the left side of the notch (right side untouched). The pile stays still while agents work, and a
-  cursor stirs once in a while: a slow tilt or a small step, a few times a minute at most. Hover any cursor in the pile to peek at a compact
-  live mini-preview of what that agent is currently seeing, where its cursor is, and what it's doing; click the preview
-  to bring what the agent has of that app to you, or move away to collapse back into the notch. The picture is of the
-  agent's own window. For a browser that is the window its page is in on the agent's desktop. A Safari page in a tab
-  behind yours is in no window that shows it, so the preview gives the page's name and "In a tab of your Safari
-  window" in place of a picture, and never your own tab as the agent's.
-- **Passkey sign-in without the page:** when a page offers a passkey, `vault` `fill` moves the agent's Safari tab to
-  its private desktop and presses the page's passkey button there, as a user would, so the Touch ID sheet opens where
-  you don't see it. The notch then shows the Touch ID icon and the site, such as `"Sign in to example.com"`, and you
-  touch the sensor. macOS reads a finger only for the app in front, and tells no other app that a finger is on the
-  sensor. So ucu makes Safari the app in front, with nothing on your screen moving, whenever your hands have been
-  still for a moment (0.8 s after a key, 0.5 s after the mouse), and gives your app back when you type, click or move
-  the pointer, and when the sheet has your touch. Reaching for the sensor is pause enough. While your hands are busy
-  the notch says `"Pause, then touch"`, and before the sheet is open it waits for your first pause to open it. The
-  Touch ID mark shows what the sheet is doing: it is dim while it waits for you, sends out a ring while your finger
-  is read, turns an arc while the sheet signs in, and becomes a check before the island closes. A key
-  you press while Safari has the front goes to the sheet, which ignores it, and is lost to your app: ucu can't pass it
-  on without a permission to read the keyboard. Each time Safari got the front in a pause that wasn't one, ended
-  by a key, the mouse or another app of yours coming forward, ucu waits for a pause twice as long, up to 4 seconds. If
-  nobody touches for 90 seconds the agent is told, and the sheet goes with its tab. In Chrome, where this isn't
-  measured, the agent's window comes to you and you touch there. A system Touch ID or password dialog (`coreautha`,
-  `AuthenticationServicesAgent`, `SecurityAgent`) that opens during agent work lights the notch too, with
-  `"Please touch the key"`.
-- **Accounts Safari has saved, without the page:** when ucu's own vault has no login for a site, `vault` `fill` in
-  Safari uses the accounts Safari has saved in Passwords. The agent's tab goes to its private desktop, ucu presses
-  the login field there as a user would, and reads the list Safari puts up under it: each account's name and the
-  site it was saved for. One account saved for the page's own address is filled without asking which. Of several,
-  the notch asks you `"Which account?"` with one row for each, and your click on a row is the answer. Safari's list
-  is taken down while you read, so your app has the front back, and opened again for the account you chose. The
-  notch app keeps the account that signed in as that site's (in `auth-prefs.json`, beside the vault), and the next
-  sign-in there in Safari takes it without asking, before a login in ucu's own vault, the page's passkey button and
-  a provider you allowed everywhere. Where Safari's list can't be read, in a tab of yours for one, and in Chrome,
-  the site signs in as it did before. Only your own choice at the notch replaces another way the site signs in,
-  such as a remembered "Continue with Google". An account the agent names with `account` is filled without a
-  question and replaces nothing the site has. An account saved for another site is never kept, so you are asked
-  about it each time. When you close the
-  question, nothing is filled and the agent is told so. When nobody answers in 90 seconds, when Safari lists more
-  than six accounts, or when the notch app is from before it could ask, the agent gets the names as `accounts`
-  and calls `fill` again with `account`. A name the page already holds, in
-  its field or kept from the page before, chooses the account too. Safari then asks for Touch ID in a sheet of that
-  hidden window, the notch says `"Sign in to example.com"`, and you touch the sensor, as for a passkey. Safari fills
-  the form itself. ucu never gets the password. It reads whether the password field carries Safari's own mark of
-  having filled it, checks that the user name is the one whose row it pressed, and only then sends the form. Safari
-  types a password a character at a time, and a key of yours can land in the field too, so a password without that
-  mark is taken out again and nothing is sent. For a while after a touch, Safari fills that same account again
-  without asking for another: on a page that asks for the name first it filled the name at a touch and the password
-  on the next step with none, and it filled the account once more half a minute after a touch with none. A
-  different account got the sheet again half a minute after a touch. The result says `touched: false` for a fill
-  Safari asked no touch for, and the notch names the account that was filled either way.
-
-  Safari lists its accounts only while it is the app in front, so ucu waits for a pause of yours, a longer one than
-  for a touch (1.5 s after a key, 0.8 s after the mouse). If you were at work in the last 5 seconds, the notch says
-  `"Pause to sign in"` first, and no pause counts until it has said so for 1.2 s. That banner stays up and
-  changes to the sheet's `"Sign in to …"` once the touch is asked for. While Safari has the front your
-  app's window looks inactive, and a key you press then goes to Safari and is lost to your app: your next key or
-  move gives your app the front back. Under an empty field Safari lists what it
-  suggests, with a row that shows the rest of the site's accounts, which ucu presses to read them all. The row that
-  opens every password you have looks the same and is never pressed: ucu tells the two apart by Safari's own words
-  for them, read from its localization tables in every language. Return in the page while the list is up sends the
-  form as it stands, with no password, so the page holds Return until the sign-in is over. If Return reaches Safari
-  while the sheet is up, the sheet asks for your Mac's password instead of your touch. ucu cancels such a sheet,
-  and one that names another account, and presses the row again. A sheet nobody touches is cancelled when its time
-  is up. Where Safari lists no
-  account, for a site it has nothing saved for or a password page that shows it no user name, `fill` asks at the
-  notch as before. This is built for Safari only, and measured on Safari 27.2.
-
-  A sign-in form in a frame of another site, as on a page that embeds its identity provider's form, has no field
-  the page's script can reach. ucu finds the field in Safari's own accessibility tree instead and presses it the
-  same way. It types nothing into such a form and reads nothing from it. Where the page takes a passkey too,
-  Safari says under each name `"Passkey for this website"` or `"Password for this website"`, which ucu reads in
-  every language, and the one account Safari suggests under those words is filled without asking which. An account
-  saved for the site the frame's host is part of (`example.com` for a frame from `id.example.com`) counts as this
-  site's. Whether the sign-in went through is read from the page: `signed_in: true` when it left its form, which
-  is how a passkey ends, or `filled` with `submitted: false` when the fields hold something new. ucu doesn't send a
-  form in a frame, and the page's hold on Return doesn't reach into one, so the agent presses the form's own
-  button next. A page that still shows its form after 10 seconds is reported as such, and nothing is pressed a
-  second time. A passkey in a frame was measured once with a real touch. On a local page that frames a form
-  from another host, Safari filled the name and the password into the frame at a real touch, once for the
-  account picked at the notch and once for one the agent named, which the site then kept. Both runs reported
-  only the name as filled: an empty password field gives its placeholder as its value, which read as filled
-  already. With that reading corrected, a third touch reported the name and the password as filled.
-- **Quick notch approvals:** for actions such as clicking `"Continue with Google"` or pasting a secret to a new target,
-  the notch expands quietly without stealing focus (`Approve` / `Show` / `Deny`, or `⌃⌥↵` / `⌃⌥⎋`).
-- **Remembered logins & blind API keys:** logins and captured secrets live in an AES-256-GCM encrypted vault
-  (`~/Library/Application Support/ucu/vault.enc`) whose master key is kept in macOS Keychain. Saved logins fill
-  autonomously on their matching domain (strictly refusing mismatched domains) with a brief notch toast; missing logins
-  can be typed right in the notch with **Remember for future times** checked. Manage entries from the terminal too:
-
-```bash
-./ucu vault list
-./ucu vault add github --kind login --domain github.com --username you@example.com
-./ucu vault remove github
-./ucu island demo passkey   # preview passkey, approve, login, or toast live
-~/.local/bin/ucu-island self-test   # checks how the island answers a run of agent steps, with nothing on screen
-```
-
-### Several agents
-
-Each chat has its own engine, so chats on different apps work at the same time. Each also keeps a small file in
-`~/Library/Application Support/ucu/sessions/`, and when an agent gets an app another agent used in the last 3 minutes, it
-gets a note saying who. Two agents on the same window still undo each other's work, so the note asks it to wait or ask you.
-Each chat's browser window is its own, on its own desktop, and a chat that ends leaves the others' windows alone.
-
-### Cursors
-
-Each chat has a cursor with a soft shadow, in a color no other chat is using. A chat in the same folder gets the same
-color when it is free. The cursor takes a curved path to each action, leans into the move, stays just above the window it
-is working on, and fades out when the turn ends. It takes no clicks and never moves your pointer. An agent working on a
-hidden app or on the private desktop shows no cursor, because nobody could see it. In Safari and Chrome a click or
-typing in a page shows the cursor where it lands while that page is in sight, such as the agent's tab when you are
-looking at it. In a tab behind another there is nothing to point at. The cursor belongs to the tab it was shown on: it
-goes as soon as you switch to another tab of that window, and is back when you return to the agent's.
-
 ## Other MCP clients
 
 Any client that speaks MCP over stdio can run the server directly, once `./ucu install` has built the engine:
@@ -622,7 +273,9 @@ Any client that speaks MCP over stdio can run the server directly, once `./ucu i
 
 Without the `Stop` hook, a turn ends after 2 minutes without a call.
 
-## Update
+## Update and uninstall
+
+### Update
 
 UCU keeps itself up to date. As a chat starts, its server looks for new commits on the branch this clone follows, at most
 every 10 minutes and in the background. It fast-forwards the clone and rebuilds the engine or `ucu-window` when their
@@ -635,7 +288,7 @@ To update now, run `./ucu update`. To stop updating by itself:
 touch ~/Library/Application\ Support/ucu/no-auto-update
 ```
 
-## Uninstall
+### Uninstall
 
 ```bash
 ./ucu uninstall
@@ -644,18 +297,35 @@ touch ~/Library/Application\ Support/ucu/no-auto-update
 This removes the server, hook, engine, `ucu-window`, `ucu-island` and the Chrome extension's host. Your policy,
 encrypted vault, logs and backups stay in `~/Library/Application Support/ucu/` and `~/Library/Logs/ucu/`.
 
-## How it works
+## FAQ
 
-| Path | What it does |
-| --- | --- |
-| `ucu/ucu` | The `install`, `uninstall`, `update`, `doctor`, `permissions`, `deny`, `allow`, `denied`, `vault` and `island` commands. |
-| `ucu/scripts/ucu-proxy.py` | The MCP server. It runs the engine, keeps the deny list, renders windows as short text, scrubs secrets and adds notes. |
-| `ucu/native/ucu-window.swift` | `ucu-window list/focus` and `ucu-window watch`, which opens apps hidden, reports new windows and auth prompts, holds the private desktop and draws each chat's cursor. |
-| `ucu/native/ucu-island.swift` | Shared per-user daemon (`~/.local/bin/ucu-island`) over `island.sock` that renders the MacBook Notch Dynamic Island and owns the Keychain-backed AES-GCM secret vault. |
-| `ucu/native/browser.js` | The browser side of the `safari` and `chrome` tools, run with `osascript`. |
-| `ucu/chrome-extension/` | UCU's Chrome extension, which makes the agent's window and loads addresses with Chrome staying behind. |
-| `ucu/scripts/ucu-chrome-host.py` | The extension's native messaging host. It relays between the extension and each chat's server over `~/Library/Application Support/ucu/chrome.sock`. |
-| [FORK.md](FORK.md) and the rest of this repository | [agent-desktop](https://github.com/vercel-labs/agent-desktop), the Rust engine UCU drives, with UCU's changes to it. |
+**Does it move my mouse or take my keyboard?**
+No. Reading, clicking and typing work on apps in the background. A scroll or a drag at a position needs the real
+pointer, so UCU waits until you have done nothing for a moment, makes the step, and puts the pointer back where you
+had it.
+
+**Which agents does it work with?**
+`./ucu install` sets up Claude Code, and opencode if it is installed. Any other client that speaks MCP over stdio can
+[run the server directly](#other-mcp-clients).
+
+**Can an agent see my passwords?**
+No. A saved login is filled by the vault or by Safari itself, a captured API key comes back as an id, and known vault
+secrets are scrubbed from what an agent reads.
+
+**How do I keep agents out of an app?**
+Run `./ucu deny "Mail"`. A new install already denies password managers, Keychain Access and System Settings.
+
+**What is the extra display in System Settings?**
+An agent's private desktop, called UCU Agent Desktop. Each chat that needs one gets its own. UCU makes it on first use and
+removes it when the chat no longer needs it.
+
+**How is UCU different from agent-desktop?**
+[agent-desktop](https://github.com/vercel-labs/agent-desktop) is the engine: a command-line tool that reads and
+presses apps through accessibility. UCU drives it as an MCP server and adds the private desktop, the browser tools,
+the notch and the vault. [FORK.md](FORK.md) says how the two stay in sync.
+
+**Does it run on Windows or Linux?**
+No. UCU is for macOS.
 
 ## Tests
 
@@ -668,7 +338,12 @@ These run the real server and installer against a fake engine in a temporary `HO
 
 ## Credits
 
-Built on [agent-desktop](https://github.com/vercel-labs/agent-desktop) from Vercel Labs (Apache-2.0). The engine's license is in [LICENSE](LICENSE) at the repository root. Claude is a trademark of Anthropic, named here only to say what this project works with.
+Built on [agent-desktop](https://github.com/vercel-labs/agent-desktop) from Vercel Labs (Apache-2.0). The engine's
+license is in [LICENSE](LICENSE) at the repository root.
+
+UCU is an independent project. It is not affiliated with, endorsed by or sponsored by Anthropic, Apple, Google or any
+other company whose product it works with. Claude, Safari, Chrome and the other names here are trademarks of their
+owners, used only to say what this project works with.
 
 ## License
 
