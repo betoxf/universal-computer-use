@@ -571,8 +571,9 @@ Sensitive actions don't need to interrupt your window or put passwords and API k
   is how a passkey ends, or `filled` with `submitted: false` when the fields hold something new. ucu doesn't send a
   form in a frame, and the page's hold on Return doesn't reach into one, so the agent presses the form's own
   button next. A page that still shows its form after 10 seconds is reported as such, and nothing is pressed a
-  second time. A passkey in a frame was measured once with a real touch. A password in a frame has run only
-  against stand-ins.
+  second time. A passkey in a frame was measured once with a real touch. On a local page that frames a form
+  from another host, ucu's own steps ran up to Safari's Touch ID sheet for the right account, which was then
+  cancelled: no touch was given, so a password that Safari fills into a frame has not been seen.
 - **Quick notch approvals:** for actions such as clicking `"Continue with Google"` or pasting a secret to a new target,
   the notch expands quietly without stealing focus (`Approve` / `Show` / `Deny`, or `⌃⌥↵` / `⌃⌥⎋`).
 - **Remembered logins & blind API keys:** logins and captured secrets live in an AES-256-GCM encrypted vault

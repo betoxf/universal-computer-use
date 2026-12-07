@@ -1772,8 +1772,8 @@ final class Watcher {
     // Where no table can be read, no row is known, and none is pressed. Measured on Safari 27.2, 1 December 2026.
     //
     // An account's own row has its name and, under it, the site it was saved for. Where the page asks for a passkey
-    // too, Safari puts its own words there instead: that this is a passkey, or a password, for this website, or a
-    // passkey for a site it names (measured on 7 December 2026). Those words are read from the same tables, so
+    // too, Safari puts its own words there instead: that this is a passkey, or a password, for this website, or
+    // for a site it names, without its port (measured on 7 December 2026). Those words are read from the same tables, so
     // that such a row is known as this website's whatever the language.
     struct RowWords {
         var all = Set<String>(), rest = Set<String>(), restAround = [(before: String, after: String)]()
@@ -1819,13 +1819,17 @@ final class Watcher {
         }
     }
 
-    static let allPasswordsKeys = ["Other Passwords…", "Passwords…", "Passwords & Verification Codes…", "Other Accounts…"]
-    static let restOfSiteKeys = ["Other Passwords for This Website…", "Other Accounts for This Website…"]
-    static let restOfNamedSiteKeys = ["Other Passwords for %@…", "Other Accounts for %@…"]
+    // Under a field that asks for the user name alone the rows are worded for user names (seen on Safari 27.2).
+    static let allPasswordsKeys = ["Other Passwords…", "Passwords…", "Passwords & Verification Codes…", "Other Accounts…",
+                                   "Other User Names…", "User Names…"]
+    static let restOfSiteKeys = ["Other Passwords for This Website…", "Other Accounts for This Website…",
+                                 "Other User Names for This Website…"]
+    static let restOfNamedSiteKeys = ["Other Passwords for %@…", "Other Accounts for %@…", "Other User Names for %@…"]
     static let nearbyDeviceKeys = ["Passkey from Nearby Device…"]
     static let hereKeys = ["Passkey for this website": "passkey", "Password for this website": "password"]
     static let hereAroundKeys = ["Passkey for this website — %@": "passkey"]
-    static let namedSiteKeys = [("Passkey for %@ — %@", "passkey"), ("Passkey for %@", "passkey")]
+    static let namedSiteKeys = [("Passkey for %@ — %@", "passkey"), ("Passkey for %@", "passkey"),
+                                ("Password for %@", "password")]
     var rowWords = [pid_t: RowWords]()
 
     func rowWords(for app: NSRunningApplication) -> RowWords {
