@@ -848,6 +848,8 @@ final class Watcher {
     var seenWindows = [pid_t: [AXUIElement]]()
     var seenDialogs = Set<Int>()
     var activeAuthDialogs = Set<Int>()  // on-screen biometric/passkey system dialogs driving the notch indicator
+    var openDialogs = [Int: String]()   // the system dialogs the agent was told of that are still up, and whose
+    var dialogMisses = [Int: Int]()     // scans in a row that didn't find one of them
     var known = [String: NSRunningApplication]()  // finding a running app takes ~15 ms, and agents get apps often
     var keptHidden = Set<pid_t>()
     let desktop = AgentDesktop()
@@ -912,7 +914,9 @@ final class Watcher {
         scanDialogs(reporting: false)
         Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [self] _ in
             if Date() < busyUntil { scan() }
-            else if Date() < guardUntil || !activeAuthDialogs.isEmpty { scanDialogs(reporting: Date() < guardUntil) }
+            else if Date() < guardUntil || !activeAuthDialogs.isEmpty || !openDialogs.isEmpty {
+                scanDialogs(reporting: Date() < guardUntil)
+            }
         }
         Timer.scheduledTimer(withTimeInterval: Self.focusTick, repeats: true) { [self] _ in
             if Date() < guardUntil { guardWindow() }
@@ -1204,6 +1208,10 @@ final class Watcher {
             readChoices(wait: command["wait"] as? Double ?? 1.5, unlike: command["unlike"] as? String,
                         after: command["after"] as? Int, id: id)
         }
+        if command["fields"] != nil, let id = command["id"] {
+            entryFields(command["app"] as? String ?? "", number: command["window"] as? Int ?? 0,
+                        within: command["within"] as? [Double], id: id)
+        }
         if let name = command["touchPick"] as? String, let touch {
             // The server presses a row now: the sheet that opens is the one it asked for, if it names that account.
             (touch.picked, touch.says, touch.judged) = (true, name.isEmpty ? nil : name, false)
@@ -1230,11 +1238,15 @@ final class Watcher {
             if !text.isEmpty, let app, let window {
                 let name = app.localizedName ?? "?"
                 ask.show(text, on: app, window: window, color: cursor.color) { [self] clicked in
-                    if clicked { emit(["event": "done", "app": name]) }
+                    // A window that closed ends the ask too. That report has no "event", so that a server from
+                    // before it reads nothing into it.
+                    emit(clicked ? ["event": "done", "app": name] : ["gone": "ask", "app": name])
                     restIfDone()
                 }
             } else {
                 ask.hide()
+                // Nothing shows what was asked, on a window that isn't there: the server needn't wait for a Done.
+                if !text.isEmpty { emit(["gone": "ask", "app": command["app"] as? String ?? ""]) }
                 restIfDone()
             }
         }
@@ -1751,28 +1763,73 @@ final class Watcher {
         return found
     }
 
-    // Under its accounts Safari's list has a row that leads on, and two such rows look alike: one shows the rest of
-    // the accounts saved for the site, in the same list, and the other opens every password the user has, which
-    // nobody presses here. Only their words differ, and those are in the user's language, or in the one they chose
-    // for Safari. So the words are read from Safari's own tables, in every language it has: the row for all
-    // passwords, the row for the rest of a site's, and that row where it names the site. The system's own AutoFill
-    // words its row for all passwords the same way, and is read too. Where no table can be read, no row is known,
-    // and none is pressed. Measured on Safari 27.2, 1 December 2026.
+    // Under its accounts Safari's list has rows that lead on, and they look alike: one shows the rest of the accounts
+    // saved for the site, in the same list, one opens every password the user has, and one asks another device for
+    // a passkey. Nobody presses the last two here. Only their words differ, and those are in the user's language, or
+    // in the one they chose for Safari. So the words are read from Safari's own tables, in every language it has:
+    // the row for all passwords, the row for the rest of a site's, that row where it names the site, and the row
+    // for a device nearby. The system's own AutoFill words its row for all passwords the same way, and is read too.
+    // Where no table can be read, no row is known, and none is pressed. Measured on Safari 27.2, 1 December 2026.
+    //
+    // An account's own row has its name and, under it, the site it was saved for. Where the page asks for a passkey
+    // too, Safari puts its own words there instead: that this is a passkey, or a password, for this website, or
+    // for a site it names, without its port (measured on 7 December 2026). Those words are read from the same tables, so
+    // that such a row is known as this website's whatever the language.
     struct RowWords {
         var all = Set<String>(), rest = Set<String>(), restAround = [(before: String, after: String)]()
+        var device = Set<String>(), here = [String: String](), hereAround = [(parts: [String], kind: String)]()
+        var named = [(parts: [String], kind: String)]()
 
         func leads(_ text: String) -> String? {
             if all.contains(text) { return "all" }
+            if device.contains(text) { return "device" }
             if rest.contains(text) { return "rest" }
             let named = restAround.contains {
                 text.count > $0.before.count + $0.after.count && text.hasPrefix($0.before) && text.hasSuffix($0.after)
             }
             return named ? "rest" : nil
         }
+
+        // What an account's row says under its name, when that is Safari's own words and not a site: the kind of
+        // account, whether it is this website's, and the site where the words name one.
+        func told(_ text: String) -> (kind: String, here: Bool, site: String?)? {
+            if let kind = here[text] { return (kind, true, nil) }
+            for form in hereAround where Self.names(in: text, around: form.parts) != nil { return (form.kind, true, nil) }
+            for form in named {
+                if let site = Self.names(in: text, around: form.parts)?.first { return (form.kind, false, site) }
+            }
+            return nil
+        }
+
+        // The names a text holds where its words have gaps for them, or nil when it isn't worded that way.
+        static func names(in text: String, around parts: [String]) -> [String]? {
+            guard parts.count >= 2, parts.joined().count >= 3, text.hasPrefix(parts[0]) else { return nil }
+            var left = text.dropFirst(parts[0].count), found = [String]()
+            for (index, part) in parts.enumerated().dropFirst() {
+                if index == parts.count - 1 {
+                    guard left.hasSuffix(part) else { return nil }
+                    found.append(String(left.dropLast(part.count)))
+                } else {
+                    guard !part.isEmpty, let gap = left.range(of: part) else { return nil }
+                    found.append(String(left[..<gap.lowerBound]))
+                    left = left[gap.upperBound...]
+                }
+            }
+            return found.contains("") ? nil : found
+        }
     }
 
-    static let allPasswordsKeys = ["Other Passwords…", "Passwords…", "Passwords & Verification Codes…"]
-    static let restOfSiteKey = "Other Passwords for This Website…", restOfNamedSiteKey = "Other Passwords for %@…"
+    // Under a field that asks for the user name alone the rows are worded for user names (seen on Safari 27.2).
+    static let allPasswordsKeys = ["Other Passwords…", "Passwords…", "Passwords & Verification Codes…", "Other Accounts…",
+                                   "Other User Names…", "User Names…"]
+    static let restOfSiteKeys = ["Other Passwords for This Website…", "Other Accounts for This Website…",
+                                 "Other User Names for This Website…"]
+    static let restOfNamedSiteKeys = ["Other Passwords for %@…", "Other Accounts for %@…", "Other User Names for %@…"]
+    static let nearbyDeviceKeys = ["Passkey from Nearby Device…"]
+    static let hereKeys = ["Passkey for this website": "passkey", "Password for this website": "password"]
+    static let hereAroundKeys = ["Passkey for this website — %@": "passkey"]
+    static let namedSiteKeys = [("Passkey for %@ — %@", "passkey"), ("Passkey for %@", "passkey"),
+                                ("Password for %@", "password")]
     var rowWords = [pid_t: RowWords]()
 
     func rowWords(for app: NSRunningApplication) -> RowWords {
@@ -1788,12 +1845,24 @@ final class Watcher {
             for name in tables where name.hasSuffix(".lproj") {
                 guard let table = NSDictionary(contentsOfFile: "\(folder)/\(name)/Localizable.strings") else { continue }
                 for key in Self.allPasswordsKeys { if let text = table[key] as? String { words.all.insert(text) } }
-                if let text = table[Self.restOfSiteKey] as? String { words.rest.insert(text) }
-                if let text = table[Self.restOfNamedSiteKey] as? String, let name = text.range(of: "%@") {
-                    words.restAround.append((String(text[..<name.lowerBound]), String(text[name.upperBound...])))
+                for key in Self.nearbyDeviceKeys { if let text = table[key] as? String { words.device.insert(text) } }
+                for key in Self.restOfSiteKeys { if let text = table[key] as? String { words.rest.insert(text) } }
+                for key in Self.restOfNamedSiteKeys {
+                    if let text = table[key] as? String, let name = text.range(of: "%@") {
+                        words.restAround.append((String(text[..<name.lowerBound]), String(text[name.upperBound...])))
+                    }
+                }
+                for (key, kind) in Self.hereKeys { if let text = table[key] as? String { words.here[text] = kind } }
+                for (key, kind) in Self.hereAroundKeys {
+                    if let text = table[key] as? String { words.hereAround.append((text.components(separatedBy: "%@"), kind)) }
+                }
+                for (key, kind) in Self.namedSiteKeys {
+                    if let text = table[key] as? String { words.named.append((text.components(separatedBy: "%@"), kind)) }
                 }
             }
         }
+        // A text that words two rows, in two languages, is the one nobody presses.
+        words.rest.subtract(words.all.union(words.device))
         let system = "/System/Library/PrivateFrameworks/AutoFillUI.framework/Versions/A/Resources/Localizable.loctable"
         for (_, table) in NSDictionary(contentsOfFile: system) ?? [:] {
             guard let table = table as? [String: Any] else { continue }
@@ -1801,7 +1870,8 @@ final class Watcher {
         }
         rowWords[app.processIdentifier] = words
         log("read how \(app.localizedName ?? "?") words the rows under its list of accounts: "
-            + "\(words.all.count) for all passwords, \(words.rest.count + words.restAround.count) for the rest of a site's")
+            + "\(words.all.count) for all passwords, \(words.rest.count + words.restAround.count) for the rest of a site's, "
+            + "\(words.device.count) for a device nearby, \(words.here.count) for an account of this website")
         return words
     }
 
@@ -1831,10 +1901,58 @@ final class Watcher {
                 var said: [String: Any] = ["texts": texts, "at": [Double(place.midX), Double(place.midY)],
                                            "selected": flag(row, kAXSelectedAttribute)]
                 if texts.count == 1, let leads = words.leads(texts[0]) { said["to"] = leads }
+                if texts.count >= 2, let told = words.told(texts[1]) {
+                    said["kind"] = told.kind
+                    if told.here { said["here"] = true }
+                    if let site = told.site { said["site"] = site }
+                }
                 return said
             })
         }
         return nil
+    }
+
+    // The fields for typing in the page a window shows, as the app's own tree has them, from the top: where each
+    // is on the screen, whether it is one for a password, and whether it holds something, never what. A page's
+    // script can't read a form that sits in a frame of another site, and can't say where its fields are; the tree
+    // has them all the same (measured on Safari 27.2, 7 December 2026). `within` keeps to the fields in one part of
+    // the screen, which is how the server asks for those of one frame.
+    func entryFields(_ query: String, number: Int, within: [Double]?, id: Any) {
+        guard let app = running(query), let window = window(of: app, numbered: number) else {
+            return emit(["id": id, "fields": NSNull(), "state": "unknown"])
+        }
+        let part = within.flatMap { $0.count == 4 ? CGRect(x: $0[0], y: $0[1], width: $0[2], height: $0[3]) : nil }
+        var fields = [(box: CGRect, said: [String: Any])](), queue: [(AXUIElement, Bool)] = [(window, false)]
+        var visited = 0, page = false
+        let began = Date()
+        while visited < queue.count, visited < 6000, -began.timeIntervalSinceNow < 1.5 {
+            let (element, inPage) = queue[visited]
+            visited += 1
+            let role: String = attribute(element, kAXRoleAttribute) ?? ""
+            let isPage = inPage || role == "AXWebArea"
+            page = page || isPage
+            if inPage, role == kAXTextFieldRole, let box = Self.frame(of: element), box.width > 8, box.height > 8,
+               (attribute(element, kAXEnabledAttribute) as Bool?) != false,
+               part?.contains(CGPoint(x: box.midX, y: box.midY)) != false {
+                let subrole: String = attribute(element, kAXSubroleAttribute) ?? ""
+                if subrole != kAXSearchFieldSubrole {
+                    let secure = subrole == kAXSecureTextFieldSubrole
+                    let value: String = attribute(element, kAXValueAttribute) ?? ""
+                    // An empty password field gives its placeholder as its value, and a filled one a dot for each
+                    // character; an empty name field gives nothing (measured on Safari 27.2, 7 December 2026).
+                    let hint: String? = secure ? attribute(element, kAXPlaceholderValueAttribute) : nil
+                    let holds = !value.isEmpty && value != hint
+                    fields.append((box, ["at": [Double(box.midX), Double(box.midY)],
+                                         "secure": secure, "holds": holds,
+                                         "dom": (attribute(element, "AXDOMIdentifier") as String?) ?? "",
+                                         "focused": flag(element, kAXFocusedAttribute)]))
+                }
+            } else if role != kAXTextFieldRole {
+                queue += ((attribute(element, kAXChildrenAttribute) as [AXUIElement]?) ?? []).map { ($0, isPage) }
+            }
+        }
+        fields.sort { ($0.box.minY, $0.box.minX) < ($1.box.minY, $1.box.minX) }
+        emit(["id": id, "fields": fields.prefix(12).map(\.said), "page": page])
     }
 
     // How a list reads, as a number: the server sends it back to hear of the list once it reads otherwise.
@@ -2597,8 +2715,9 @@ final class Watcher {
         }
     }
 
-    func report(_ window: AXUIElement?, owner: String, kind: String, main: Bool = false) {
+    func report(_ window: AXUIElement?, owner: String, kind: String, main: Bool = false, more: [String: Any] = [:]) {
         var event: [String: Any] = ["event": "window", "app": owner, "kind": kind, "main": main]
+        event.merge(more) { _, new in new }
         if let window {
             let found = contents(of: window)
             event["title"] = title(window)
@@ -2616,16 +2735,27 @@ final class Watcher {
             as? [[String: Any]] ?? []
         var told = Set<String>()
         var visibleAuth = Set<Int>()
+        var visible = Set<Int>()
         for window in list {
             guard let owner = window[kCGWindowOwnerName as String] as? String, Self.dialogOwners.contains(owner),
                   let id = window[kCGWindowNumber as String] as? Int else { continue }
+            visible.insert(id)
             if Self.authDialogOwners.contains(owner) {
                 visibleAuth.insert(id)
             }
             guard seenDialogs.insert(id).inserted, reporting, told.insert(owner).inserted,
                   let pid = window[kCGWindowOwnerPID as String] as? Int else { continue }
             let found: [AXUIElement] = attribute(appElement(pid_t(pid)), kAXWindowsAttribute) ?? []
-            report(found.first, owner: owner, kind: "system dialog")
+            // The agent is told which dialog this is, so that it can ask the user to answer it and hear when it
+            // went, and whether it lies on an agent's desktop, where the user can't see it to answer.
+            var more: [String: Any] = ["dialog": id]
+            if let frame = (window[kCGWindowBounds as String] as? NSDictionary)
+                .flatMap({ CGRect(dictionaryRepresentation: $0) }),
+               AgentDesktop.isOutOfSight(CGPoint(x: frame.midX, y: frame.minY + 10)) {
+                more["outOfSight"] = true
+            }
+            openDialogs[id] = owner
+            report(found.first, owner: owner, kind: "system dialog", more: more)
             if Self.authDialogOwners.contains(owner) {
                 activeAuthDialogs.insert(id)
                 var event: [String: Any] = ["event": "auth_prompt", "active": true, "app": owner]
@@ -2642,6 +2772,20 @@ final class Watcher {
             if activeAuthDialogs.isEmpty {
                 emit(["event": "auth_prompt", "active": false])
             }
+        }
+        // A dialog the agent was told of went: it was answered or closed. One scan that misses it proves nothing,
+        // since a window is off the list for a moment while its Space changes. The report carries no "event", so
+        // that a server from before it existed says nothing of it to its agent.
+        for (id, owner) in openDialogs {
+            if visible.contains(id) {
+                dialogMisses[id] = nil
+                continue
+            }
+            dialogMisses[id, default: 0] += 1
+            guard dialogMisses[id, default: 0] >= 2 else { continue }
+            openDialogs[id] = nil
+            dialogMisses[id] = nil
+            emit(["gone": "dialog", "app": owner, "dialog": id])
         }
     }
 
@@ -3114,13 +3258,61 @@ func chooseMenuItem(at path: String, in element: AXUIElement) -> Never {
     exit(0)
 }
 
+/// The app macOS holds answerable for this process: the one whose name stands in System Settings for what ucu is
+/// granted, such as the terminal or the agent's own app. Empty when it can't be told.
+func hostApp() -> String {
+    typealias Responsible = @convention(c) (pid_t) -> pid_t
+    guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "responsibility_get_pid_responsible_for_pid")
+    else { return "" }
+    let pid = unsafeBitCast(symbol, to: Responsible.self)(getpid())
+    guard pid > 0 else { return "" }
+    if let app = NSRunningApplication(processIdentifier: pid), let name = app.localizedName { return name }
+    // A command-line tool inside an app's bundle is listed under that app; one outside any is listed by its own name.
+    var buffer = [CChar](repeating: 0, count: 4096)
+    guard proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 else { return "" }
+    let parts = String(cString: buffer).split(separator: "/")
+    if let bundle = parts.first(where: { $0.hasSuffix(".app") }) { return String(bundle.dropLast(4)) }
+    return parts.last.map(String.init) ?? ""
+}
+
+/// Whether this process may send Apple Events to an app, asked without bringing up macOS's prompt.
+func automationState(_ bundle: String) -> String {
+    guard !NSRunningApplication.runningApplications(withBundleIdentifier: bundle).isEmpty else {
+        return NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundle) == nil ? "not installed" : "not running"
+    }
+    var target = AEAddressDesc()
+    guard bundle.withCString({ AECreateDesc(typeApplicationBundleID, $0, strlen($0), &target) }) == noErr else {
+        return "unknown"
+    }
+    defer { AEDisposeDesc(&target) }
+    switch AEDeterminePermissionToAutomateTarget(&target, typeWildCard, typeWildCard, false) {
+    case noErr: return "granted"
+    case OSStatus(errAEEventNotPermitted): return "denied"
+    case -1744: return "not asked"  // errAEEventWouldRequireUserConsent
+    case OSStatus(procNotFound): return "not running"
+    default: return "unknown"
+    }
+}
+
+/// What macOS has granted the app that runs ucu, read without asking for anything: no prompt comes up for it.
+func printPermissions() -> Never {
+    let report: [String: Any] = [
+        "host": hostApp(), "accessibility": AXIsProcessTrusted(), "screen_recording": CGPreflightScreenCaptureAccess(),
+        "automation": ["Safari": automationState("com.apple.Safari"),
+                       "Google Chrome": automationState("com.google.Chrome")]]
+    guard let line = try? JSONSerialization.data(withJSONObject: report, options: [.sortedKeys]) else { fail("no report") }
+    print(String(decoding: line, as: UTF8.self))
+    exit(0)
+}
+
 let watcher = Watcher()
 let args = Array(CommandLine.arguments.dropFirst())
 guard let command = args.first else {
     fail("usage: ucu-window list [app] | focus <app> <title> [--unfullscreen] [--activate] | "
-        + "unfullscreen <app> <title> | press <app> <shortcut> | menu <app> <path> | watch")
+        + "unfullscreen <app> <title> | press <app> <shortcut> | menu <app> <path> | permissions | watch")
 }
 if command == "watch" { watcher.run() }
+if command == "permissions" { printPermissions() }
 if command == "list", args.count == 1 {
     requireTrust()
     for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular {

@@ -317,7 +317,17 @@ class SavedAccountTest(unittest.TestCase):
         said, _reply = self.fill(proxy)
         self.assertEqual(said["filled"], ["username", "password"])
         self.cleared(proxy)
-        self.assertEqual(self.lit(proxy), ["Pause a moment", "Sign in to a.test"])
+        self.assertEqual(self.lit(proxy), ["Pause to sign in", "Sign in to a.test"])
+        # One banner that changes what it says: it isn't taken down between the pause and the touch.
+        shown = [event.get("prompt") if event.get("active") else None for event in proxy.passkey_events]
+        self.assertNotIn(None, shown[:shown.index("Sign in to a.test")])
+
+    def test_takes_the_pause_banner_down_where_no_touch_follows_it(self):
+        proxy = self.at_login([ANA, BOB], "waiting")
+        said, _reply = self.fill(proxy)  # two accounts, and the agent named none: it hears their names
+        self.assertEqual((said["filled"], len(said["accounts"])), ([], 2))
+        self.assertEqual(self.lit(proxy), ["Pause to sign in"])
+        self.cleared(proxy)
 
     def test_presses_nothing_while_the_user_is_busy(self):
         proxy = self.at_login([ANA], "busy")

@@ -220,12 +220,14 @@ class WatchTest(unittest.TestCase):
     def test_brings_no_window_to_a_user_who_is_typing(self):
         proxy = WatchingProxy(self)
         (Path(proxy.home.name) / "user-typing").touch()
-        reply = proxy.call("focus_window", app="Calculator", title="Calc", activate=True, ask="Type the code")
+        reply = proxy.call("focus_window", app="Calculator", title="Calc", activate=True, ask="Type the code",
+                           timeout_seconds=0)
         self.assertTrue(reply["result"]["isError"])
         self.assertIn("The user is typing, and Calculator in front would take the keyboard", proxy.text(reply))
         self.assertEqual(proxy.commands("allow") + proxy.commands("ask") + proxy.commands("args"), [])
         (Path(proxy.home.name) / "user-typing").unlink()
-        reply = proxy.call("focus_window", app="Calculator", title="Calc", activate=True, ask="Type the code")
+        reply = proxy.call("focus_window", app="Calculator", title="Calc", activate=True, ask="Type the code",
+                           timeout_seconds=0)
         self.assertFalse(reply["result"]["isError"], proxy.text(reply))
         asked = proxy.commands("quiet")
         self.assertEqual([set(command) for command in asked], [{"quiet", "wait", "id", "at"}] * 2)
@@ -238,12 +240,12 @@ class WatchTest(unittest.TestCase):
             call = getattr(proxy, browser)
             call(op="open", url="https://a.test/sign-in")
             (Path(proxy.home.name) / "user-typing").touch()
-            reply = call(op="show", text="Sign in")
+            reply = call(op="show", text="Sign in", timeout_seconds=0)
             self.assertTrue(reply["isError"], browser)
             self.assertIn("The user is typing", reply["content"][0]["text"])
             self.assertEqual(proxy.browser_calls(browser, shown) + proxy.commands("ask"), [], browser)
             (Path(proxy.home.name) / "user-typing").unlink()
-            self.assertFalse(call(op="show", text="Sign in").get("isError"), browser)
+            self.assertFalse(call(op="show", text="Sign in", timeout_seconds=0).get("isError"), browser)
             self.assertEqual(len(proxy.browser_calls(browser, shown)), 1, browser)
 
     def test_takes_only_the_pointer_for_a_scroll_in_a_window_on_the_agents_desktop(self):
@@ -315,7 +317,7 @@ class WatchTest(unittest.TestCase):
     def test_says_on_the_window_what_the_user_must_do_until_the_agent_goes_on(self):
         proxy = WatchingProxy(self)
         reply = proxy.call("focus_window", app="Calculator", title="Calc", activate=True,
-                           ask="Type the  code\nand press OK")
+                           ask="Type the  code\nand press OK", timeout_seconds=0)
         self.assertIn("The user sees what you ask of them on the window", proxy.text(reply))
         self.assertEqual(proxy.asks(), [("Type the code and press OK", "Calculator")])
         proxy.look("Calculator")
@@ -328,7 +330,8 @@ class WatchTest(unittest.TestCase):
 
     def test_says_it_on_a_window_that_has_a_dialog_over_it(self):
         proxy = WatchingProxy(self)
-        reply = proxy.call("focus_window", app="Under App", title="Connecting", activate=True, ask="Answer it")
+        reply = proxy.call("focus_window", app="Under App", title="Connecting", activate=True, ask="Answer it",
+                           timeout_seconds=0)
         self.assertFalse(reply["result"]["isError"], proxy.text(reply))
         self.assertIn("A sheet of the app's is over that window, and the user sees both.", proxy.text(reply))
         self.assertIn("The user sees what you ask of them on the window", proxy.text(reply))
@@ -336,7 +339,8 @@ class WatchTest(unittest.TestCase):
 
     def test_says_so_when_the_user_ends_up_in_another_window_of_the_app(self):
         proxy = WatchingProxy(self)
-        reply = proxy.call("focus_window", app="Elsewhere App", title="Connecting", activate=True, ask="Answer it")
+        reply = proxy.call("focus_window", app="Elsewhere App", title="Connecting", activate=True, ask="Answer it",
+                           timeout_seconds=0)
         said = proxy.text(reply)
         self.assertFalse(reply["result"]["isError"], said)
         self.assertIn("in another of its windows", said)
@@ -351,7 +355,8 @@ class WatchTest(unittest.TestCase):
 
     def test_leaves_a_window_to_the_user_while_they_do_what_it_asked_there(self):
         proxy = WatchingProxy(self)
-        proxy.call("focus_window", app="Typing App", title="x", activate=True, ask="Type your password")
+        proxy.call("focus_window", app="Typing App", title="x", activate=True, ask="Type your password",
+                   timeout_seconds=0)
         reply = proxy.act({"do": "click", "on": 1}, app="Typing App")
         self.assertIn("The user is doing what you asked of them in Typing App right now", proxy.text(reply))
         self.assertEqual(proxy.batched(), [])
@@ -360,7 +365,7 @@ class WatchTest(unittest.TestCase):
     def test_says_it_on_a_page_the_agent_shows_the_user(self):
         proxy = WatchingProxy(self)
         proxy.safari(op="open", url="https://a.test/sign-in")
-        shown = proxy.safari(op="show", text="Sign in")["content"][0]["text"]
+        shown = proxy.safari(op="show", text="Sign in", timeout_seconds=0)["content"][0]["text"]
         self.assertIn("with a Done button", shown)
         self.assertEqual(proxy.asks(), [("Sign in", "Safari")])
         proxy.safari(op="read", what="text")
@@ -374,7 +379,7 @@ class WatchTest(unittest.TestCase):
             proxy = WatchingProxy(self)
             call = getattr(proxy, browser)
             call(op="open", url="https://a.test/sign-in")
-            call(op="show", text="Sign in")
+            call(op="show", text="Sign in", timeout_seconds=0)
             self.assertEqual(len(proxy.asks()), 1)
             call(op="close")
             self.assertEqual(proxy.asks()[-1][0], "", browser)  # the label goes with the tab

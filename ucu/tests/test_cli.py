@@ -280,5 +280,57 @@ class CliTest(unittest.TestCase):
         self.assertEqual(self.stop_hooks(), [OTHER_HOOK])
 
 
+    def helper_reports(self, **report):
+        """Stand in for ucu-window with one that answers `permissions` with this report, and nothing else."""
+        helper = self.home / ".local/bin/ucu-window"
+        helper.write_text(f"#!{sys.executable}\nimport json, sys\n"
+                          f"print(json.dumps({report!r}) if sys.argv[1:] == ['permissions'] else '')\n")
+        helper.chmod(0o755)
+
+    def test_permissions_lists_what_is_granted_and_what_is_missing(self):
+        self.helper_reports(host="Terminal", accessibility=True, screen_recording=False,
+                            automation={"Safari": "not asked", "Google Chrome": "not installed"})
+        code, output = self.ucu("permissions", "--json")
+        self.assertEqual(code, 1, output)  # something is missing
+        listed = json.loads(output)
+        self.assertEqual(listed["host"], "Terminal")
+        states = {row["key"]: row["state"] for row in listed["permissions"]}
+        self.assertEqual(states, {"accessibility": "granted", "screen_recording": "missing",
+                                  "automation_safari": "unknown", "javascript_safari": "unknown"})
+        rows = {row["key"]: row for row in listed["permissions"]}
+        self.assertIn("turn on Terminal", rows["screen_recording"]["grant"])
+        self.assertIn("choose Allow", rows["automation_safari"]["grant"])  # macOS asks: there is nothing to turn on yet
+        self.assertNotIn("pane", rows["automation_safari"])
+        self.assertTrue(rows["accessibility"]["pane"].endswith("Privacy_Accessibility"))
+
+        code, output = self.ucu("permissions")
+        self.assertEqual(code, 1, output)
+        self.assertIn("✓ Accessibility", output)
+        self.assertIn("✗ Screen Recording", output)
+        self.assertIn("? Safari: Allow JavaScript from Apple Events", output)
+
+    def test_permissions_with_a_helper_that_cannot_say_are_unknown_and_no_failure(self):
+        self.helper_reports()  # an older helper: it prints no report
+        (self.home / ".local/bin/ucu-window").write_text("#!/bin/sh\nexit 0\n")
+        code, output = self.ucu("permissions", "--json")
+        self.assertEqual(code, 0, output)
+        self.assertEqual({row["state"] for row in json.loads(output)["permissions"]}, {"unknown"})
+
+    def test_chrome_setting_is_read_from_its_last_profile(self):
+        self.helper_reports(host="Terminal", accessibility=True, screen_recording=True,
+                            automation={"Safari": "granted", "Google Chrome": "granted"})
+        chrome = self.home / "Library/Application Support/Google/Chrome"
+        (chrome / "Profile 2").mkdir(parents=True)
+        (chrome / "Local State").write_text(json.dumps({"profile": {"last_used": "Profile 2"}}))
+        (chrome / "Profile 2/Preferences").write_text(json.dumps({"browser": {"allow_javascript_apple_events": True}}))
+        code, output = self.ucu("permissions", "--json")
+        self.assertEqual(code, 0, output)
+        states = {row["key"]: row["state"] for row in json.loads(output)["permissions"]}
+        self.assertEqual(states["javascript_chrome"], "granted")
+        (chrome / "Profile 2/Preferences").write_text(json.dumps({"browser": {}}))
+        states = {row["key"]: row["state"] for row in json.loads(self.ucu("permissions", "--json")[1])["permissions"]}
+        self.assertEqual(states["javascript_chrome"], "missing")
+
+
 if __name__ == "__main__":
     unittest.main()

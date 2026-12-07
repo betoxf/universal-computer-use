@@ -20,7 +20,8 @@ import LocalAuthentication
 import QuartzCore
 import Security
 
-let VERSION = "ucu-island 1"
+// 2: a notice for a macOS dialog, in the banner's place. 3: asks which of several, and keeps a site's saved account
+let VERSION = "ucu-island 3"
 let APP_SUPPORT = NSHomeDirectory() + "/Library/Application Support/ucu"
 let SOCKET_PATH = ProcessInfo.processInfo.environment["UCU_ISLAND_SOCKET"] ?? (APP_SUPPORT + "/island.sock")
 let LOCK_PATH = ProcessInfo.processInfo.environment["UCU_ISLAND_LOCK"] ?? (APP_SUPPORT + "/island.lock")
@@ -32,6 +33,7 @@ let KEYCHAIN_SERVICE = ProcessInfo.processInfo.environment["UCU_KEYCHAIN_SERVICE
 let KEYCHAIN_ACCOUNT = "default"
 let SESSIONS_DIR = APP_SUPPORT + "/sessions"
 let IDLE_EXIT_SECONDS: TimeInterval = 300
+let PERMISSIONS_STAY_SECONDS: TimeInterval = 12
 
 func fail(_ message: String, _ code: Int32 = 1) -> Never {
     FileHandle.standardError.write((message + "\n").data(using: .utf8)!)
@@ -138,11 +140,13 @@ struct AuthPref: Codable {
     var provider: String?       // "google" | "apple" | "github" | "microsoft"
     var account: String?        // optional email / profile name to pick automatically
     var updatedAt: Double
+    var kind: String? = nil     // of a "saved_account", the browser's own: "passkey" | "password"
 
     func toDict() -> [String: Any] {
         var d: [String: Any] = ["method": method, "updated_at": updatedAt]
         if let provider, !provider.isEmpty { d["provider"] = provider }
         if let account, !account.isEmpty { d["account"] = account }
+        if let kind, !kind.isEmpty { d["kind"] = kind }
         return d
     }
 }
@@ -510,19 +514,26 @@ final class VaultStore {
         return nil
     }
 
-    func setAuthPref(domain: String, method: String, provider: String? = nil, account: String? = nil) {
+    /// `onlyIf` keeps what the site has: "unset" writes only where it has nothing, "same_method" also over an
+    /// entry of the same method. False when nothing was written.
+    @discardableResult
+    func setAuthPref(domain: String, method: String, provider: String? = nil, account: String? = nil,
+                     kind: String? = nil, onlyIf: String? = nil) -> Bool {
         lock.lock(); defer { lock.unlock() }
         ensureAuthPrefsLoadedLocked()
-        guard let host = normalizeHost(domain) else { return }
+        guard let host = normalizeHost(domain) else { return false }
         let existing = authPrefs[host]
+        if let existing, onlyIf == "unset" || (onlyIf == "same_method" && existing.method != method) { return false }
         let chosenAccount = (account?.isEmpty == false) ? account : existing?.account
         authPrefs[host] = AuthPref(
             method: method,
             provider: (provider?.isEmpty == false) ? provider?.lowercased() : nil,
             account: chosenAccount,
-            updatedAt: Date().timeIntervalSince1970
+            updatedAt: Date().timeIntervalSince1970,
+            kind: (kind?.isEmpty == false) ? kind : nil
         )
         persistAuthPrefsLocked()
+        return true
     }
 
     // Learned account profiles (most-used accounts & which sites/purposes they belong to).
@@ -1283,8 +1294,133 @@ struct AgentIdentity {
     }
 }
 
-// Retina-crisp vector harness brand mark drawn directly with CoreGraphics (zero image asset dependencies).
+/// The outline of a vendor's own mark: the `d` of an SVG path and the box it is drawn in. They are the outlines
+/// Usagebar shows, filled in one color with no tile behind them.
+struct MarkOutline {
+    let box: CGRect
+    let path: CGPath
+
+    init(box: CGRect, d: String) {
+        self.box = box
+        self.path = MarkOutline.parse(d)
+    }
+
+    static let claudeSpark = MarkOutline(
+        box: CGRect(x: 0, y: 0, width: 100, height: 101),
+        d: "m19.6 66.5 19.7-11 .3-1-.3-.5h-1l-3.3-.2-11.2-.3L14 53l-9.5-.5-2.4-.5L0 49" +
+        "l.2-1.5 2-1.3 2.9.2 6.3.5 9.5.6 6.9.4L38 49.1h1.6l.2-.7-.5-.4-.4-.4L29 41" +
+        "l-10.6-7-5.6-4.1-3-2-1.5-2-.6-4.2 2.7-3 3.7.3.9.2 3.7 2.9 8 6.1L37 36l1.5 1.2.6-.4.1-.3-.7-1.1" +
+        "L33 25l-6-10.4-2.7-4.3-.7-2.6c-.3-1-.4-2-.4-3l3-4.2L28 0l4.2.6L33.8 2l2.6 6 4.1 9.3L47 29.9" +
+        "l2 3.8 1 3.4.3 1h.7v-.5l.5-7.2 1-8.7 1-11.2.3-3.2 1.6-3.8 3-2L61 2.6l2 2.9-.3 1.8-1.1 7.7" +
+        "L59 27.1l-1.5 8.2h.9l1-1.1 4.1-5.4 6.9-8.6 3-3.5L77 13l2.3-1.8h4.3" +
+        "l3.1 4.7-1.4 4.9-4.4 5.6-3.7 4.7-5.3 7.1-3.2 5.7.3.4h.7" +
+        "l12-2.6 6.4-1.1 7.6-1.3 3.5 1.6.4 1.6-1.4 3.4-8.2 2-9.6 2-14.3 3.4-.2.1.2.3 6.4.6 2.8.2h6.8" +
+        "l12.6 1 3.3 2 1.9 2.7-.3 2-5.1 2.6-6.8-1.6-16-3.8-5.4-1.3h-.8v.4l4.6 4.5 8.3 7.5L89 80.1" +
+        "l.5 2.4-1.3 2-1.4-.2-9.2-7-3.6-3-8-6.8h-.5v.7" +
+        "l1.8 2.7 9.8 14.7.5 4.5-.7 1.4-2.6 1-2.7-.6-5.8-8-6-9-4.7-8.2-.5.4-2.9 30.2-1.3 1.5-3 1.2-2.5-2-1.4-3 1.4-6.2 1.6-8 1.3-6.4 1.2-7.9.7-2.6" +
+        "v-.2H49L43 72l-9 12.3-7.2 7.6-1.7.7-3-1.5.3-2.8L24 86l10-12.8 6-7.9 4-4.6-.1-.5h-.3L17.2 77.4" +
+        "l-4.7.6-2-2 .2-3 1-1 8-5.5Z")
+    static let codexGlyph = MarkOutline(
+        box: CGRect(x: 181, y: 93, width: 356, height: 356),
+        d: "M335.388 93.5425C360.306 93.5427 382.865 103.64 399.199 119.964" +
+        "C406.656 117.97 414.493 116.906 422.579 116.906C472.432 116.906 512.846 157.32 512.846 207.172" +
+        "C512.846 215.258 511.781 223.096 509.787 230.553C526.112 246.887 536.209 269.446 536.209 294.364" +
+        "C536.209 336.131 507.841 371.272 469.322 381.573C459.021 420.091 423.881 448.458 382.114 448.458" +
+        "C357.197 448.458 334.636 438.362 318.302 422.038C310.846 424.032 303.008 425.097 294.923 425.097" +
+        "C245.07 425.097 204.656 384.682 204.656 334.83C204.656 326.744 205.719 318.905 207.714 311.448" +
+        "C191.389 295.114 181.293 272.555 181.293 247.638C181.293 205.871 209.66 170.73 248.179 160.429" +
+        "C258.48 121.91 293.621 93.5425 335.388 93.5425ZM289.933 215.379" +
+        "C286.192 208.618 277.676 206.17 270.915 209.911C264.153 213.652 261.705 222.167 265.446 228.928" +
+        "L290.102 273.486L265.58 315.843C261.708 322.531 263.991 331.091 270.678 334.963" +
+        "C277.366 338.835 285.928 336.553 289.8 329.865L316.68 283.433L316.995 282.869" +
+        "C320.04 277.186 320.107 270.367 317.172 264.626L316.868 264.056L289.933 215.379ZM371.177 307.745" +
+        "C363.45 307.745 357.185 314.01 357.185 321.738C357.185 329.466 363.45 335.731 371.177 335.731" +
+        "H437.862C445.59 335.731 451.855 329.465 451.855 321.738" +
+        "C451.855 314.01 445.59 307.745 437.862 307.745H371.177Z")
+
+    /// Reads the move, line, curve and close commands of an SVG path, absolute or relative. An outline that uses
+    /// another command is drawn up to it.
+    static func parse(_ d: String) -> CGPath {
+        var commands: [(Character, [CGFloat])] = []
+        var digits = ""
+        func flush() {
+            if let value = Double(digits), !commands.isEmpty { commands[commands.count - 1].1.append(CGFloat(value)) }
+            digits = ""
+        }
+        for character in d {
+            if character.isLetter {
+                flush()
+                commands.append((character, []))
+            } else if character == "-" || character == "+" {
+                flush()
+                digits.append(character)
+            } else if character == "." {
+                if digits.contains(".") { flush() }
+                digits.append(character)
+            } else if character.isNumber {
+                digits.append(character)
+            } else {
+                flush()
+            }
+        }
+        flush()
+
+        let path = CGMutablePath()
+        var at = CGPoint.zero, start = CGPoint.zero
+        for (command, values) in commands {
+            let relative = command.isLowercase
+            func point(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+                relative ? CGPoint(x: at.x + x, y: at.y + y) : CGPoint(x: x, y: y)
+            }
+            switch Character(command.lowercased()) {
+            case "m":
+                for index in stride(from: 0, to: values.count - 1, by: 2) {
+                    at = point(values[index], values[index + 1])
+                    if index == 0 {
+                        path.move(to: at)
+                        start = at
+                    } else {
+                        path.addLine(to: at)
+                    }
+                }
+            case "l":
+                for index in stride(from: 0, to: values.count - 1, by: 2) {
+                    at = point(values[index], values[index + 1])
+                    path.addLine(to: at)
+                }
+            case "h":
+                for value in values {
+                    at = CGPoint(x: relative ? at.x + value : value, y: at.y)
+                    path.addLine(to: at)
+                }
+            case "v":
+                for value in values {
+                    at = CGPoint(x: at.x, y: relative ? at.y + value : value)
+                    path.addLine(to: at)
+                }
+            case "c":
+                for index in stride(from: 0, to: values.count - 5, by: 6) {
+                    let first = point(values[index], values[index + 1])
+                    let second = point(values[index + 2], values[index + 3])
+                    let end = point(values[index + 4], values[index + 5])
+                    path.addCurve(to: end, control1: first, control2: second)
+                    at = end
+                }
+            case "z":
+                path.closeSubpath()
+                at = start
+            default:
+                return path
+            }
+        }
+        return path
+    }
+}
+
+// The mark of each agent's harness, drawn as vectors so it stays crisp at any size and needs no image file. Each is
+// one bare mark in its vendor's color on the black of the notch, as Usagebar shows them.
 final class HarnessLogoView: NSView {
+    static let known = ["claude", "cursor", "codex", "opencode", "windsurf", "generic"]
     let harnessId: String
     let tint: NSColor
 
@@ -1297,123 +1433,94 @@ final class HarnessLogoView: NSView {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) not implemented") }
 
+    /// Fill a vendor's outline as large as fits in `rect`. An SVG's y runs down, and this view's up.
+    private func fillOutline(_ ctx: CGContext, _ outline: MarkOutline, _ color: NSColor, in rect: CGRect) {
+        let scale = min(rect.width / outline.box.width, rect.height / outline.box.height)
+        var place = CGAffineTransform(translationX: rect.midX, y: rect.midY)
+            .scaledBy(x: scale, y: -scale)
+            .translatedBy(x: -outline.box.midX, y: -outline.box.midY)
+        guard let placed = outline.path.copy(using: &place) else { return }
+        ctx.addPath(placed)
+        ctx.setFillColor(color.cgColor)
+        ctx.fillPath(using: .evenOdd)
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
         ctx.setAllowsAntialiasing(true)
         ctx.setShouldAntialias(true)
-        let rect = bounds.insetBy(dx: 0.5, dy: 0.5)
-        let r = rect.width * 0.28
-        let bgPath = CGPath(roundedRect: rect, cornerWidth: r, cornerHeight: r, transform: nil)
+        let w = bounds.width
+        let center = CGPoint(x: bounds.midX, y: bounds.midY)
+        func at(_ degrees: CGFloat, _ distance: CGFloat) -> CGPoint {
+            let a = degrees * .pi / 180
+            return CGPoint(x: center.x + cos(a) * distance, y: center.y + sin(a) * distance)
+        }
+        func fill(_ color: NSColor, _ points: [CGPoint]) {
+            ctx.setFillColor(color.cgColor)
+            ctx.beginPath()
+            ctx.addLines(between: points)
+            ctx.closePath()
+            ctx.fillPath()
+        }
 
         switch harnessId {
         case "claude":
-            ctx.setFillColor(NSColor(srgbRed: 0.20, green: 0.11, blue: 0.08, alpha: 1).cgColor)
-            ctx.addPath(bgPath); ctx.fillPath()
-            ctx.setStrokeColor(NSColor(srgbRed: 0.88, green: 0.49, blue: 0.35, alpha: 0.45).cgColor)
-            ctx.setLineWidth(0.9); ctx.addPath(bgPath); ctx.strokePath()
-            // Claude 10-ray starburst sparkle
-            let cx = rect.midX, cy = rect.midY, outer = rect.width * 0.34, inner = rect.width * 0.10
-            ctx.setStrokeColor(NSColor(srgbRed: 0.92, green: 0.53, blue: 0.38, alpha: 1).cgColor)
-            ctx.setLineCap(.round)
-            ctx.setLineWidth(max(1.25, rect.width * 0.085))
-            for i in 0..<10 {
-                let angle = CGFloat(i) * (.pi * 2.0 / 10.0) + 0.15
-                let len = (i % 2 == 0) ? outer : outer * 0.80
-                ctx.move(to: CGPoint(x: cx + cos(angle) * inner * 0.4, y: cy + sin(angle) * inner * 0.4))
-                ctx.addLine(to: CGPoint(x: cx + cos(angle) * len, y: cy + sin(angle) * len))
-            }
-            ctx.strokePath()
-
-        case "cursor":
-            ctx.setFillColor(NSColor(srgbRed: 0.12, green: 0.12, blue: 0.14, alpha: 1).cgColor)
-            ctx.addPath(bgPath); ctx.fillPath()
-            ctx.setStrokeColor(NSColor(white: 1.0, alpha: 0.24).cgColor)
-            ctx.setLineWidth(0.9); ctx.addPath(bgPath); ctx.strokePath()
-            // Isometric 3D Cursor prism
-            let cx = rect.midX, cy = rect.midY, rad = rect.width * 0.34
-            func pt(_ deg: CGFloat) -> CGPoint {
-                let a = deg * .pi / 180.0
-                return CGPoint(x: cx + cos(a) * rad, y: cy + sin(a) * rad)
-            }
-            let top = pt(90), tr = pt(30), br = pt(-30), bot = pt(-90), bl = pt(-150), tl = pt(150), center = CGPoint(x: cx, y: cy)
-            // Left shaded facet
-            ctx.setFillColor(NSColor(white: 0.62, alpha: 1).cgColor)
-            ctx.beginPath(); ctx.move(to: center); ctx.addLine(to: tl); ctx.addLine(to: bl); ctx.addLine(to: bot); ctx.closePath(); ctx.fillPath()
-            // Right deeper facet
-            ctx.setFillColor(NSColor(white: 0.38, alpha: 1).cgColor)
-            ctx.beginPath(); ctx.move(to: center); ctx.addLine(to: bot); ctx.addLine(to: br); ctx.addLine(to: tr); ctx.closePath(); ctx.fillPath()
-            // Lit top facet + bright pointer sheen
-            ctx.setFillColor(NSColor.white.cgColor)
-            ctx.beginPath(); ctx.move(to: center); ctx.addLine(to: tr); ctx.addLine(to: top); ctx.addLine(to: tl); ctx.closePath(); ctx.fillPath()
+            // Claude's spark, in Claude's orange.
+            fillOutline(ctx, .claudeSpark, NSColor(srgbRed: 0.851, green: 0.467, blue: 0.341, alpha: 1), in: bounds)
 
         case "codex":
-            ctx.setFillColor(NSColor(srgbRed: 0.06, green: 0.17, blue: 0.14, alpha: 1).cgColor)
-            ctx.addPath(bgPath); ctx.fillPath()
-            ctx.setStrokeColor(NSColor(srgbRed: 0.18, green: 0.83, blue: 0.66, alpha: 0.45).cgColor)
-            ctx.setLineWidth(0.9); ctx.addPath(bgPath); ctx.strokePath()
-            // 6-petal OpenAI / Codex geometric bloom
-            let cx = rect.midX, cy = rect.midY, ring = rect.width * 0.16, pr = rect.width * 0.16
-            ctx.setStrokeColor(NSColor(srgbRed: 0.30, green: 0.90, blue: 0.72, alpha: 1).cgColor)
-            ctx.setLineWidth(max(1.1, rect.width * 0.075))
-            for i in 0..<6 {
-                let a = CGFloat(i) * (.pi / 3.0)
-                let px = cx + cos(a) * ring, py = cy + sin(a) * ring
-                ctx.addEllipse(in: CGRect(x: px - pr, y: py - pr, width: pr * 2, height: pr * 2))
-            }
-            ctx.strokePath()
+            // Codex's glyph, a cloud with a prompt cut out of it, in white.
+            fillOutline(ctx, .codexGlyph, NSColor(white: 0.98, alpha: 1), in: bounds)
+
+        case "cursor":
+            // A cube seen from a corner, in greys, with one white face shaped like the head of an arrow.
+            let r = w * 0.50
+            let top = at(90, r), topRight = at(30, r), bottomRight = at(-30, r)
+            let bottom = at(-90, r), bottomLeft = at(-150, r), topLeft = at(150, r)
+            fill(NSColor(white: 0.40, alpha: 1), [top, topRight, topLeft])
+            fill(NSColor(white: 0.54, alpha: 1), [topLeft, center, bottom, bottomLeft])
+            fill(NSColor(white: 0.30, alpha: 1), [topRight, bottomRight, bottom])
+            fill(NSColor(white: 0.80, alpha: 1), [topRight, bottom, center])
+            fill(NSColor(white: 0.99, alpha: 1), [topLeft, topRight, center])
 
         case "opencode":
-            ctx.setFillColor(NSColor(srgbRed: 0.11, green: 0.13, blue: 0.17, alpha: 1).cgColor)
-            ctx.addPath(bgPath); ctx.fillPath()
-            ctx.setStrokeColor(NSColor(white: 1.0, alpha: 0.24).cgColor)
-            ctx.setLineWidth(0.9); ctx.addPath(bgPath); ctx.strokePath()
-            // Geometric `>_` terminal mark
-            let w = rect.width, h = rect.height
-            ctx.setStrokeColor(NSColor(srgbRed: 0.52, green: 0.88, blue: 0.98, alpha: 1).cgColor)
-            ctx.setLineWidth(max(1.3, w * 0.095))
-            ctx.setLineCap(.round); ctx.setLineJoin(.round)
-            ctx.move(to: CGPoint(x: rect.minX + w * 0.24, y: rect.minY + h * 0.66))
-            ctx.addLine(to: CGPoint(x: rect.minX + w * 0.46, y: rect.minY + h * 0.50))
-            ctx.addLine(to: CGPoint(x: rect.minX + w * 0.24, y: rect.minY + h * 0.34))
-            ctx.move(to: CGPoint(x: rect.minX + w * 0.52, y: rect.minY + h * 0.34))
-            ctx.addLine(to: CGPoint(x: rect.minX + w * 0.76, y: rect.minY + h * 0.34))
-            ctx.strokePath()
+            // The "o" of its block letters: a squared ring, its lower half filled in.
+            let outer = CGRect(x: center.x - w * 0.34, y: center.y - w * 0.46, width: w * 0.68, height: w * 0.92)
+            let inner = outer.insetBy(dx: w * 0.16, dy: w * 0.16)
+            ctx.setFillColor(NSColor(white: 0.42, alpha: 1).cgColor)
+            ctx.fill(CGRect(x: inner.minX, y: inner.minY, width: inner.width, height: inner.height * 0.55))
+            ctx.addRect(outer)
+            ctx.addRect(inner)
+            ctx.setFillColor(NSColor(white: 0.96, alpha: 1).cgColor)
+            ctx.fillPath(using: .evenOdd)
 
         case "windsurf":
-            ctx.setFillColor(NSColor(srgbRed: 0.05, green: 0.17, blue: 0.19, alpha: 1).cgColor)
-            ctx.addPath(bgPath); ctx.fillPath()
-            ctx.setStrokeColor(NSColor(srgbRed: 0.13, green: 0.83, blue: 0.78, alpha: 0.45).cgColor)
-            ctx.setLineWidth(0.9); ctx.addPath(bgPath); ctx.strokePath()
-            let w = rect.width, h = rect.height
-            ctx.setStrokeColor(NSColor(srgbRed: 0.16, green: 0.86, blue: 0.82, alpha: 1).cgColor)
-            ctx.setLineWidth(max(1.4, w * 0.10))
-            ctx.setLineCap(.round)
-            for offset in [0.0, 0.20] as [CGFloat] {
-                ctx.move(to: CGPoint(x: rect.minX + w * 0.22, y: rect.minY + h * (0.36 + offset)))
-                ctx.addCurve(
-                    to: CGPoint(x: rect.minX + w * 0.78, y: rect.minY + h * (0.48 + offset)),
-                    control1: CGPoint(x: rect.minX + w * 0.42, y: rect.minY + h * (0.64 + offset)),
-                    control2: CGPoint(x: rect.minX + w * 0.58, y: rect.minY + h * (0.24 + offset))
-                )
-            }
+            // Three leaning strokes that rise to the right, like a sail's seams.
+            ctx.setStrokeColor(NSColor(srgbRed: 0.35, green: 0.92, blue: 0.84, alpha: 1).cgColor)
+            ctx.setLineWidth(w * 0.14)
+            ctx.setLineCap(.butt)
+            ctx.setLineJoin(.miter)
+            let left = bounds.minX + w * 0.03, low = bounds.minY + w * 0.22, high = bounds.minY + w * 0.78
+            ctx.move(to: CGPoint(x: left, y: high))
+            ctx.addLine(to: CGPoint(x: left + w * 0.18, y: high))
+            ctx.addLine(to: CGPoint(x: left + w * 0.37, y: low))
+            ctx.addLine(to: CGPoint(x: left + w * 0.55, y: high))
+            ctx.addLine(to: CGPoint(x: left + w * 0.74, y: low))
+            ctx.addLine(to: CGPoint(x: left + w * 0.92, y: high))
             ctx.strokePath()
 
         default:
-            ctx.setFillColor(tint.withAlphaComponent(0.22).cgColor)
-            ctx.addPath(bgPath); ctx.fillPath()
-            ctx.setStrokeColor(tint.withAlphaComponent(0.55).cgColor)
-            ctx.setLineWidth(0.9); ctx.addPath(bgPath); ctx.strokePath()
-            if let sym = NSImage(systemSymbolName: "sparkles", accessibilityDescription: "Agent") {
-                let color = self.tint
-                let tinted = NSImage(size: NSSize(width: rect.width * 0.62, height: rect.height * 0.62), flipped: false) { dst in
-                    sym.draw(in: dst)
-                    color.set()
-                    dst.fill(using: .sourceAtop)
-                    return true
-                }
-                let s = rect.width * 0.62
-                tinted.draw(in: NSRect(x: rect.midX - s / 2, y: rect.midY - s / 2, width: s, height: s))
+            // A harness with no mark of its own: a spark of four points in the chat's own color.
+            ctx.setFillColor(tint.cgColor)
+            let long = w * 0.50, waist = w * 0.12
+            ctx.beginPath()
+            ctx.move(to: at(90, long))
+            for quarter in 0..<4 {
+                let turn = CGFloat(quarter) * 90
+                ctx.addQuadCurve(to: at(turn + 180, long), control: at(turn + 135, waist * 1.42))
             }
+            ctx.closePath()
+            ctx.fillPath()
         }
     }
 }
@@ -1645,7 +1752,21 @@ enum IslandDecision {
     case show
     case filled(username: String, secret: String, remember: Bool)
     case chooseAuth(method: String, provider: String?, remember: Bool)
+    case chose(index: Int)
     case timeout
+}
+
+// One of the things the user is asked to choose between: an account, by its name and what it is.
+struct ChoiceOption {
+    let label: String
+    let detail: String
+    let icon: String
+
+    init(_ dict: [String: Any]) {
+        label = dict["label"] as? String ?? ""
+        detail = dict["detail"] as? String ?? ""
+        icon = dict["icon"] as? String ?? "person.crop.circle"
+    }
 }
 
 final class InteractiveRequest {
@@ -1656,6 +1777,7 @@ final class InteractiveRequest {
         case credential(kind: String, title: String, subtitle: String, badge: String, usernameHint: String,
                         canShow: Bool, defaultRemember: Bool, rememberLabel: String,
                         availableOAuth: [String], hasPasskey: Bool)
+        case choose(title: String, badge: String, note: String, options: [ChoiceOption])
     }
     let id = UUID()
     let identity: AgentIdentity
@@ -1676,6 +1798,46 @@ final class InteractiveRequest {
     }
 }
 
+// One thing ucu's tools need from macOS or a browser, as a chat's server read it: the notch app reads none itself.
+struct PermissionRow {
+    let key: String
+    let name: String
+    let state: String  // granted, missing or unknown
+    let purpose: String
+    let grant: String
+    let pane: String?  // the pane of System Settings that grants it, where there is one
+
+    init(_ told: [String: Any]) {
+        key = told["key"] as? String ?? ""
+        name = told["name"] as? String ?? ""
+        state = told["state"] as? String ?? "unknown"
+        purpose = told["for"] as? String ?? ""
+        grant = told["grant"] as? String ?? ""
+        pane = told["pane"] as? String
+    }
+}
+
+// The list a chat shows when it starts and something is missing. It only says and points: it grants nothing, asks
+// macOS for nothing, and a press on a row opens the pane where the user grants it themselves.
+struct PermissionCard {
+    let sessionId: String
+    let identity: AgentIdentity
+    let host: String
+    let rows: [PermissionRow]
+
+    var missing: Int { rows.filter { $0.state == "missing" }.count }
+
+    /// The line under the rows. While Screen Recording is missing it says what to answer macOS, which offers to
+    /// quit the app once it is turned on: ucu needs no restart, and quitting the app ends the chat that asked.
+    var footnote: String {
+        let owner = host.isEmpty ? "the app that runs your agent" : host
+        if rows.contains(where: { $0.key == "screen_recording" && $0.state == "missing" }) {
+            return "If macOS offers to quit \(owner), choose Later: quitting ends your chat."
+        }
+        return "These belong to \(owner). You grant them: ucu asks for nothing."
+    }
+}
+
 // What the Touch ID banner says of the sheet it stands for.
 enum TouchPhase: String {
     case waiting  // the user's hands are busy: the finger isn't read
@@ -1689,6 +1851,10 @@ struct PasskeyBanner {
     var prompt: String
     let detail: String
     var phase: TouchPhase = .ready
+    // What the banner is for: a touch of the sensor, or ("dialog") a dialog of macOS's that only the user can
+    // answer, which `label` names. That one shows no Touch ID mark and stays until its chat says the dialog went.
+    var mark = "touch"
+    var label = ""
 }
 
 // The Touch ID mark at the left of the banner, and what it does in each phase: it breathes while it waits, sends
@@ -1861,6 +2027,11 @@ struct ActiveAgent {
 
 // Where a browser page of a chat's is, as its server says with the agent's state. `pictured` is nil when the server
 // says nothing of it: an older server, or a step in another app.
+/// Why a try gave no picture of an agent's window: none was found to take one of, or macOS gave none of it.
+enum PreviewMiss: String {
+    case noWindow, refused
+}
+
 struct PageHint {
     var pictured: Bool? = nil
     var note: String? = nil
@@ -2016,6 +2187,9 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
     private var shownScene: String?  // what the island shows, where drawing it again would only replay its entrance
     private var lastWiggle = [String: Date]()
     private var toastTimer: Timer?
+    private var permissionCard: PermissionCard?
+    private var permissionTimer: Timer?
+    private var permissionsClosed: [String] = []
     private var hotkeyMonitor: Any?
     private var previousApp: NSRunningApplication?
 
@@ -2036,7 +2210,7 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
     private var menuInstalled = false
 
     // Active agents using the computer (piled cursors on the left side of the notch + hover live preview)
-    private var activeAgents: [ActiveAgent] = []
+    private(set) var activeAgents: [ActiveAgent] = []
     private var hoveredAgentId: String?
     private var cursorHitZones: [(String, CGRect)] = []
     private var hoverExitTimer: Timer?
@@ -2045,13 +2219,30 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
     private var globalMouseMonitor: Any?
     private var lastScrollCycle = Date.distantPast
     private var previewImages: [String: NSImage] = [:]
+    private var previewMisses: [String: PreviewMiss] = [:]  // why the last try gave no picture of an agent's window
     private var lastCaptureAt: [String: Date] = [:]
     private var capturingSessions = Set<String>()
     private weak var livePreviewImageView: NSImageView?
+    private weak var hoverActionLabel: NSTextField?
+    private weak var hoverCursorView: NSView?
+    private weak var hoverReasonLabel: NSTextField?
+    private var hoverBoxSize = CGSize.zero
+    var offscreen = false           // a self-test draws the island without putting it on a screen
+    private(set) var hoverDraws = 0  // times the hover preview was drawn whole
+    var hoverActionText: String? { hoverActionLabel?.stringValue }
+    var hoverKeepsPicture: Bool { livePreviewImageView != nil }
+    var hoverShowsPicture: Bool { livePreviewImageView?.image != nil }
+    var hoverReasonText: String? { hoverReasonLabel?.stringValue }
+    private(set) var captureRequests = 0  // times a picture of an agent's window was asked for
+    private(set) var hoverRefreshSession: String?  // the agent whose window is pictured again while it is hovered
+    var hoveredSession: String? { hoveredAgentId }
+    var bannerMark: String? { passkey?.mark }
     private var toastActive = false
     private let captureQueue = DispatchQueue(label: "ucu.island.preview", qos: .userInitiated)
 
-    var isBusy: Bool { active != nil || passkey != nil || !queue.isEmpty || !activeAgents.isEmpty }
+    var isBusy: Bool {
+        active != nil || passkey != nil || !queue.isEmpty || !activeAgents.isEmpty || permissionCard != nil
+    }
 
     // Standard Edit menu so Cmd+V and macOS Passwords AutoFill work cleanly inside our borderless panel.
     private func installEditMenuIfNeeded() {
@@ -2136,8 +2327,11 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
     }
 
     func setPasskey(active isActive: Bool, identity: AgentIdentity, prompt: String?, detail: String?,
-                    timeout: TimeInterval, phase: TouchPhase = .ready) {
+                    timeout: TimeInterval, phase: TouchPhase = .ready, mark: String = "touch", label: String = "") {
         guard isActive else {
+            // A banner goes only for what lit it: a dialog that went leaves a touch that is being asked for, and
+            // a sheet that closed leaves the notice of a dialog.
+            if let lit = passkey, lit.mark != mark { return }
             if passkeyFinishing { return }  // it goes by itself once it has said that it is done
             passkeyTimer?.invalidate()
             passkeyTimer = nil
@@ -2145,15 +2339,18 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
             if active == nil { showIdleState() }
             return
         }
+        if mark == "dialog", let lit = passkey, lit.mark != mark { return }  // a touch that is asked for stays
         passkeyTimer?.invalidate()
         passkeyFinishing = false
         if phase == .done { return finishPasskey(identity: identity) }
-        let banner = PasskeyBanner(identity: identity,
-                                   prompt: prompt?.isEmpty == false ? prompt! : "Please touch the key",
-                                   detail: detail ?? "", phase: phase)
-        let shown = passkey != nil
+        let asked = mark == "dialog" ? "Needs your answer" : "Please touch the key"
+        let banner = PasskeyBanner(identity: identity, prompt: prompt?.isEmpty == false ? prompt! : asked,
+                                   detail: detail ?? "", phase: phase, mark: mark, label: label)
+        let shown = passkey != nil && passkey?.mark == mark
         passkey = banner
-        passkeyTimer = Timer.scheduledTimer(withTimeInterval: max(5, min(timeout, 120)), repeats: false) { [weak self] _ in
+        // A dialog can wait for its answer longer than a sheet waits for a touch.
+        let longest: TimeInterval = mark == "dialog" ? 600 : 120
+        passkeyTimer = Timer.scheduledTimer(withTimeInterval: max(5, min(timeout, longest)), repeats: false) { [weak self] _ in
             self?.setPasskey(active: false, identity: identity, prompt: nil, detail: nil, timeout: 0)
         }
         guard active == nil else { return }
@@ -2224,10 +2421,12 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
             activeAgents.removeAll { $0.sessionId == sessionId }
             lastWiggle[sessionId] = nil
             previewImages.removeValue(forKey: sessionId)
+            previewMisses.removeValue(forKey: sessionId)
             lastCaptureAt.removeValue(forKey: sessionId)
             if hoveredAgentId == sessionId {
+                // The preview goes on to another agent, and so does the picturing: it went on for the one that left.
                 hoveredAgentId = activeAgents.first?.sessionId
-                if hoveredAgentId == nil { stopHoverRefresh() }
+                if let next = hoveredAgentId { startHoverRefresh(for: next) } else { stopHoverRefresh() }
             }
         } else if let idx = activeAgents.firstIndex(where: { $0.sessionId == sessionId }) {
             let pictured = activeAgents[idx].pictureTarget
@@ -2242,7 +2441,13 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
             if let cgWindowId, cgWindowId != 0 { activeAgents[idx].cgWindowId = cgWindowId }
             activeAgents[idx].take(page, namesApp: namesApp)
             // The picture kept is of the window the agent was in: it isn't shown for another, or for none.
-            if activeAgents[idx].pictureTarget != pictured { previewImages.removeValue(forKey: sessionId) }
+            // While its preview is open it is asked for again at once: the last try was for the window before.
+            // An agent nobody looks at is pictured no more often than before.
+            if activeAgents[idx].pictureTarget != pictured {
+                previewImages.removeValue(forKey: sessionId)
+                previewMisses.removeValue(forKey: sessionId)
+                if hoveredAgentId == sessionId { lastCaptureAt.removeValue(forKey: sessionId) }
+            }
             if let action, !action.isEmpty, action != activeAgents[idx].action {
                 activeAgents[idx].action = action
                 moved = true
@@ -2441,6 +2646,10 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
 
     private func showIdleState() {
         guard active == nil, passkey == nil else { return }
+        if let permissionCard {
+            renderPermissions(permissionCard)
+            return
+        }
         if let hid = hoveredAgentId, let agent = activeAgents.first(where: { $0.sessionId == hid }) {
             renderAgentHover(agent)
             return
@@ -2453,8 +2662,8 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
         }
     }
 
-    private func hoverAgent(_ sessionId: String) {
-        guard active == nil, passkey == nil else { return }
+    func hoverAgent(_ sessionId: String) {
+        guard active == nil, passkey == nil, permissionCard == nil else { return }
         cancelHoverExit()
         let changed = (hoveredAgentId != sessionId)
         hoveredAgentId = sessionId
@@ -2512,51 +2721,115 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
     private func scheduleHoverExit() {
         guard hoveredAgentId != nil else { return }
         hoverExitTimer?.invalidate()
-        hoverExitTimer = Timer.scheduledTimer(withTimeInterval: 0.18, repeats: false) { [weak self] _ in
+        let timer = Timer(timeInterval: 0.18, repeats: false) { [weak self] _ in
             guard let self else { return }
+            self.hoverExitTimer = nil
+            if self.pointerIsOverIsland() { return }
             self.hoveredAgentId = nil
             self.stopHoverRefresh()
             if self.active == nil && self.passkey == nil && !self.toastActive {
                 self.showIdleState()
             }
         }
+        RunLoop.main.add(timer, forMode: .common)
+        hoverExitTimer = timer
     }
 
     private func startHoverRefresh(for sessionId: String) {
         stopHoverRefresh()
+        hoverRefreshSession = sessionId
         requestCapture(for: sessionId)
-        hoverRefreshTimer = Timer.scheduledTimer(withTimeInterval: 0.45, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 0.45, repeats: true) { [weak self] _ in
             guard let self, self.hoveredAgentId == sessionId else { return }
+            // The island is drawn again and changes its size under a pointer that doesn't move, and no event says
+            // whether the pointer is still over it: where the pointer is says so.
+            if !self.offscreen, !self.pointerIsOverIsland() {
+                self.scheduleHoverExit()
+                return
+            }
             self.requestCapture(for: sessionId)
         }
+        RunLoop.main.add(timer, forMode: .common)
+        hoverRefreshTimer = timer
     }
 
+    // The view the picture is shown in goes with the preview it is part of, and not here: dropped here, as it was,
+    // a new picture reached the preview only when the whole preview was drawn anew.
     private func stopHoverRefresh() {
         hoverRefreshTimer?.invalidate()
         hoverRefreshTimer = nil
-        livePreviewImageView = nil
+        hoverRefreshSession = nil
+    }
+
+    /// Whether the pointer is over the island or just beside it.
+    private func pointerIsOverIsland(pad: CGFloat = 10) -> Bool {
+        guard let panel, panel.isVisible, let backdrop else { return false }
+        let island = backdrop.islandRect
+        let onScreen = NSRect(x: panel.frame.minX + island.minX, y: panel.frame.minY + island.minY,
+                              width: island.width, height: island.height)
+        return onScreen.insetBy(dx: -pad, dy: -pad).contains(NSEvent.mouseLocation)
     }
 
     private func requestCapture(for sessionId: String) {
         guard !capturingSessions.contains(sessionId),
               let agent = activeAgents.first(where: { $0.sessionId == sessionId }) else { return }
-        capturingSessions.insert(sessionId)
+        captureRequests += 1
         lastCaptureAt[sessionId] = Date()
+        if offscreen { return }  // a self-test says what a try gave, with `tookPicture`
+        capturingSessions.insert(sessionId)
         captureQueue.async { [weak self] in
-            let img = Self.captureWindowThumbnail(for: agent)
+            let (img, miss) = Self.captureWindowThumbnail(for: agent)
             DispatchQueue.main.async {
-                guard let self else { return }
-                self.capturingSessions.remove(sessionId)
-                // The agent may have moved on meanwhile: a picture of where it was isn't shown as where it is.
-                guard let img, let now = self.activeAgents.first(where: { $0.sessionId == sessionId }),
-                      now.pictureTarget == agent.pictureTarget else { return }
-                let first = self.previewImages[sessionId] == nil
-                self.previewImages[sessionId] = img
-                if self.hoveredAgentId == sessionId {
-                    // A box drawn without a picture holds the page's name in its place: it is drawn anew with it.
-                    if first { self.renderAgentHover(now) } else { self.livePreviewImageView?.image = img }
-                }
+                self?.capturingSessions.remove(sessionId)
+                self?.tookPicture(of: agent, image: img, miss: miss)
             }
+        }
+    }
+
+    /// What a try at picturing an agent's window gave: the picture, or why there is none. A preview without a
+    /// picture says why in its place, so it is drawn anew when the first picture comes and when the reason changes.
+    func tookPicture(of agent: ActiveAgent, image: NSImage?, miss: PreviewMiss?) {
+        let sessionId = agent.sessionId
+        guard let now = activeAgents.first(where: { $0.sessionId == sessionId }) else { return }
+        // The agent may have moved on meanwhile: a picture of where it was isn't shown as where it is, and the
+        // window it is in now is pictured without waiting for its next step.
+        guard now.pictureTarget == agent.pictureTarget else {
+            if hoveredAgentId == sessionId { requestCapture(for: sessionId) }
+            return
+        }
+        let hovered = hoveredAgentId == sessionId
+        guard let image else {
+            // A window that was pictured keeps its last picture through a try that failed.
+            guard previewImages[sessionId] == nil, previewMisses[sessionId] != miss else { return }
+            previewMisses[sessionId] = miss
+            if hovered { renderAgentHover(now) }
+            return
+        }
+        let first = previewImages[sessionId] == nil
+        previewImages[sessionId] = image
+        previewMisses.removeValue(forKey: sessionId)
+        if hovered {
+            // A box drawn without a picture holds the page's name in its place: it is drawn anew with it.
+            if first { renderAgentHover(now) } else { refreshAgentHover(now) }
+        }
+    }
+
+    /// What a preview says in place of a picture: what the agent is in, and why no picture of it is shown.
+    static func emptyPreviewLines(for agent: ActiveAgent, miss: PreviewMiss?) -> (title: String, reason: String) {
+        let title = agent.windowTitle.isEmpty ? (agent.app.isEmpty ? "Working in background" : agent.app)
+            : agent.windowTitle
+        if agent.unpictured {
+            return (title, agent.note.isEmpty ? "No window of its own shows this page, so there is no picture"
+                : "\(agent.note), where it can't be pictured")
+        }
+        switch miss {
+        case .noWindow?:
+            return (title, agent.app.isEmpty ? "No window was found to picture"
+                : "No window of \(agent.app) was found to picture")
+        case .refused?:
+            return (title, "macOS gave no picture of this window")
+        case nil:
+            return (title, "Getting a picture…")
         }
     }
 
@@ -2593,8 +2866,8 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
         return matches.first?[kCGWindowNumber as String] as? CGWindowID
     }
 
-    static func captureWindowThumbnail(for agent: ActiveAgent) -> NSImage? {
-        guard let wid = resolveCGWindowID(for: agent) else { return nil }
+    static func captureWindowThumbnail(for agent: ActiveAgent) -> (NSImage?, PreviewMiss?) {
+        guard let wid = resolveCGWindowID(for: agent) else { return (nil, .noWindow) }
         let tmp = NSTemporaryDirectory() + "ucu-thumb-\(wid)-\(ProcessInfo.processInfo.processIdentifier).jpg"
         defer { try? FileManager.default.removeItem(atPath: tmp) }
         let task = Process()
@@ -2602,10 +2875,10 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
         task.arguments = ["-x", "-o", "-t", "jpg", "-l\(wid)", tmp]
         task.standardOutput = FileHandle.nullDevice
         task.standardError = FileHandle.nullDevice
-        do { try task.run() } catch { return nil }
+        do { try task.run() } catch { return (nil, .refused) }
         task.waitUntilExit()
-        guard task.terminationStatus == 0 else { return nil }
-        return NSImage(contentsOfFile: tmp)
+        guard task.terminationStatus == 0, let image = NSImage(contentsOfFile: tmp) else { return (nil, .refused) }
+        return (image, nil)
     }
 
     // A click on a chat's preview asks to see what that chat has of the app. Its window may be on the agent's
@@ -2662,6 +2935,8 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
             installHotkeyMonitor()
         case .credential:
             renderCredential(next, expanded: false)
+        case .choose:
+            renderChoice(next)
         }
     }
 
@@ -2838,7 +3113,7 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
             )
             panel.setFrame(start, display: false)
             panel.alphaValue = 0.0
-            panel.orderFrontRegardless()
+            if !offscreen { panel.orderFrontRegardless() }
         }
         // Futuristic elastic spring morph out of the hardware notch
         NSAnimationContext.runAnimationGroup { ctx in
@@ -2995,17 +3270,58 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
     // 0b. Symmetrical Centered Hover Live Preview (ONLY while hovering — resting pile stays strictly on the left!).
     //     Larger, clearer, proportional live viewport right beneath the notch with instant hover & glide cycling.
     private func renderAgentHover(_ agent: ActiveAgent) {
+        // Every step an agent takes is told here, several times a second. Drawn anew for each, the preview faded
+        // in and glowed without end, and its cursors were made again under the pointer. It is drawn whole only
+        // when what it is made of changes: whose it is, who is in the pile, and whether there is a picture. The
+        // line that says what the agent does, its picture and its cursor are changed in place.
+        let pictured = previewImages[agent.sessionId] != nil
+        let scene = "hover:\(agent.sessionId) \(agent.identity.harnessId) \(agent.identity.agent) \(agent.app) "
+            + "picture=\(pictured) cursor=\(agent.cursorNorm != nil && !agent.unpictured) "
+            + (pictured ? "" : "\(agent.windowTitle) \(agent.note) \(previewMisses[agent.sessionId]?.rawValue ?? "-") ")
+            + activeAgents.map { "\($0.sessionId) \($0.identity.color)" }.joined(separator: ",")
+        if shownScene == scene, offscreen || panel?.isVisible == true, livePreviewImageView != nil {
+            refreshAgentHover(agent)
+            return
+        }
+        hoverDraws += 1
         let geo = NotchGeometry.detect()
         let (_, _, host) = ensurePanel()
         let size = populateAgentHover(in: host, agents: activeAgents, selected: agent,
-                                      thumbnail: previewImages[agent.sessionId], geo: geo)
+                                      thumbnail: previewImages[agent.sessionId], geo: geo,
+                                      miss: previewMisses[agent.sessionId])
         present(width: size.width, height: size.height, geometry: geo, allowKey: false, glowColor: agent.identity.color)
+        shownScene = scene
+    }
+
+    /// Bring the preview that is up to date with its agent, without drawing it anew.
+    private func refreshAgentHover(_ agent: ActiveAgent) {
+        hoverActionLabel?.stringValue = "· " + agent.action
+        if let image = previewImages[agent.sessionId] { livePreviewImageView?.image = image }
+        if let norm = agent.cursorNorm, let cursor = hoverCursorView {
+            let at = Self.hoverCursorPoint(norm, image: previewImages[agent.sessionId], box: hoverBoxSize)
+            cursor.setFrameOrigin(NSPoint(x: at.x - cursor.frame.width / 2, y: at.y - cursor.frame.height / 2))
+        }
+    }
+
+    /// Where an agent's cursor lies in the preview's box: its place in the window, in the picture as it is fitted.
+    static func hoverCursorPoint(_ norm: CGPoint, image: NSImage?, box: CGSize) -> CGPoint {
+        var fitted = CGRect(origin: .zero, size: box)
+        if let image, image.size.width > 0, image.size.height > 0 {
+            let scale = min(box.width / image.size.width, box.height / image.size.height)
+            let width = image.size.width * scale, height = image.size.height * scale
+            fitted = CGRect(x: (box.width - width) / 2, y: (box.height - height) / 2, width: width, height: height)
+        }
+        return CGPoint(x: max(10, min(box.width - 10, fitted.minX + norm.x * fitted.width)),
+                       y: max(10, min(box.height - 10, fitted.minY + (1.0 - norm.y) * fitted.height)))
     }
 
     @discardableResult
     func populateAgentHover(in host: NSView, agents: [ActiveAgent], selected: ActiveAgent,
-                            thumbnail: NSImage?, geo: NotchGeometry) -> CGSize {
+                            thumbnail: NSImage?, geo: NotchGeometry, miss: PreviewMiss? = nil) -> CGSize {
         host.subviews.forEach { $0.removeFromSuperview() }
+        // The views taken out live on until the run loop turns: what the preview held isn't taken for what it holds.
+        hoverReasonLabel = nil
+        hoverCursorView = nil
         cursorHitZones = []
         let ear: CGFloat = geo.hasNotch ? 12 : 0
         let topH = max(geo.notchHeight, 34)
@@ -3084,36 +3400,32 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
         livePreviewImageView = imgView
 
         if thumbnail == nil {
-            let phTitle = selected.windowTitle.isEmpty ? (selected.app.isEmpty ? "Working in background" : selected.app) : selected.windowTitle
-            let ph = makeLabel(phTitle, size: 12, weight: .medium, color: NSColor(white: 1.0, alpha: 0.45))
+            // With no picture the box says what the agent is in and why none is shown, in type that reads at a
+            // glance: a faint line in a dark box looked like a preview that failed.
+            let lines = Self.emptyPreviewLines(for: selected, miss: miss)
+            let ph = makeLabel(lines.title, size: 13, weight: .semibold, color: NSColor(white: 1.0, alpha: 0.88))
             ph.alignment = .center
             ph.lineBreakMode = .byTruncatingTail
-            let lift: CGFloat = selected.note.isEmpty ? 0 : 10
-            ph.frame = NSRect(x: 16, y: (previewH - 16) / 2 + lift, width: boxRect.width - 32, height: 16)
+            ph.frame = NSRect(x: 16, y: previewH / 2 + 6, width: boxRect.width - 32, height: 18)
             previewBox.addSubview(ph)
-            if !selected.note.isEmpty {  // where the page is, when no window of its own shows it
-                let place = makeLabel(selected.note, size: 11, weight: .regular, color: NSColor(white: 1.0, alpha: 0.32))
-                place.alignment = .center
-                place.lineBreakMode = .byTruncatingTail
-                place.frame = NSRect(x: 16, y: (previewH - 16) / 2 - 10, width: boxRect.width - 32, height: 15)
-                previewBox.addSubview(place)
-            }
+            let reason = makeLabel(lines.reason, size: 11.5, weight: .regular, color: NSColor(white: 1.0, alpha: 0.60))
+            reason.alignment = .center
+            reason.lineBreakMode = .byWordWrapping
+            reason.maximumNumberOfLines = 2
+            reason.cell?.wraps = true
+            reason.frame = NSRect(x: 24, y: previewH / 2 - 30, width: boxRect.width - 48, height: 32)
+            previewBox.addSubview(reason)
+            hoverReasonLabel = reason
         }
 
         // Miniature colored dart cursor mapped cleanly into the aspect-fitted image rect. With no window pictured
         // there is no place in it to point at.
         if let norm = selected.cursorNorm, !selected.unpictured {
-            let fitted: CGRect = {
-                guard let img = thumbnail, img.size.width > 0, img.size.height > 0 else { return previewBox.bounds }
-                let scale = min(boxRect.width / img.size.width, boxRect.height / img.size.height)
-                let fw = img.size.width * scale, fh = img.size.height * scale
-                return CGRect(x: (boxRect.width - fw) / 2, y: (boxRect.height - fh) / 2, width: fw, height: fh)
-            }()
-            let cx = max(10, min(boxRect.width - 10, fitted.minX + norm.x * fitted.width))
-            let cy = max(10, min(boxRect.height - 10, fitted.minY + (1.0 - norm.y) * fitted.height))
+            let at = Self.hoverCursorPoint(norm, image: thumbnail, box: boxRect.size)
             let miniCursor = CursorDartView(sessionId: selected.sessionId, tint: selected.identity.color, size: 18)
-            miniCursor.frame = NSRect(x: cx - 9, y: cy - 9, width: 18, height: 18)
+            miniCursor.frame = NSRect(x: at.x - 9, y: at.y - 9, width: 18, height: 18)
             previewBox.addSubview(miniCursor)
+            hoverCursorView = miniCursor
         }
 
         // Frosted app pill in bottom-left + agent counter in bottom-right of thumbnail
@@ -3161,6 +3473,8 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
         actLabel.lineBreakMode = .byTruncatingTail
         actLabel.frame = NSRect(x: actX, y: footMidY - 8, width: actW, height: 16)
         host.addSubview(actLabel)
+        hoverActionLabel = actLabel
+        hoverBoxSize = boxRect.size
 
         return CGSize(width: innerW, height: totalH)
     }
@@ -3172,8 +3486,11 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
         let (_, _, host) = ensurePanel()
         let size = populatePasskey(in: host, banner: banner, geo: geo, animate: true)
         let rose = NSColor(srgbRed: 1.0, green: 0.27, blue: 0.42, alpha: 1.0)
-        present(width: size.width, height: size.height, geometry: geo, allowKey: false, glowColor: rose)
+        present(width: size.width, height: size.height, geometry: geo, allowKey: false,
+                glowColor: banner.mark == "dialog" ? Self.dialogAmber : rose)
     }
+
+    static let dialogAmber = NSColor(srgbRed: 1.0, green: 0.72, blue: 0.22, alpha: 1.0)
 
     @discardableResult
     func populatePasskey(in host: NSView, banner: PasskeyBanner, geo: NotchGeometry, animate: Bool) -> CGSize {
@@ -3183,14 +3500,30 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
         let innerW: CGFloat = max(geo.notchWidth + 320, 508)
         let totalW = innerW + ear * 2
 
-        // Left wing: the Touch ID mark, which shows what the sheet is doing, and "Touch ID"
+        // Left wing: the Touch ID mark, which shows what the sheet is doing, and "Touch ID". For a dialog of
+        // macOS's it is a mark of a dialog and whose it is: nothing there is for a finger.
         let leftX = ear + 16
-        let badge = TouchIDBadgeView(size: 22, phase: banner.phase, animated: animate)
-        badge.setFrameOrigin(NSPoint(x: leftX, y: round((topH - 22) / 2)))
-        host.addSubview(badge)
+        let forDialog = banner.mark == "dialog"
+        var badge: TouchIDBadgeView? = nil
+        if forDialog {
+            let sign = NSImageView(frame: NSRect(x: leftX, y: round((topH - 20) / 2), width: 22, height: 20))
+            sign.image = NSImage(systemSymbolName: "exclamationmark.bubble.fill", accessibilityDescription: "Dialog")
+            sign.contentTintColor = Self.dialogAmber
+            sign.imageScaling = .scaleProportionallyUpOrDown
+            host.addSubview(sign)
+        } else {
+            let touch = TouchIDBadgeView(size: 22, phase: banner.phase, animated: animate)
+            touch.setFrameOrigin(NSPoint(x: leftX, y: round((topH - 22) / 2)))
+            host.addSubview(touch)
+            badge = touch
+        }
 
-        let tidLabel = makeLabel("Touch ID", size: 12.5, weight: .semibold, color: NSColor(white: 1.0, alpha: 0.92))
-        tidLabel.frame = NSRect(x: leftX + 28, y: (topH - 16) / 2, width: 92, height: 16)
+        let leftEnd = geo.hasNotch ? (totalW / 2.0 - geo.notchWidth / 2.0 - 8) : (leftX + 120)
+        let tidLabel = makeLabel(forDialog ? (banner.label.isEmpty ? "macOS asks" : banner.label) : "Touch ID",
+                                 size: 12.5, weight: .semibold, color: NSColor(white: 1.0, alpha: 0.92))
+        tidLabel.lineBreakMode = .byTruncatingTail
+        tidLabel.frame = NSRect(x: leftX + 28, y: (topH - 16) / 2, width: forDialog ? max(92, leftEnd - leftX - 28) : 92,
+                                height: 16)
         host.addSubview(tidLabel)
 
         // Right wing: what is asked of the user, or what the sheet is doing
@@ -3267,6 +3600,243 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
         host.addSubview(glyph)
 
         return CGSize(width: innerW, height: topH)
+    }
+
+    // MARK: Permission list
+
+    /// Show a chat's list of what ucu needs, or bring the one that is up to date. An update for a list that is no
+    /// longer up changes nothing and says so. The list stays only while its chat keeps reading it again: a chat that
+    /// ended, or stopped reading, leaves no list at the notch.
+    @discardableResult
+    func setPermissions(_ card: PermissionCard, update: Bool) -> Bool {
+        if update, permissionCard?.sessionId != card.sessionId { return false }
+        permissionCard = card
+        permissionTimer?.invalidate()
+        // The last one granted while the list was up: say so, then go. Otherwise wait for the chat's next reading.
+        let stays = update && card.missing == 0 ? 2.5 : PERMISSIONS_STAY_SECONDS
+        permissionTimer = Timer.scheduledTimer(withTimeInterval: stays, repeats: false) { [weak self] _ in
+            self?.dismissPermissions()
+        }
+        if active == nil, passkey == nil, !toastActive { showIdleState() }
+        return true
+    }
+
+    /// Whether the user closed this chat's list themself, which puts off what is still missing.
+    func closedPermissions(_ sessionId: String) -> Bool { permissionsClosed.contains(sessionId) }
+
+    @objc private func onPermissionCloseClicked() {
+        if let card = permissionCard {
+            permissionsClosed = Array((permissionsClosed + [card.sessionId]).suffix(32))
+        }
+        dismissPermissions()
+    }
+
+    private func dismissPermissions() {
+        permissionTimer?.invalidate()
+        permissionTimer = nil
+        guard permissionCard != nil else { return }
+        permissionCard = nil
+        shownScene = nil
+        if active == nil, passkey == nil, !toastActive { showIdleState() }
+    }
+
+    @objc private func onPermissionOpenClicked(_ sender: NSButton) {
+        guard let card = permissionCard, card.rows.indices.contains(sender.tag),
+              let pane = card.rows[sender.tag].pane, pane.hasPrefix("x-apple.systempreferences:"),
+              let url = URL(string: pane) else { return }
+        NSWorkspace.shared.open(url)
+    }
+
+    private func renderPermissions(_ card: PermissionCard) {
+        // Every step an agent takes brings the idle state back: the list is drawn again only when it has changed.
+        let scene = "permissions:\(card.sessionId):" + card.rows.map { "\($0.key)=\($0.state)" }.joined(separator: ",")
+        if shownScene == scene, panel?.isVisible == true { return }
+        let geo = NotchGeometry.detect()
+        let (_, _, host) = ensurePanel()
+        let size = populatePermissions(in: host, card: card, geo: geo)
+        present(width: size.width, height: size.height, geometry: geo, allowKey: false, glowColor: card.identity.color)
+        shownScene = scene
+    }
+
+    @discardableResult
+    func populatePermissions(in host: NSView, card: PermissionCard, geo: NotchGeometry) -> CGSize {
+        host.subviews.forEach { $0.removeFromSuperview() }
+        let ear: CGFloat = geo.hasNotch ? 12 : 0
+        let topH = max(geo.notchHeight, 36) + 4
+        let rowH: CGFloat = 40, footH: CGFloat = 44
+        let innerW = geo.hasNotch ? max(geo.notchWidth + 360, 546) : 410
+        let totalW = innerW + ear * 2
+        let totalH = topH + rowH * CGFloat(card.rows.count) + footH
+        let topBandY = totalH - topH
+
+        let logo = HarnessLogoView(harnessId: card.identity.harnessId, tint: card.identity.color, size: 18)
+        logo.frame = NSRect(x: ear + 16, y: topBandY + (topH - 18) / 2, width: 18, height: 18)
+        host.addSubview(logo)
+        let leftAvail = geo.hasNotch ? max(64, (totalW - geo.notchWidth) / 2 - ear - 44) : 160
+        let left = makeLabel("ucu access", size: 12, weight: .semibold, color: NSColor(white: 1.0, alpha: 0.92))
+        left.lineBreakMode = .byTruncatingTail
+        left.frame = NSRect(x: ear + 40, y: topBandY + (topH - 16) / 2, width: leftAvail, height: 16)
+        host.addSubview(left)
+
+        let summary = card.missing == 0 ? "All granted" : "\(card.missing) to grant"
+        let tint: NSColor = card.missing == 0 ? .systemGreen : .systemOrange
+        let rightStart = geo.hasNotch ? (totalW / 2.0 + geo.notchWidth / 2.0 + 10) : (ear + 200)
+        let right = makeLabel(summary, size: 12, weight: .semibold, color: .white)
+        right.alignment = .right
+        right.frame = NSRect(x: rightStart, y: topBandY + (topH - 16) / 2, width: totalW - ear - 16 - rightStart, height: 16)
+        host.addSubview(right)
+
+        let buttonW: CGFloat = 108
+        for (index, row) in card.rows.enumerated() {
+            let y = topBandY - rowH * CGFloat(index + 1)
+            if index > 0 { addDivider(to: host, x: ear + 16, y: y + rowH, width: totalW - ear * 2 - 32) }
+            let (symbol, color): (String, NSColor) = row.state == "granted"
+                ? ("checkmark.circle.fill", .systemGreen)
+                : row.state == "missing" ? ("exclamationmark.circle.fill", .systemOrange)
+                : ("questionmark.circle", NSColor(white: 1.0, alpha: 0.45))
+            let glyph = NSImageView(frame: NSRect(x: ear + 16, y: y + (rowH - 16) / 2, width: 16, height: 16))
+            if let image = NSImage(systemSymbolName: symbol, accessibilityDescription: row.state) {
+                glyph.image = image.withSymbolConfiguration(.init(pointSize: 13, weight: .semibold))
+                glyph.contentTintColor = color
+            }
+            host.addSubview(glyph)
+
+            let opens = row.state != "granted" && row.pane != nil
+            let textW = totalW - ear * 2 - 40 - 16 - (opens ? buttonW + 10 : 0)
+            let name = makeLabel(row.name, size: 12, weight: .semibold,
+                                 color: NSColor(white: 1.0, alpha: row.state == "granted" ? 0.72 : 0.95))
+            name.lineBreakMode = .byTruncatingTail
+            name.frame = NSRect(x: ear + 40, y: y + 20, width: textW, height: 16)
+            host.addSubview(name)
+            // What is granted says what it is for. What isn't says how the user grants it.
+            let said = row.state == "granted" ? "For " + row.purpose : row.grant
+            let detail = makeLabel(said, size: 10.5, weight: .regular, color: NSColor(white: 1.0, alpha: 0.52))
+            detail.lineBreakMode = .byTruncatingTail
+            detail.toolTip = row.state == "granted" ? said : "For \(row.purpose). \(row.grant)"
+            detail.frame = NSRect(x: ear + 40, y: y + 5, width: textW, height: 14)
+            host.addSubview(detail)
+
+            if opens {
+                let open = PillButton(title: "Open Settings", symbol: "gearshape", fill: NSColor(white: 1.0, alpha: 0.14),
+                                      hover: NSColor(white: 1.0, alpha: 0.24), text: .white,
+                                      target: self, action: #selector(onPermissionOpenClicked(_:)))
+                open.tag = index
+                open.toolTip = "Opens System Settings where you grant this. ucu grants nothing itself."
+                open.layer?.cornerRadius = 11
+                open.frame = NSRect(x: totalW - ear - 16 - buttonW, y: y + (rowH - 22) / 2, width: buttonW, height: 22)
+                host.addSubview(open)
+            }
+        }
+
+        addDivider(to: host, x: ear + 16, y: footH, width: totalW - ear * 2 - 32)
+        let doneW: CGFloat = 64
+        let note = makeLabel(card.footnote, size: 10.5, weight: .regular, color: NSColor(white: 1.0, alpha: 0.52))
+        note.toolTip = card.footnote
+        note.lineBreakMode = .byTruncatingTail
+        note.frame = NSRect(x: ear + 16, y: (footH - 14) / 2, width: totalW - ear * 2 - 32 - doneW - 10, height: 14)
+        host.addSubview(note)
+        let done = PillButton(title: card.missing == 0 ? "Done" : "Later", fill: .white,
+                              hover: NSColor(white: 0.90, alpha: 1.0), text: .black,
+                              target: self, action: #selector(onPermissionCloseClicked))
+        done.layer?.cornerRadius = 12
+        done.frame = NSRect(x: totalW - ear - 16 - doneW, y: (footH - 24) / 2, width: doneW, height: 24)
+        host.addSubview(done)
+        return CGSize(width: innerW, height: totalH)
+    }
+
+    // 2b. Which of several: the accounts a browser has saved for a site, one row each. The user's click on a row is
+    //     the answer, and the cross is "none of these".
+    static let choiceRows = 6
+
+    private func renderChoice(_ request: InteractiveRequest) {
+        let geo = NotchGeometry.detect()
+        let (_, _, host) = ensurePanel()
+        let size = populateChoice(in: host, request: request, geo: geo)
+        present(width: size.width, height: size.height, geometry: geo, allowKey: false,
+                glowColor: request.identity.color)
+    }
+
+    @discardableResult
+    func populateChoice(in host: NSView, request: InteractiveRequest, geo: NotchGeometry) -> CGSize {
+        guard case let .choose(title, badge, note, options) = request.kind else { return .zero }
+        host.subviews.forEach { $0.removeFromSuperview() }
+        let ear: CGFloat = geo.hasNotch ? 12 : 0
+        let topH = max(geo.notchHeight, 36) + 4
+        let rowH: CGFloat = 40, footH: CGFloat = 40
+        let innerW = geo.hasNotch ? max(geo.notchWidth + 300, 486) : 390
+        let totalW = innerW + ear * 2
+        let totalH = topH + rowH * CGFloat(options.count) + footH
+        let topBandY = totalH - topH
+
+        let logo = HarnessLogoView(harnessId: request.identity.harnessId, tint: request.identity.color, size: 18)
+        logo.frame = NSRect(x: ear + 16, y: topBandY + (topH - 18) / 2, width: 18, height: 18)
+        host.addSubview(logo)
+        let leftAvail = geo.hasNotch ? max(64, (totalW - geo.notchWidth) / 2 - ear - 44) : 160
+        let left = makeLabel(title, size: 12, weight: .semibold, color: NSColor(white: 1.0, alpha: 0.92))
+        left.lineBreakMode = .byTruncatingTail
+        left.frame = NSRect(x: ear + 40, y: topBandY + (topH - 16) / 2, width: leftAvail, height: 16)
+        host.addSubview(left)
+        let rightStart = geo.hasNotch ? (totalW / 2.0 + geo.notchWidth / 2.0 + 10) : (ear + 200)
+        let right = makeLabel(badge, size: 12, weight: .medium, color: NSColor(white: 1.0, alpha: 0.72))
+        right.alignment = .right
+        right.lineBreakMode = .byTruncatingHead
+        right.frame = NSRect(x: rightStart, y: topBandY + (topH - 16) / 2, width: totalW - ear - 16 - rightStart, height: 16)
+        host.addSubview(right)
+
+        let buttonW: CGFloat = 58
+        for (index, option) in options.enumerated() {
+            let y = topBandY - rowH * CGFloat(index + 1)
+            if index > 0 { addDivider(to: host, x: ear + 16, y: y + rowH, width: totalW - ear * 2 - 32) }
+            let glyph = NSImageView(frame: NSRect(x: ear + 16, y: y + (rowH - 16) / 2, width: 16, height: 16))
+            if let image = NSImage(systemSymbolName: option.icon, accessibilityDescription: option.detail) {
+                glyph.image = image.withSymbolConfiguration(.init(pointSize: 13, weight: .semibold))
+                glyph.contentTintColor = NSColor(white: 1.0, alpha: 0.78)
+            }
+            host.addSubview(glyph)
+            let textW = totalW - ear * 2 - 40 - 16 - buttonW - 10
+            let name = makeLabel(option.label, size: 12, weight: .semibold, color: NSColor(white: 1.0, alpha: 0.95))
+            name.lineBreakMode = .byTruncatingMiddle
+            name.toolTip = option.label
+            name.frame = NSRect(x: ear + 40, y: y + 20, width: textW, height: 16)
+            host.addSubview(name)
+            let detail = makeLabel(option.detail, size: 10.5, weight: .regular, color: NSColor(white: 1.0, alpha: 0.52))
+            detail.lineBreakMode = .byTruncatingTail
+            detail.frame = NSRect(x: ear + 40, y: y + 5, width: textW, height: 14)
+            host.addSubview(detail)
+            let use = PillButton(title: "Use", fill: .white, hover: NSColor(white: 0.90, alpha: 1.0), text: .black,
+                                 target: self, action: #selector(onChoiceClicked(_:)))
+            use.tag = index
+            use.layer?.cornerRadius = 11
+            use.frame = NSRect(x: totalW - ear - 16 - buttonW, y: y + (rowH - 22) / 2, width: buttonW, height: 22)
+            host.addSubview(use)
+        }
+
+        addDivider(to: host, x: ear + 16, y: footH, width: totalW - ear * 2 - 32)
+        let noneW: CGFloat = 24
+        let foot = makeLabel(note, size: 10.5, weight: .regular, color: NSColor(white: 1.0, alpha: 0.52))
+        foot.lineBreakMode = .byTruncatingTail
+        foot.toolTip = note
+        foot.frame = NSRect(x: ear + 16, y: (footH - 14) / 2, width: totalW - ear * 2 - 32 - noneW - 10, height: 14)
+        host.addSubview(foot)
+        let none = PillButton(title: "", symbol: "xmark", fill: NSColor(white: 1.0, alpha: 0.12),
+                              hover: NSColor(srgbRed: 0.85, green: 0.22, blue: 0.22, alpha: 0.85),
+                              text: NSColor(white: 1.0, alpha: 0.88), target: self, action: #selector(onDenyClicked))
+        none.toolTip = "None of these"
+        none.layer?.cornerRadius = 12
+        none.frame = NSRect(x: totalW - ear - 16 - noneW, y: (footH - 24) / 2, width: noneW, height: 24)
+        host.addSubview(none)
+        return CGSize(width: innerW, height: totalH)
+    }
+
+    @objc private func onChoiceClicked(_ sender: NSButton) {
+        chooseOption(sender.tag)
+    }
+
+    /// The user's answer to the question that is up: the row they clicked. A click that comes after the question
+    /// went, or names no row of it, answers nothing.
+    func chooseOption(_ index: Int) {
+        guard let active, case let .choose(_, _, _, options) = active.kind, options.indices.contains(index) else { return }
+        finishActive(.chose(index: index))
     }
 
     // 3. Ultra-Minimal Quick Approval Pill (like Touch ID!).
@@ -4148,9 +4718,10 @@ final class IslandDaemon {
                 let prompt = req["prompt"] as? String
                 let detail = req["detail"] as? String
                 let phase = TouchPhase(rawValue: req["state"] as? String ?? "") ?? .ready
+                let mark = req["mark"] as? String ?? "touch", label = req["label"] as? String ?? ""
                 DispatchQueue.main.async {
                     self.island.setPasskey(active: active, identity: identity, prompt: prompt,
-                                           detail: detail, timeout: timeout, phase: phase)
+                                           detail: detail, timeout: timeout, phase: phase, mark: mark, label: label)
                 }
                 return ["ok": true, "active": active]
 
@@ -4162,6 +4733,19 @@ final class IslandDaemon {
                     self.island.showToast(identity: identity, icon: icon, text: text, duration: duration)
                 }
                 return ["ok": true]
+
+            case "permissions":
+                let card = PermissionCard(
+                    sessionId: req["session_id"] as? String ?? "default", identity: identity,
+                    host: req["host"] as? String ?? "",
+                    rows: (req["rows"] as? [[String: Any]] ?? []).map(PermissionRow.init))
+                let update = (req["update"] as? Bool) ?? false
+                var showing = false, closed = false
+                DispatchQueue.main.sync {
+                    showing = self.island.setPermissions(card, update: update)
+                    closed = self.island.closedPermissions(card.sessionId)
+                }
+                return ["ok": true, "showing": showing, "closed": closed]
 
             case "agent_state":
                 let sessionId = req["session_id"] as? String ?? (req["who"] as? String ?? "default")
@@ -4252,7 +4836,34 @@ final class IslandDaemon {
                     return ["ok": true, "decision": "denied"]
                 case .show:
                     return ["ok": true, "decision": "show"]
-                case .timeout, .filled, .chooseAuth:
+                case .timeout, .filled, .chooseAuth, .chose:
+                    return ["ok": true, "decision": "timeout"]
+                }
+
+            case "choose":
+                // Which of several, asked of the user: the reply holds the row they clicked and nothing else.
+                let options = (req["options"] as? [[String: Any]] ?? []).map(ChoiceOption.init)
+                guard (2...NotchIslandController.choiceRows).contains(options.count),
+                      !options.contains(where: { $0.label.isEmpty }) else {
+                    return ["ok": false, "error": "choose takes 2 to \(NotchIslandController.choiceRows) options, each with a label"]
+                }
+                let title = req["title"] as? String ?? "Which one?"
+                let badge = req["badge"] as? String ?? (req["domain"] as? String ?? "")
+                let note = req["note"] as? String ?? ""
+                let decision = awaitUI(timeout) { done in
+                    let item = InteractiveRequest(
+                        identity: identity,
+                        kind: .choose(title: title, badge: badge, note: note, options: options),
+                        completion: done)
+                    self.island.enqueue(item)
+                    return item.id
+                }
+                switch decision {
+                case .chose(let index):
+                    return ["ok": true, "decision": "chosen", "index": index]
+                case .denied:
+                    return ["ok": true, "decision": "denied"]
+                default:
                     return ["ok": true, "decision": "timeout"]
                 }
 
@@ -4287,6 +4898,16 @@ final class IslandDaemon {
                     }
                     if pref.method == "passkey", hasPasskey {
                         return ["ok": true, "action": "passkey", "auto": true, "source": "site_pref"]
+                    }
+                    // The account the browser has saved itself, which the user signed in with here before: a
+                    // caller that can look for it in the browser's own list says so, and asks again without
+                    // when it isn't there.
+                    if pref.method == "saved_account", (req["saved_accounts"] as? Bool) ?? false,
+                       account?.isEmpty != false, let saved = pref.account, !saved.isEmpty {
+                        var out: [String: Any] = ["ok": true, "action": "saved_account", "account": saved,
+                                                  "auto": true, "source": "site_pref"]
+                        if let kind = pref.kind { out["kind"] = kind }
+                        return out
                     }
                     if pref.method == "password",
                        let entry = try vault.find(id: nil, domain: domain_norm, app: nil, kind: "login", account: chosenAccount) {
@@ -4343,9 +4964,10 @@ final class IslandDaemon {
                       let method = req["method"] as? String, !method.isEmpty else {
                     return ["ok": false, "error": "missing domain or method"]
                 }
-                vault.setAuthPref(domain: domain, method: method, provider: req["provider"] as? String,
-                                  account: req["account"] as? String)
-                return ["ok": true]
+                let kept = vault.setAuthPref(domain: domain, method: method, provider: req["provider"] as? String,
+                                             account: req["account"] as? String, kind: req["kind"] as? String,
+                                             onlyIf: req["only_if"] as? String)
+                return ["ok": true, "kept": kept]
 
             case "vault_list":
                 let items = try vault.list(
@@ -4463,7 +5085,7 @@ final class IslandDaemon {
                     return ["ok": true, "decision": "show"]
                 case .denied:
                     return ["ok": true, "decision": "denied"]
-                case .timeout, .approved:
+                case .timeout, .approved, .chose:
                     return ["ok": true, "decision": "timeout"]
                 }
 
@@ -4599,7 +5221,7 @@ final class IslandDaemon {
                         return ["ok": true, "found": true, "decision": "show", "entry": entry.metadata()]
                     case .denied:
                         return ["ok": true, "found": true, "decision": "denied", "entry": entry.metadata()]
-                    case .timeout, .filled, .chooseAuth:
+                    case .timeout, .filled, .chooseAuth, .chose:
                         return ["ok": true, "found": true, "decision": "timeout", "entry": entry.metadata()]
                     }
                 } else {
@@ -4771,6 +5393,19 @@ func runDemo(_ kind: String) -> Never {
                                        action: "Step \(step) on vercel.com", cursorNorm: nil)
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 40.0) { exit(0) }
+        case "permissions":
+            let id = AgentIdentity(harness: "Claude Code", harnessId: "claude", agent: "demo",
+                                   color: colorFromHex("#D97757"))
+            let rows: [[String: Any]] = [
+                ["key": "accessibility", "name": "Accessibility", "state": "granted",
+                 "for": "reading apps and pressing in them", "grant": ""],
+                ["key": "screen_recording", "name": "Screen Recording", "state": "missing", "for": "screenshots",
+                 "grant": "System Settings > Privacy & Security > Screen & System Audio Recording",
+                 "pane": "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"],
+            ]
+            controller.setPermissions(PermissionCard(sessionId: "demo", identity: id, host: "Terminal",
+                                                     rows: rows.map(PermissionRow.init)), update: false)
+            DispatchQueue.main.asyncAfter(deadline: .now() + PERMISSIONS_STAY_SECONDS + 1) { exit(0) }
         case "toast":
             let id = AgentIdentity(harness: "Codex", harnessId: "codex", agent: "api-bot",
                                    color: colorFromHex("#2B9A66"))
@@ -4867,6 +5502,172 @@ func runDemo(_ kind: String) -> Never {
 }
 
 // Render a 2x Retina storyboard PNG of the real Swift AppKit Notch Island views across all 4 states & harnesses.
+/// Checks, with nothing put on a screen, what a picture can't show: how the island answers a run of events. It
+/// prints one line for each check and exits with 1 when one fails.
+func selfTest() -> Never {
+    _ = NSApplication.shared
+    NSApplication.shared.setActivationPolicy(.prohibited)
+    var failed = false
+    func check(_ name: String, _ passed: Bool, _ found: String) {
+        print("\(passed ? "ok  " : "FAIL") \(name): \(found)")
+        if !passed { failed = true }
+    }
+    func agent(_ controller: NotchIslandController, _ session: String, _ action: String, active: Bool = true,
+               app: String = "", window: CGWindowID? = nil, page: PageHint = PageHint()) {
+        let identity = AgentIdentity(harness: "Claude Code", harnessId: "claude", agent: session,
+                                     color: colorFromHex("#D97757"))
+        controller.updateAgent(sessionId: session, pid: nil, identity: identity, active: active, app: app,
+                               windowTitle: "", cgWindowId: window, action: action, cursorNorm: nil, page: page)
+    }
+
+    let controller = NotchIslandController()
+    controller.offscreen = true
+    agent(controller, "one", "step 0")
+    controller.hoverAgent("one")
+    let drawn = controller.hoverDraws
+    for step in 1...40 { agent(controller, "one", "step \(step)") }
+    check("an agent's steps don't draw the hover preview anew", controller.hoverDraws == drawn,
+          "\(controller.hoverDraws - drawn) draws for 40 steps")
+    check("the preview's line says the latest step", controller.hoverActionText == "· step 40",
+          controller.hoverActionText ?? "no line")
+    check("the preview keeps the view its picture is shown in", controller.hoverKeepsPicture,
+          controller.hoverKeepsPicture ? "kept" : "dropped")
+
+    agent(controller, "two", "step 0")
+    check("another agent joining draws it anew once", controller.hoverDraws == drawn + 1,
+          "\(controller.hoverDraws - drawn) draws")
+    agent(controller, "one", "", active: false)
+    check("when the hovered agent leaves, the preview and its picturing go on to the next",
+          controller.hoveredSession == "two" && controller.hoverRefreshSession == "two",
+          "hovered \(controller.hoveredSession ?? "none"), pictured \(controller.hoverRefreshSession ?? "none")")
+    agent(controller, "two", "", active: false)
+    check("when the last agent leaves, nothing is hovered or pictured",
+          controller.hoveredSession == nil && controller.hoverRefreshSession == nil,
+          "hovered \(controller.hoveredSession ?? "none"), pictured \(controller.hoverRefreshSession ?? "none")")
+
+    // A preview with no picture says why. Each way of having none is told apart, and the picture replaces the line.
+    func record(_ session: String) -> ActiveAgent { controller.activeAgents.first { $0.sessionId == session }! }
+    let said = { controller.hoverReasonText ?? "no line" }
+    agent(controller, "tab", "Reading a.test", app: "Safari",
+          page: PageHint(pictured: false, note: "In a tab of your Safari window"))
+    controller.hoverAgent("tab")
+    check("a page in no window of its own says where it is and that it can't be pictured",
+          said() == "In a tab of your Safari window, where it can't be pictured", said())
+    agent(controller, "tab", "", active: false)
+
+    agent(controller, "app", "Click \u{201C}Save\u{201D}", app: "Notes", window: 41)
+    controller.hoverAgent("app")
+    check("before the first try the preview says a picture is on its way", said() == "Getting a picture…", said())
+    var draws = controller.hoverDraws
+    controller.tookPicture(of: record("app"), image: nil, miss: .noWindow)
+    check("a window that isn't found is named as the reason", said() == "No window of Notes was found to picture",
+          said())
+    controller.tookPicture(of: record("app"), image: nil, miss: .noWindow)
+    check("the same reason again draws nothing anew", controller.hoverDraws == draws + 1,
+          "\(controller.hoverDraws - draws) draws")
+    controller.tookPicture(of: record("app"), image: nil, miss: .refused)
+    check("a picture macOS doesn't give is named as the reason", said() == "macOS gave no picture of this window",
+          said())
+
+    let before = record("app"), asked = controller.captureRequests
+    agent(controller, "app", "Click \u{201C}Done\u{201D}", app: "Notes", window: 42)
+    check("a new window is pictured at once, with the reason for the old one gone",
+          controller.captureRequests == asked + 1 && said() == "Getting a picture…",
+          "\(controller.captureRequests - asked) asked, \(said())")
+    let picture = NSImage(size: NSSize(width: 40, height: 30))
+    controller.tookPicture(of: before, image: picture, miss: nil)
+    check("a picture of the window the agent left isn't shown, and its new one is asked for",
+          !controller.hoverShowsPicture && controller.captureRequests == asked + 2,
+          "shown \(controller.hoverShowsPicture), \(controller.captureRequests - asked) asked")
+    controller.tookPicture(of: record("app"), image: picture, miss: nil)
+    check("the first picture takes the reason's place",
+          controller.hoverShowsPicture && controller.hoverReasonText == nil,
+          "shown \(controller.hoverShowsPicture), line \(controller.hoverReasonText ?? "none")")
+    draws = controller.hoverDraws
+    controller.tookPicture(of: record("app"), image: nil, miss: .refused)
+    check("a try that fails later keeps the picture there is",
+          controller.hoverShowsPicture && controller.hoverDraws == draws,
+          "shown \(controller.hoverShowsPicture), \(controller.hoverDraws - draws) draws")
+
+    agent(controller, "idle", "step 0", app: "Notes", window: 51)
+    let unwatched = controller.captureRequests
+    agent(controller, "idle", "step 1", app: "Notes", window: 52)
+    check("an agent nobody hovers isn't pictured again for each window it goes to",
+          controller.captureRequests == unwatched, "\(controller.captureRequests - unwatched) asked")
+    agent(controller, "app", "", active: false)
+    agent(controller, "idle", "", active: false)
+
+    // The banner is one place for two things: a touch that is asked for, and the notice of a dialog of macOS's.
+    let who = AgentIdentity(harness: "Claude Code", harnessId: "claude", agent: "one", color: colorFromHex("#D97757"))
+    func banner(_ on: Bool, _ mark: String) {
+        controller.setPasskey(active: on, identity: who, prompt: nil, detail: nil, timeout: 60, mark: mark)
+    }
+    let lit = { controller.bannerMark ?? "none" }
+    banner(true, "dialog")
+    check("the notice of a dialog lights the banner", lit() == "dialog", lit())
+    banner(false, "touch")
+    check("a sheet that closed leaves the notice of a dialog", lit() == "dialog", lit())
+    banner(false, "dialog")
+    check("the notice goes when its dialog went", lit() == "none", lit())
+    banner(true, "touch")
+    banner(true, "dialog")
+    check("a touch that is asked for isn't replaced by a notice", lit() == "touch", lit())
+    banner(false, "dialog")
+    check("a dialog that went leaves the touch that is asked for", lit() == "touch", lit())
+    banner(false, "touch")
+    check("the touch banner goes as before", lit() == "none", lit())
+
+    // Which of several accounts: the row that is clicked is the answer, once.
+    var answers: [String] = []
+    func ask(_ count: Int) {
+        let options = (0..<count).map { ChoiceOption(["label": "name \($0)", "detail": "Password", "icon": "key.fill"]) }
+        controller.enqueue(InteractiveRequest(
+            identity: who, kind: .choose(title: "Which account?", badge: "a.test", note: "", options: options)
+        ) { decision in
+            switch decision {
+            case .chose(let index): answers.append("chose \(index)")
+            case .denied: answers.append("denied")
+            case .timeout: answers.append("timeout")
+            default: answers.append("other")
+            }
+        })
+    }
+    ask(3)
+    controller.chooseOption(7)
+    check("a row the question doesn't have answers nothing", answers.isEmpty, answers.joined(separator: ", "))
+    controller.chooseOption(1)
+    controller.chooseOption(2)
+    check("the row that is clicked is the answer, once", answers == ["chose 1"], answers.joined(separator: ", "))
+    ask(2)
+    ask(2)
+    controller.chooseOption(0)
+    controller.chooseOption(1)
+    check("a second question waits for the first, and each gets its own answer",
+          answers == ["chose 1", "chose 0", "chose 1"], answers.joined(separator: ", "))
+    let stand = NSView(frame: .zero)
+    let drawn4 = controller.populateChoice(in: stand, request: InteractiveRequest(
+        identity: who, kind: .choose(title: "Which account?", badge: "a.test", note: "",
+                                     options: (0..<4).map { ChoiceOption(["label": "name \($0)"]) })) { _ in },
+        geo: NotchGeometry(screen: NSScreen.screens.first ?? NSScreen(), hasNotch: true, notchWidth: 185,
+                           notchHeight: 32, centerX: 460, topY: 300))
+    let uses = stand.subviews.compactMap { $0 as? PillButton }.filter { $0.toolTip == nil }.map(\.tag).sorted()
+    check("each account has its own button", uses == [0, 1, 2, 3] && drawn4.height > 200,
+          "\(uses), \(Int(drawn4.height)) high")
+
+    func card(_ recording: String) -> PermissionCard {
+        PermissionCard(sessionId: "s", identity: who, host: "Terminal", rows: [
+            PermissionRow(["key": "accessibility", "state": "missing"]),
+            PermissionRow(["key": "screen_recording", "state": recording]),
+        ])
+    }
+    check("while Screen Recording is missing, the list says not to quit the app",
+          card("missing").footnote.contains("choose Later") && card("missing").footnote.contains("Terminal"),
+          card("missing").footnote)
+    check("once it is granted, the list says whose the grants are",
+          card("granted").footnote.hasPrefix("These belong to Terminal"), card("granted").footnote)
+    exit(failed ? 1 : 0)
+}
+
 func renderPreview(to outputPath: String) -> Never {
     _ = NSApplication.shared
     NSApplication.shared.setActivationPolicy(.prohibited)
@@ -5133,6 +5934,12 @@ func renderPreview(to outputPath: String) -> Never {
     let t1 = touchCard(.ready, "Sign in to github.com")
     let t2 = touchCard(.reading, "Signing in…")
     let t3 = touchCard(.done, "Done")
+    let d0 = makeCentered { host in
+        controller.populatePasskey(in: host, banner: PasskeyBanner(identity: demoAgents[0].identity,
+                                                                   prompt: "Needs your answer", detail: "",
+                                                                   mark: "dialog", label: "macOS asks"),
+                                   geo: fakeGeo, animate: false)
+    }
     let s2 = makeCentered { host in
         let req = InteractiveRequest(
             identity: demoAgents[0].identity,
@@ -5211,6 +6018,53 @@ func renderPreview(to outputPath: String) -> Never {
     let p2 = makeCentered { host in
         controller.populateAgentHover(in: host, agents: demoAgents, selected: tabAgent, thumbnail: nil, geo: fakeGeo)
     }
+    let demoRows: [[String: Any]] = [
+        ["key": "accessibility", "name": "Accessibility", "state": "granted",
+         "for": "reading apps and pressing in them", "grant": "", "pane": "x-apple.systempreferences:a"],
+        ["key": "screen_recording", "name": "Screen Recording", "state": "missing", "for": "screenshots",
+         "grant": "System Settings > Privacy & Security > Screen & System Audio Recording: turn on Terminal",
+         "pane": "x-apple.systempreferences:b"],
+        ["key": "automation_safari", "name": "Control of Safari", "state": "missing", "for": "the safari tool",
+         "grant": "System Settings > Privacy & Security > Automation: under Terminal, turn on Safari",
+         "pane": "x-apple.systempreferences:c"],
+        ["key": "javascript_safari", "name": "Safari: Allow JavaScript from Apple Events", "state": "unknown",
+         "for": "everything the safari tool does in a page",
+         "grant": "Safari > Develop > Allow JavaScript from Apple Events. ucu can't read this setting"],
+    ]
+    let perm = makeCentered { host in
+        controller.populatePermissions(
+            in: host, card: PermissionCard(sessionId: "demo", identity: demoAgents[0].identity, host: "Terminal",
+                                           rows: demoRows.map(PermissionRow.init)), geo: fakeGeo)
+    }
+    let which = makeCentered { host in
+        let options: [[String: Any]] = [
+            ["label": "beto@company.test", "detail": "Passkey", "icon": "person.badge.key.fill"],
+            ["label": "beto@company.test", "detail": "Password", "icon": "key.fill"],
+            ["label": "team@company.test", "detail": "Password, saved for id.company.test", "icon": "key.fill"],
+        ]
+        let req = InteractiveRequest(
+            identity: demoAgents[0].identity,
+            kind: .choose(title: "Which account?", badge: "app.company.test",
+                          note: "Safari fills it at your touch. The agent never sees the password.",
+                          options: options.map(ChoiceOption.init))
+        ) { _ in }
+        return controller.populateChoice(in: host, request: req, geo: fakeGeo)
+    }
+    let marks = makeCentered { host in
+        let big: CGFloat = 44, small: CGFloat = 18, gap: CGFloat = 22, top: CGFloat = fakeGeo.notchHeight + 14
+        let width = CGFloat(HarnessLogoView.known.count) * (big + gap) - gap
+        for (index, harness) in HarnessLogoView.known.enumerated() {
+            let x = CGFloat(index) * (big + gap)
+            let tint = colorFromHex("#7C5CFF")
+            let large = HarnessLogoView(harnessId: harness, tint: tint, size: big)
+            large.setFrameOrigin(NSPoint(x: x + 36, y: small + 26))
+            let little = HarnessLogoView(harnessId: harness, tint: tint, size: small)
+            little.setFrameOrigin(NSPoint(x: x + 36 + (big - small) / 2, y: 12))
+            host.addSubview(large)
+            host.addSubview(little)
+        }
+        return CGSize(width: width + 48, height: top + big + small + 38)
+    }
     let cards: [(String, String, CardPlacement, CGFloat)] = [
         ("1. Active Agent Cursors Piled Tight on Left of Notch (occasional subtle alive wiggle)",
          "Tightly stacked colored dart cursors; move near or glide across to cycle screens",
@@ -5232,6 +6086,8 @@ func renderPreview(to outputPath: String) -> Never {
          .centered(t2.0, t2.1, t2.2), 126),
         ("3d. Touch ID, done", "A check mark pops in, then the island closes",
          .centered(t3.0, t3.1, t3.2), 126),
+        ("3e. A dialog of macOS's that only the user can answer", "It stays until the dialog is gone, then closes",
+         .centered(d0.0, d0.1, d0.2), 126),
         ("4a. Quick Approval (Resting) — ONLY Google G logo on left, [✓ Allow] [✕] [⌄] on right",
          "Ultra-minimal single-liner; Always allow everywhere is ON by default; click ⌄ to toggle options",
          .asymmetric(54, s2.0, s2.1, s2.2), 126),
@@ -5244,6 +6100,15 @@ func renderPreview(to outputPath: String) -> Never {
         ("5b. Inline Vault Login (Hovered / Clicked) — One-Tap Google / Passkey + Apple Passwords",
          "Pick Google, Passkey, Passwords, or enter once — UCU remembers your preferred method per site forever",
          .centered(s3.0, s3.1, s3.2), 350),
+        ("6. What ucu needs, at a chat's first start while something is missing",
+         "It says what is granted and opens the pane for what isn't. It grants nothing and asks macOS for nothing",
+         .centered(perm.0, perm.1, perm.2), 340),
+        ("6a. Which account, where the browser has several saved for a site",
+         "A click on a row is the answer. The site remembers it, and the next sign-in asks only for the touch",
+         .centered(which.0, which.1, which.2), 260),
+        ("7. Whose agent it is: the mark of each harness, as large as it gets and as small",
+         "Claude Code, Cursor, Codex, opencode, Windsurf, and a harness with no mark of its own",
+         .centered(marks.0, marks.1, marks.2), 230),
     ]
 
     let pad: CGFloat = 24, gap: CGFloat = 18
@@ -5310,7 +6175,7 @@ func renderPreview(to outputPath: String) -> Never {
 
 let args = Array(CommandLine.arguments.dropFirst())
 guard let command = args.first else {
-    fail("usage: ucu-island serve | version | vault <list|add|remove> | demo <passkey|approve|login|toast> | render-preview <out.png>")
+    fail("usage: ucu-island serve | version | vault <list|add|remove> | demo <passkey|approve|login|toast|permissions> | render-preview <out.png> | self-test")
 }
 switch command {
 case "serve":
@@ -5324,6 +6189,8 @@ case "demo":
 case "render-preview":
     guard args.count >= 2 else { fail("usage: ucu-island render-preview <output.png>") }
     renderPreview(to: args[1])
+case "self-test":
+    selfTest()
 default:
     fail("unknown command \(command)")
 }

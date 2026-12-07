@@ -561,6 +561,9 @@ def doctor():
         result = subprocess.run([str(proxy.WINDOW_HELPER), "list"], capture_output=True, text=True)
         check(result.returncode == 0, "ucu-window can read app windows (Accessibility permission)",
               result.stderr.strip() + " (a usage message means it is out of date: run `ucu install`)")
+        for row in proxy.permission_rows()[1]:
+            if row["key"] != "accessibility" and row["state"] == "missing":
+                say("!", f"{row['name']} is missing. It is for {row['for']}. {row['grant']}")
     else:
         check(False, f"{proxy.WINDOW_HELPER} is built", "run `ucu install` (needs swiftc)")
     if proxy.ISLAND_HELPER.exists():
@@ -580,6 +583,19 @@ def doctor():
         check((servers.get(SERVER) or {}).get("command", [])[1:] == ["-I", str(PROXY)], f"opencode runs {SERVER}",
               "run `ucu install`")
     return 1 if failures else 0
+
+
+# --- permissions ----------------------------------------------------------------
+def permissions(as_json):
+    host, rows = proxy.permission_rows()
+    if as_json:
+        print(json.dumps({"host": host, "permissions": rows}, indent=2))
+    else:
+        print(f"What ucu needs, granted to {host}. Nothing here asks for anything.")
+        for row in rows:
+            say({"granted": "✓", "missing": "✗"}.get(row["state"], "?"), f"{row['name']}: for {row['for']}"
+                + ("" if row["state"] == "granted" else f"\n    {row['grant']}"))
+    return 1 if any(row["state"] == "missing" for row in rows) else 0
 
 
 # --- vault & island CLI -------------------------------------------------------
@@ -652,6 +668,8 @@ def main():
                                help="what each chat's server runs: at most every 10 minutes, logged, one at a time")
     update_parser.add_argument("--since", help=argparse.SUPPRESS)  # the updated copy finishing an update
     commands.add_parser("doctor", help="check the installation")
+    commands.add_parser("permissions", help="list what ucu needs from macOS and the browsers, and what is granted"
+                        ).add_argument("--json", action="store_true", help="print the list as JSON")
     commands.add_parser("deny", help="stop agents using an app").add_argument("app", help='for example "Mail"')
     commands.add_parser("allow", help="let agents use an app again").add_argument("app")
     commands.add_parser("denied", help="list the denied apps")
@@ -672,8 +690,8 @@ def main():
     island_parser = commands.add_parser("island", help="preview the MacBook Notch Island")
     island_sub = island_parser.add_subparsers(dest="island_command", required=True)
     island_demo = island_sub.add_parser("demo", help="preview a notch state live")
-    island_demo.add_argument("mode", nargs="?", choices=["showcase", "pile", "passkey", "approve", "login", "toast"],
-                             default="showcase")
+    island_demo.add_argument("mode", nargs="?", default="showcase",
+                             choices=["showcase", "pile", "passkey", "approve", "login", "toast", "permissions"])
 
     args = parser.parse_args()
     if args.command == "install":
@@ -686,6 +704,8 @@ def main():
         return set_denied(args.app, args.command == "deny")
     if args.command == "denied":
         return list_denied()
+    if args.command == "permissions":
+        return permissions(args.json)
     if args.command == "vault":
         return vault_cli(args)
     if args.command == "island":

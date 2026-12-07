@@ -71,6 +71,11 @@ function run(argv) {
     }
     const mine = request.calm || request.plain;
     const earlier = mine ? calm(request, true) : [];  // what the page raised since the last step, by a timer say
+    let stood = null;
+    // Only for a server that asks: one from before this reads nothing of it, and its steps pay nothing for it.
+    try {
+      stood = request.watch && mine && IN_PAGE.test(request.op) ? standing(request) : null;
+    } catch (e) { /* no window named */ }
     const reply = { ok: true, result: op(request) };
     if (request.at) reply.own = settle(request);
     // After the step the switch goes into the page it loaded, and the reply says what the page raised. A step that
@@ -90,13 +95,81 @@ function run(argv) {
     if (request.vigil) {  // whether the page is out of sight, where Safari gives it no frames and slow timers
       try { reply.asleep = js(tabOf(request).tab, "document.visibilityState") === "hidden"; } catch (e) { /* gone */ }
     }
-    if (request.away) handBack(windowById(request.window_id));
+    const opened = stood ? openedSince(stood, request) : null;
+    if (request.away) {
+      const handed = handBack(windowById(request.window_id));
+      if (opened && handed) opened.handed = handed;
+    }
+    if (opened) reply.opened = opened;
+    if (stood) {
+      try { reply.open = standing(request, true); } catch (e) { /* the step closed its window */ }
+    }
     return JSON.stringify(reply);
   } catch (error) {
     const reply = { ok: false, error: String(error && error.message || error) };
     if (error && error.candidate !== undefined) reply.lost = { candidate: error.candidate };
     return JSON.stringify(reply);
   }
+}
+
+// A step in a chat's own page can open a tab beside it or a window of its own, as a link with a target and a page's
+// window.open do, and nothing the step returns says so: the agent went on in the page it knew, and the one it had
+// asked for sat unseen. So a step in a page says what opened. Tabs are told by their place among the window's
+// addresses before and after. A page often opens one a moment after the step that made it do so has returned, so
+// the server sends back what the last step left (`since`), and the next step in that window reports what came after
+// it. Windows are told by their ids before and after this step alone: between steps the user opens their own.
+const IN_PAGE = /^(navigate|eval|read|click|type|upload|wait_for|fill_login|type_secret|click_auth_option)$/;
+
+function windowIds() {
+  return browser.windows.id().map(Number);
+}
+
+function standing(request, after) {
+  const tabs = !after && request.at ? request.at.before : tabUrls(windowById(request.window_id));
+  const held = { window_id: request.window_id, tab_index: request.tab_index, tabs };
+  if (!after) held.windows = windowIds();  // with Safari's panels, which are no pages and never count as new
+  return held;
+}
+
+// Which tabs of a window are new, by their place. `old` and `now` are its tabs' addresses before and after, and `own`
+// the place of the chat's tab, whose address may have changed meanwhile. A tab that a page opens goes right after
+// it, or last. Null when the other tabs don't line up either way, as after the user moved or closed one.
+function newTabs(old, now, own) {
+  const more = now.length - old.length;
+  if (more <= 0) return [];
+  const same = (from, to, shift) => {
+    for (let i = from; i < to; i++) if (i !== own - 1 && old[i] !== now[i + shift]) return false;
+    return true;
+  };
+  for (const kept of [own, old.length]) {  // how many of the old tabs come before the new ones
+    if (kept >= 1 && kept <= old.length && same(0, kept, 0) && same(kept, old.length, more)) {
+      return Array.from({ length: more }, (_, i) => kept + i + 1);
+    }
+  }
+  return null;
+}
+
+function openedSince(stood, request) {
+  const opened = {};
+  try {
+    const since = request.since && request.since.window_id === request.window_id ? request.since : null;
+    const base = since || stood, win = windowById(request.window_id), now = tabUrls(win);
+    const places = newTabs(base.tabs || [], now, base.tab_index);
+    if (places === null) opened.count = now.length - base.tabs.length;
+    else if (places.length) opened.tabs = places.map((index) => describe(win, win.tabs[index - 1], index));
+    if (since && (opened.tabs || opened.count)) opened.since = true;
+  } catch (e) { /* the step closed its window */ }
+  try {
+    const fresh = windowIds().some((id) => stood.windows.indexOf(id) < 0)
+      ? B.windows(browser).filter((w) => stood.windows.indexOf(B.id(w)) < 0) : [];
+    if (fresh.length) {
+      opened.windows = fresh.map((w) => {
+        const index = B.currentIndex(w);
+        return describe(w, w.tabs[index - 1], index);
+      });
+    }
+  } catch (e) { /* a window on its way out */ }
+  return opened.tabs || opened.count || opened.windows ? opened : null;
 }
 
 function windowById(id) {
@@ -343,13 +416,16 @@ function usersWindows() {
 // another app there, as a tab beside it, where they would never see it. Such a tab goes to a window of theirs.
 // Once the user has brought that window to their screen, the tabs they open in it are where they want them.
 function handBack(win) {
-  if (onUsersScreen(win)) return;
+  if (onUsersScreen(win)) return 0;
+  let handed = 0;
   for (let index = win.tabs.length; index >= 2; index--) {
     const url = urlOf(win.tabs[index - 1]), theirs = usersWindows()[0];
     if (url && theirs) theirs.tabs.push(browser.Tab({ url }));
     else if (url) browser.Document({ url }).make();
     win.tabs[index - 1].close();
+    handed++;
   }
+  return handed;
 }
 
 // A new window, found by a mark that tells it from one the user or another chat opens at the same moment.
@@ -734,10 +810,18 @@ const OPS = {
           // Pages often hide their file input behind a button of their own; `upload` still needs it.
           if ((style.display === "none" || style.visibility === "hidden") && el.type !== "file" || el.disabled) continue;
           const id = "c" + (++n);
-          el.setAttribute("data-ucu-ref", id);
+          // A reading the agent didn't ask for leaves the refs it holds on the elements they name.
+          if (!a.untagged) el.setAttribute("data-ucu-ref", id);
+          // What the user typed into a field for a password, a one-time code or a card stays theirs: such a
+          // field is told by its name, and whether it is filled.
+          const named = el.getAttribute("aria-label") || el.placeholder || el.title || el.name || "";
+          const secret = el.type === "password"
+            || /one-time-code|password|cc-/.test(el.getAttribute("autocomplete") || "")
+            || /otp|one.?time|passcode|verif|2fa|cvv|cvc|card.?num|ssn/i.test((el.name || "") + " " + (el.id || ""))
+            || (el.getAttribute("inputmode") === "numeric" && el.maxLength > 0 && el.maxLength <= 8);
           out.push({
             ref: id, tag: el.tagName.toLowerCase(), type: el.type || el.getAttribute("role") || undefined,
-            text: (el.innerText || el.value || el.getAttribute("aria-label") || el.placeholder || el.title || el.name || "").trim().slice(0, 100),
+            text: (secret ? named + (el.value ? " (filled)" : "") : el.innerText || el.value || named).trim().slice(0, 100),
             href: el.href || undefined,
           });
           if (out.length >= 300) break;
@@ -745,7 +829,8 @@ const OPS = {
         return out;
       }
       return clip((root.innerText || "").replace(/\n{3,}/g, "\n\n"));
-    }, { what: req.what || "text", selector: req.selector || null, max_chars: req.max_chars || 20000 });
+    }, { what: req.what || "text", selector: req.selector || null, max_chars: req.max_chars || 20000,
+         untagged: !!req.untagged });
     return Object.assign(describe(win, tab, req.tab_index), { content: result });
   },
 
@@ -1237,6 +1322,37 @@ const OPS = {
   // it has saved for the page under it. With `username`, that text goes into the user-name field first, and an empty
   // one clears it: the browser lists the accounts whose names begin with what the field holds when it is pressed.
   // The reply never holds a password, only whether there is one.
+  // The frames of the page that its script can't read, each with its site and where it is on the screen: a sign-in
+  // form in a frame of another site has no field that login_field can find, and the app's own tree has them, so
+  // the caller looks there, within these places (measured on Safari, 7 December 2026).
+  login_frames(req) {
+    const { win, tab } = tabOf(req);
+    const found = page(tab, function () {
+      if (document.visibilityState !== "visible") return { frames: [], host: (location.host || "").toLowerCase() };
+      const edge = [Math.max(0, window.outerWidth - window.innerWidth), window.outerHeight - window.innerHeight];
+      const frames = [];
+      const all = document.querySelectorAll("iframe");
+      for (let i = 0; i < all.length && frames.length < 8; i++) {
+        const frame = all[i];
+        let readable = false;
+        try { readable = !!frame.contentDocument; } catch (e) {}
+        if (readable) continue;
+        const style = window.getComputedStyle(frame), r = frame.getBoundingClientRect();
+        if (style.display === "none" || style.visibility === "hidden" || r.width < 120 || r.height < 40) continue;
+        let host = "";
+        try { host = new URL(frame.src, location.href).host.toLowerCase(); } catch (e) {}
+        frames.push({ host, spot: [edge[0] + r.x, edge[1] + r.y, r.width, r.height] });
+      }
+      return { frames, host: (location.host || "").toLowerCase(), path: location.origin + location.pathname };
+    });
+    const at = win.bounds();
+    (found.frames || []).forEach(function (frame) {
+      frame.box = [at.x + frame.spot[0], at.y + frame.spot[1], frame.spot[2], frame.spot[3]];
+      delete frame.spot;
+    });
+    return found;
+  },
+
   login_field(req) {
     const { win, tab } = tabOf(req);
     return onScreen(win, page(tab, function (a) {

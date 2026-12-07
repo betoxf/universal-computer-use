@@ -139,7 +139,7 @@ from the MCP tool list with no MCP change. `mcp` itself is attached to the root 
 3. Add its arm to `dispatch()` and to `policy_for()` in `src/command_policy/mod.rs`. Both matches are exhaustive.
 4. Add its name to `parse_command()` in `src/batch/mod.rs`; `every_cli_subcommand_is_known_to_batch_parser` fails
    otherwise. Add it to the surface lists in `src/cli/contract_command_surface_tests.rs`.
-5. Update the command counts in `README.md` and in this file; `src/cli/doc_literal_drift_tests.rs` checks them.
+5. Update the command counts in this file; `src/cli/doc_literal_drift_tests.rs` checks them.
 6. A new `Action` variant goes in `crates/core/src/actions/action.rs`. A new adapter method goes in the matching
    `PlatformAdapter` fragment with a `not_supported` default.
 7. Update the matching skill in the same change: `skills/agent-desktop/` for cross-platform behavior, the platform

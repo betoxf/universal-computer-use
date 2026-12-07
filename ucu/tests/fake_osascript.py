@@ -24,8 +24,13 @@ $HOME/login-name, and what the browser filled is read from $HOME/login-filled, w
 "password" that isn't true is something a key of the user's left in the field, which carries no mark of the browser's.
 With $HOME/form-sent the page has gone on by the time its login field is looked for a second time.
 
+$HOME/page-shows holds what a page has become, as JSON with url, title, text and parts: every `read` gives that.
 $HOME/page-dialogs holds what a chat's own page raised and answered by itself, as a JSON list. The next step in such
 a page (one whose request has `calm`) reports it in its reply, once, as browser.js does.
+
+A step in a page, in a chat's own page or one it shares with the user, says in its reply's `open` what its window
+holds after it. $HOME/page-opened holds what opened meanwhile, as browser.js gives it in `opened`: the next such step
+reports it, once.
 """
 import json
 import os
@@ -33,6 +38,8 @@ import sys
 import time
 
 LOG = os.environ["FAKE_WINDOW_LOG"]
+IN_PAGE = ("navigate", "eval", "read", "click", "type", "upload", "wait_for", "fill_login", "type_secret",
+           "click_auth_option")
 STATE = os.environ["FAKE_SAFARI_STATE"]
 USER_WINDOWS = {
     "safari": {"window_id": 51, "visible": True, "current_tab_index": 2, "tabs": [
@@ -240,6 +247,11 @@ def answer(request, state, reply):
         return {"closed": True}
     if op == "select_tab":
         return {"changed": False}
+    shows = os.path.join(os.environ["HOME"], "page-shows")
+    if op == "read" and os.path.exists(shows):  # what the page has become, under the user's hands for one
+        page = json.load(open(shows))
+        return {"url": page["url"], "title": page["title"],
+                "content": page["parts"] if request.get("what") == "interactive" else page["text"]}
     if op == "read" and request.get("what") == "interactive":
         return {"url": "https://a.test/start", "content": [
             {"ref": "c1", "tag": "a", "text": "Docs", "href": "https://a.test/docs"},
@@ -295,11 +307,22 @@ def answer(request, state, reply):
         host = tab["url"].split("://", 1)[-1].split("/", 1)[0].lower()
         src = "clipboard_intercept" if (request.get("click_ref") or request.get("click_selector")) else "code"
         return {"secret": "sk-proj-supersecret987654", "host": host, "source": src}
+    if op == "login_frames":  # a page at /framed has its sign-in form in a frame of another host, until it leaves it
+        window = next(window for window in state["windows"] if window["window_id"] == request["window_id"])
+        tab = window["tabs"][request["tab_index"] - 1]
+        host = tab["url"].split("://", 1)[-1].split("/", 1)[0].lower()
+        home, path = os.environ["HOME"], tab["url"].split("?", 1)[0]
+        left = os.path.exists(os.path.join(home, "frame-left"))
+        there = "/framed" in tab["url"] and os.path.exists(os.path.join(home, "page-in-sight")) and not left
+        return {"frames": [{"host": "id." + host, "box": [540, 250, 400, 300]}] if there else [], "host": host,
+                "path": path.replace("/framed", "/apps") if left else path}
     if op in ("login_field", "login_state"):
         window = next(window for window in state["windows"] if window["window_id"] == request["window_id"])
         tab = window["tabs"][request["tab_index"] - 1]
         host = tab["url"].split("://", 1)[-1].split("/", 1)[0].lower()
         home = os.environ["HOME"]
+        if "/framed" in tab["url"]:
+            raise RuntimeError(f"No visible login fields found on {host}")  # the form is in a frame of another site
         typed, done = os.path.join(home, "login-name"), os.path.join(home, "login-filled")
         has_user, has_password = "step=password" not in tab["url"], "step=user" not in tab["url"]
         filled = json.load(open(done)) if os.path.exists(done) else {}
@@ -393,6 +416,12 @@ def main():
     except RuntimeError as error:
         reply = {"ok": False, "error": str(error)}
     json.dump(state, open(STATE, "w"))
+    opened = os.path.join(os.environ["HOME"], "page-opened")
+    if reply.get("ok") and request.get("op") in IN_PAGE and (request.get("calm") or request.get("plain")):
+        reply["open"] = {"window_id": request.get("window_id"), "tab_index": request.get("tab_index"), "tabs": ["kept"]}
+        if os.path.exists(opened):
+            reply["opened"] = json.load(open(opened))
+            os.remove(opened)
     raised = os.path.join(os.environ["HOME"], "page-dialogs")
     if reply.get("ok") and request.get("calm") and request.get("op") != "close_tab" and os.path.exists(raised):
         reply["dialogs"] = json.load(open(raised))
