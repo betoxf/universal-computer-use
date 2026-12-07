@@ -126,7 +126,7 @@ def frame_fields():
 
 def frame_ends():
     """What a sign-in in a frame comes to once its sheet took the touch, as $HOME/frame-outcome says: the page
-    leaves its form, its fields are filled, or nothing happens. None where the form is in no frame."""
+    leaves its form, its fields are filled (at once, or the password a moment after the name), or nothing happens. None where the form is in no frame."""
     home = os.environ["HOME"]
     said = os.path.join(home, "frame-outcome")
     if not os.path.exists(said):
@@ -134,10 +134,14 @@ def frame_ends():
     outcome = open(said).read().strip()
     if outcome == "left":
         open(os.path.join(home, "frame-left"), "w").close()
-    elif outcome == "filled":
-        fields = [{**found, "holds": True} for found in frame_fields()]
-        with open(os.path.join(home, "frame-fields"), "w") as handle:
-            json.dump(fields, handle)
+    elif outcome in ("filled", "typing"):
+        def write(done):
+            fields = [{**found, "holds": found.get("holds") or done or not found.get("secure")} for found in frame_fields()]
+            with open(os.path.join(home, "frame-fields"), "w") as handle:
+                json.dump(fields, handle)
+        write(outcome == "filled")  # "typing": the name is there at once, the password a moment later
+        if outcome == "typing":
+            threading.Timer(0.8, write, [True]).start()
     return outcome
 
 

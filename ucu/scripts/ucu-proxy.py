@@ -4075,7 +4075,7 @@ class Server:
         that was cancelled, and no field can be asked for the browser's mark, so the page says it: it left its
         form, which is how a passkey ends, or its fields hold something they didn't. Nothing is pressed again where
         neither happens in time: the user would be asked for a second touch for what may be on its way."""
-        began, held, now, gone = time.monotonic(), field.get("held") or [], None, 0
+        began, held, now, gone, typed_by = time.monotonic(), field.get("held") or [], None, 0, None
         while True:
             now = self.frame_state(workspace, arguments) or now
             fields = (now or {}).get("fields") or []
@@ -4085,7 +4085,11 @@ class Server:
             holds = [bool(found.get("holds")) for found in fields]
             filled = (chosen.get("kind") != "passkey" and len(holds) == len(held)
                       and any(new and not old for new, old in zip(holds, held)))
-            if left or filled or time.monotonic() - began >= wait:
+            # The browser types the name and then the password, a character at a time: once one field holds
+            # something, the others get a moment (on Safari 27.2 the password was whole 0.1 s after the name).
+            typed_by = typed_by or (time.monotonic() + FILL_SETTLES if filled else None)
+            typed = filled and (all(holds) or time.monotonic() >= typed_by)
+            if left or typed or (not filled and time.monotonic() - began >= wait):
                 break
             time.sleep(0.3)
         user, app = chosen["user"], workspace.app

@@ -106,6 +106,20 @@ class FramedSignInTest(unittest.TestCase):
         self.assertIn("frame of id.a.test", said["note"])
         self.assertNotIn("signed_in", said)
 
+    def test_waits_for_the_browser_to_type_the_password_after_the_name(self):
+        proxy = self.at_login([["ana@a.test", "a.test"]], outcome="typing",
+                              fields=[{"at": [640, 300], "secure": False, "holds": False},
+                                      {"at": [640, 350], "secure": True, "holds": False}])
+        said, _reply = self.fill(proxy)
+        self.assertEqual(said["filled"], ["username", "password"])
+        self.assertNotIn("needs_next_step", said)
+
+    def test_says_a_name_alone_was_filled_where_no_password_follows(self):
+        proxy = self.at_login([["ana@a.test", "a.test"]], outcome="filled",
+                              fields=[{"at": [640, 300], "secure": False, "holds": False}])
+        said, _reply = self.fill(proxy)
+        self.assertEqual((said["filled"], said["needs_next_step"]), (["username"], True))
+
     def test_an_account_saved_for_a_site_that_only_looks_alike_is_not_filled_unasked(self):
         for site in ("nota.test", "a.test.evil.test", "test", "id.a.test:8080"):
             with self.subTest(site=site):

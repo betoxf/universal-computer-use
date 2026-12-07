@@ -1936,9 +1936,14 @@ final class Watcher {
                part?.contains(CGPoint(x: box.midX, y: box.midY)) != false {
                 let subrole: String = attribute(element, kAXSubroleAttribute) ?? ""
                 if subrole != kAXSearchFieldSubrole {
-                    let holds = (attribute(element, kAXValueAttribute) as String?)?.isEmpty == false
+                    let secure = subrole == kAXSecureTextFieldSubrole
+                    let value: String = attribute(element, kAXValueAttribute) ?? ""
+                    // An empty password field gives its placeholder as its value, and a filled one a dot for each
+                    // character; an empty name field gives nothing (measured on Safari 27.2, 7 December 2026).
+                    let hint: String? = secure ? attribute(element, kAXPlaceholderValueAttribute) : nil
+                    let holds = !value.isEmpty && value != hint
                     fields.append((box, ["at": [Double(box.midX), Double(box.midY)],
-                                         "secure": subrole == kAXSecureTextFieldSubrole, "holds": holds,
+                                         "secure": secure, "holds": holds,
                                          "dom": (attribute(element, "AXDOMIdentifier") as String?) ?? "",
                                          "focused": flag(element, kAXFocusedAttribute)]))
                 }
