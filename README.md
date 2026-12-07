@@ -80,6 +80,22 @@ session to pick it up; open sessions need a restart. If `doctor` reports a probl
 runs Claude Code, such as Terminal, needs Accessibility permission in **System Settings > Privacy & Security >
 Accessibility**, and Screen Recording for screenshots.
 
+`./ucu permissions` lists what ucu's tools need from macOS and the browsers, what each is for, and whether it is
+granted: Accessibility, Screen Recording, control of Safari and of Chrome, and each browser's **Allow JavaScript from Apple Events**. It names the
+app the grants belong to, and it asks for nothing, so no prompt comes up. A `?` marks what ucu can't read, such as
+Safari's setting, and control of a browser that macOS hasn't asked about yet: macOS asks at the first step an agent
+takes in that browser, and there is nothing to turn on before. `--json` prints the same list for a program, and it
+exits with 1 when something is missing. Not in the list yet: Touch ID and Safari's AutoFill settings, which a sign-in
+with a saved account needs. ucu asks for no Input Monitoring.
+
+When a chat starts and something is missing, the notch shows the same list. A row that has a pane in System Settings
+gets an **Open Settings** button, and the row turns green once you grant it. The list grants nothing and asks macOS
+for nothing. It stays while the chat reads it again, every 3 s for up to 5 minutes, and goes by itself after that or
+once everything is granted. **Later** closes it and puts off what is still missing: the next chat lists it again only
+when something else is missing, or for another app that runs an agent. What was put off is in
+`~/Library/Application Support/ucu/permissions-put-off.json`; delete the file to see the list again.
+`./ucu island demo permissions` previews the card for 12 s.
+
 `./ucu install` backs up what it changes to `~/Library/Application Support/ucu/backups/<time>/`, then:
 
 - builds the engine to `~/.local/bin/ucu-engine` and the helper to `~/.local/bin/ucu-window`
@@ -212,6 +228,13 @@ same way, and system dialogs such as password prompts too:
 [ucu: Safari opened a dialog titled "Sign in". Its text: "Enter your password". Buttons: "Cancel", "OK". To act on it, pass its title as `window`.]
 ```
 
+A dialog that macOS itself puts up, such as a password or permission prompt, belongs to a system process, and UCU
+presses nothing in one: what it asks is yours to decide. The agent is told what it says, and asks you at the notch
+with `ask_user` and `kind: "dialog"`. The notch then shows "macOS asks: Needs your answer" until you have answered or
+closed the dialog itself, and the agent's call returns at that moment. If the dialog is still up when the call's time
+runs out, the notice goes and the agent is told later when the dialog does. A dialog that came up on the agent's
+private desktop can't be answered by anyone, and the agent is told to say so in its reply instead of asking.
+
 The server sends the usage rules in its MCP `instructions`, so clients get them without their own config.
 
 ### Staying out of your way
@@ -264,7 +287,17 @@ then carries a label in the chat's color, "Waiting for you: Sign in", with a Don
 
 - The label shows while you are in that window, also after the agent's turn has ended to wait for you. With a sheet
   or a dialog of the app's over the window, such as a prompt to answer, it sits above the window instead of on it.
-- Done tells the agent you are finished. It hears it with its next step, so say so in the chat too if it has stopped.
+- Done tells the agent you are finished. The call that asked waits for it, for 120 seconds unless the agent passes
+  another `timeout_seconds` (up to 600, and 0 to not wait), so the agent's turn stays open and it goes on the moment
+  you click. If the wait runs out, the label stays, and the agent asks again in the same words to keep waiting:
+  nothing comes forward a second time. UCU can't start a turn that has ended. If the agent has stopped, it hears your
+  Done with its next step, so say so in the chat too.
+- With your Done the agent is told what changed in the window while you were at it. UCU reads the window as the label
+  goes up and again when you click. For an app that is the lines of its window that are new or gone. For a page it
+  is the address and title if they changed, and the text, fields, buttons and links that are new or gone. A page
+  that went to another address is told by address and title alone. A field for a password, a one-time code or a
+  card is named, with "(filled)" once it holds something, and what you typed in it is never read. Your keys and
+  clicks are not recorded: the agent learns the result, not how you got there.
 - The label goes when you click Done, when the agent goes on working in that app, when the window closes, or when the
   chat ends.
 - While the label is there, a step of the agent's in that app waits while you type, click or scroll in it, and is
@@ -387,6 +420,17 @@ dialog says and its buttons, where it used to wait 45 seconds and learn nothing.
 names, with `dialog`, after asking you at the notch where the answer is yours to give. In a tab behind yours nothing
 reaches such a dialog, so there the agent still has to ask you to go to that tab.
 
+**A tab or window a page opens is told to the agent.** A link with a target, or a page's `window.open`, puts the page
+the agent asked for in a tab beside its own or in a new window, and the step that caused it returns as if nothing had
+happened. A step in a page now says what opened while it ran, with each tab's title and address, and the next step
+reports a tab that came a moment after the one before returned. In the agent's own Chrome window the new tab is its
+page's, and the agent goes on in it by its `tab_index`. Where you have tabs too, in Safari or in a Chrome window that
+is on your screen, the note says a tab opened and that it may be yours, and the agent opens the address in a tab of
+its own instead of working in that one. A tab that lands beside a Safari page on the agent's desktop still goes to
+your window, as before, and the agent is told so. A new window is reported by the step it opened during. Among your
+tabs, and for every new window, only a step that acts in the page counts as a cause: a click, typing, a script or an
+upload. What opens while the agent reads or waits is taken for yours, and it hears nothing of it.
+
 **Coming to Safari always gets you a window.** While a page is away, Safari has a window you can't see, so it opens
 none when you click its Dock icon or switch to it. With no window of your own on screen that would get you nothing.
 UCU answers the click at once, also in the middle of a long step of the agent's:
@@ -479,7 +523,18 @@ Sensitive actions don't need to interrupt your window or put passwords and API k
   Safari uses the accounts Safari has saved in Passwords. The agent's tab goes to its private desktop, ucu presses
   the login field there as a user would, and reads the list Safari puts up under it: each account's name and the
   site it was saved for. One account saved for the page's own address is filled without asking which. Of several,
-  the agent gets the names as `accounts` and calls `fill` again with `account`. A name the page already holds, in
+  the notch asks you `"Which account?"` with one row for each, and your click on a row is the answer. Safari's list
+  is taken down while you read, so your app has the front back, and opened again for the account you chose. The
+  notch app keeps the account that signed in as that site's (in `auth-prefs.json`, beside the vault), and the next
+  sign-in there in Safari takes it without asking, before a login in ucu's own vault, the page's passkey button and
+  a provider you allowed everywhere. Where Safari's list can't be read, in a tab of yours for one, and in Chrome,
+  the site signs in as it did before. Only your own choice at the notch replaces another way the site signs in,
+  such as a remembered "Continue with Google". An account the agent names with `account` is filled without a
+  question and replaces nothing the site has. An account saved for another site is never kept, so you are asked
+  about it each time. When you close the
+  question, nothing is filled and the agent is told so. When nobody answers in 90 seconds, when Safari lists more
+  than six accounts, or when the notch app is from before it could ask, the agent gets the names as `accounts`
+  and calls `fill` again with `account`. A name the page already holds, in
   its field or kept from the page before, chooses the account too. Safari then asks for Touch ID in a sheet of that
   hidden window, the notch says `"Sign in to example.com"`, and you touch the sensor, as for a passkey. Safari fills
   the form itself. ucu never gets the password. It reads whether the password field carries Safari's own mark of
@@ -493,7 +548,8 @@ Sensitive actions don't need to interrupt your window or put passwords and API k
 
   Safari lists its accounts only while it is the app in front, so ucu waits for a pause of yours, a longer one than
   for a touch (1.5 s after a key, 0.8 s after the mouse). If you were at work in the last 5 seconds, the notch says
-  `"Pause a moment"` first, and no pause counts until it has said so for 1.2 s. While Safari has the front your
+  `"Pause to sign in"` first, and no pause counts until it has said so for 1.2 s. That banner stays up and
+  changes to the sheet's `"Sign in to …"` once the touch is asked for. While Safari has the front your
   app's window looks inactive, and a key you press then goes to Safari and is lost to your app: your next key or
   move gives your app the front back. Under an empty field Safari lists what it
   suggests, with a row that shows the rest of the site's accounts, which ucu presses to read them all. The row that
@@ -505,6 +561,22 @@ Sensitive actions don't need to interrupt your window or put passwords and API k
   is up. Where Safari lists no
   account, for a site it has nothing saved for or a password page that shows it no user name, `fill` asks at the
   notch as before. This is built for Safari only, and measured on Safari 27.2.
+
+  A sign-in form in a frame of another site, as on a page that embeds its identity provider's form, has no field
+  the page's script can reach. ucu finds the field in Safari's own accessibility tree instead and presses it the
+  same way. It types nothing into such a form and reads nothing from it. Where the page takes a passkey too,
+  Safari says under each name `"Passkey for this website"` or `"Password for this website"`, which ucu reads in
+  every language, and the one account Safari suggests under those words is filled without asking which. An account
+  saved for the site the frame's host is part of (`example.com` for a frame from `id.example.com`) counts as this
+  site's. Whether the sign-in went through is read from the page: `signed_in: true` when it left its form, which
+  is how a passkey ends, or `filled` with `submitted: false` when the fields hold something new. ucu doesn't send a
+  form in a frame, and the page's hold on Return doesn't reach into one, so the agent presses the form's own
+  button next. A page that still shows its form after 10 seconds is reported as such, and nothing is pressed a
+  second time. A passkey in a frame was measured once with a real touch. On a local page that frames a form
+  from another host, Safari filled the name and the password into the frame at a real touch, once for the
+  account picked at the notch and once for one the agent named, which the site then kept. Both runs reported
+  only the name as filled: an empty password field gives its placeholder as its value, which read as filled
+  already. With that reading corrected, a third touch reported the name and the password as filled.
 - **Quick notch approvals:** for actions such as clicking `"Continue with Google"` or pasting a secret to a new target,
   the notch expands quietly without stealing focus (`Approve` / `Show` / `Deny`, or `⌃⌥↵` / `⌃⌥⎋`).
 - **Remembered logins & blind API keys:** logins and captured secrets live in an AES-256-GCM encrypted vault
@@ -517,6 +589,7 @@ Sensitive actions don't need to interrupt your window or put passwords and API k
 ./ucu vault add github --kind login --domain github.com --username you@example.com
 ./ucu vault remove github
 ./ucu island demo passkey   # preview passkey, approve, login, or toast live
+~/.local/bin/ucu-island self-test   # checks how the island answers a run of agent steps, with nothing on screen
 ```
 
 ### Several agents
@@ -575,7 +648,7 @@ encrypted vault, logs and backups stay in `~/Library/Application Support/ucu/` a
 
 | Path | What it does |
 | --- | --- |
-| `ucu/ucu` | The `install`, `uninstall`, `update`, `doctor`, `deny`, `allow`, `denied`, `vault` and `island` commands. |
+| `ucu/ucu` | The `install`, `uninstall`, `update`, `doctor`, `permissions`, `deny`, `allow`, `denied`, `vault` and `island` commands. |
 | `ucu/scripts/ucu-proxy.py` | The MCP server. It runs the engine, keeps the deny list, renders windows as short text, scrubs secrets and adds notes. |
 | `ucu/native/ucu-window.swift` | `ucu-window list/focus` and `ucu-window watch`, which opens apps hidden, reports new windows and auth prompts, holds the private desktop and draws each chat's cursor. |
 | `ucu/native/ucu-island.swift` | Shared per-user daemon (`~/.local/bin/ucu-island`) over `island.sock` that renders the MacBook Notch Dynamic Island and owns the Keychain-backed AES-GCM secret vault. |
