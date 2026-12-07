@@ -647,6 +647,17 @@ def write_env_secret(path_str, key, secret):
 PERMISSIONS_PUT_OFF = Path.home() / "Library/Application Support/ucu/permissions-put-off.json"
 PERMISSIONS_EVERY = float(os.environ.get("UCU_PERMISSIONS_EVERY") or 3)    # how often the notch's list is read again
 PERMISSIONS_WATCH = float(os.environ.get("UCU_PERMISSIONS_WATCH") or 300)  # and for how long, at most
+GRANT_WAIT = float(os.environ.get("UCU_GRANT_WAIT") or 90)  # how long a picture waits for Screen Recording
+# ucu takes each picture, and reads each grant, with a process of its own that starts then, so it has no need of
+# the restart macOS offers once Screen Recording is turned on. That restart ends every chat the app runs.
+KEEP_RUNNING = ("If macOS offers to quit {0}, choose Later: quitting ends its chats, and ucu reads the grant again by "
+                "itself")
+NO_PICTURE = "Could not capture the window."
+NO_RECORDING = (
+    "Could not capture the window: {0} has no Screen Recording permission.{1} The user turns {0} on in System "
+    "Settings > Privacy & Security > Screen & System Audio Recording. If macOS then offers to quit {0}, they choose "
+    "Later: quitting {0} ends this chat. Take the picture again once they have: only if it still fails does {0} need "
+    "to be quit.")
 PANE = "x-apple.systempreferences:com.apple.preference.security?Privacy_"
 CHROME_PROFILES = Path.home() / "Library/Application Support/Google/Chrome"
 
@@ -683,8 +694,8 @@ def permission_rows():
         {"key": "screen_recording", "name": "Screen Recording",
          "state": told.get(seen.get("screen_recording"), "unknown"),
          "for": "screenshots, the notch's preview, and the titles of windows on another Space",
-         "grant": f"System Settings > Privacy & Security > Screen & System Audio Recording: turn on {host}, then "
-                  "restart it", "pane": PANE + "ScreenCapture"},
+         "grant": f"System Settings > Privacy & Security > Screen & System Audio Recording: turn on {host}. "
+                  + KEEP_RUNNING.format(host), "pane": PANE + "ScreenCapture"},
     ]
     for app, tool in (("Safari", "safari"), ("Google Chrome", "chrome")):
         state = (seen.get("automation") or {}).get(app, "unknown")
@@ -1542,13 +1553,13 @@ class BrowserWorkspace:
                 raise RuntimeError("The user is on another tab of your window, and a screenshot would switch it. "
                                    "`read` the page instead, or ask them.")
             self.place = window["bounds"]
-            return [window_picture(self.window_number(), self.place)]
+            return [self.server.picture(self.window_number(), self.place)]
         if self.reveal():
             time.sleep(SAFARI_PAINT)
         if self.call({"op": "select_tab", **target})["changed"]:
             time.sleep(SAFARI_PAINT)
         self.find_place()
-        return [window_picture(self.window_number(), self.place)]
+        return [self.server.picture(self.window_number(), self.place)]
 
     @staticmethod
     def files(paths):
@@ -2113,10 +2124,10 @@ class SafariWorkspace(BrowserWorkspace):
         if page is None:
             raise RuntimeError("A screenshot works on your own tab only.")
         if page.get("away"):
-            return [window_picture(page["window_id"], self.desktop_place() or page["place"])]
+            return [self.server.picture(page["window_id"], self.desktop_place() or page["place"])]
         at = self.in_tab({"op": "locate"}, page, "tab_index" in arguments)
         if at["current"] and at["visible"] and not at["minimized"]:  # its window shows it
-            return [window_picture(at["window_id"], at["bounds"])]
+            return [self.server.picture(at["window_id"], at["bounds"])]
         return [self.copy_picture(at["url"]), {"type": "text", "text": self.COPY_NOTE}]
 
     def copy_picture(self, url):
@@ -2132,7 +2143,7 @@ class SafariWorkspace(BrowserWorkspace):
             self.call({"op": "show_window", "window_id": window, "bounds": place})
             self.call({"op": "navigate", "window_id": window, "tab_index": 1, "url": url})
             time.sleep(SAFARI_PAINT)
-            return window_picture(window, place)
+            return self.server.picture(window, place)
         finally:
             try:
                 self.call({"op": "close_window", "window_id": window}, timeout=15)
@@ -2793,9 +2804,10 @@ def tab_marks(window):
     return [tab.get("id") for tab in window["tabs"]]
 
 
-def window_picture(number, frame):
-    """A window's picture for the agent, from the window server's number for it and its frame: without its shadow,
-    as a JPEG, and picture_scale pixels to a point, so that a place in the picture is a place in the window."""
+def window_capture(number, frame):
+    """A window's picture, from the window server's number for it and its frame: without its shadow, as a JPEG, and
+    picture_scale pixels to a point, so that a place in the picture is a place in the window. Empty where macOS
+    gave none: the window is gone, or the app that runs the agent may not record the screen."""
     scale = picture_scale(frame)
     size = [str(round(frame[side] * scale)) for side in ("height", "width")]
     with tempfile.TemporaryDirectory() as folder:
@@ -2810,9 +2822,7 @@ def window_picture(number, frame):
             raise RuntimeError("Could not capture the window in time.") from None
         except OSError:
             data = b""
-    if not data:
-        raise RuntimeError("Could not capture the window. The app running this needs Screen Recording permission.")
-    return {"type": "image", "data": base64.b64encode(data).decode(), "mimeType": "image/jpeg"}
+    return data
 
 
 def interactive_lines(elements, page):
@@ -3047,6 +3057,57 @@ class Server:
             else:
                 self.write({"id": request_id, "error": {"code": NO_METHOD, "message": f"Method not found: {method}"}})
         self.done.set()
+
+    def picture(self, number, frame):
+        """A window's picture for the agent. Where there is none because Screen Recording is missing, the notch
+        lists it and the picture waits for the user to grant it, then is taken: the agent's step goes on by itself.
+        It doesn't wait where the user closed the list on it before, or where no notch app shows the list."""
+        data = window_capture(number, frame)
+        if not data:
+            host, waited = self.await_screen_recording()
+            if waited is True:
+                data = window_capture(number, frame)
+            elif host:
+                raise RuntimeError(NO_RECORDING.format(host, waited or ""))
+        if not data:
+            raise RuntimeError(NO_PICTURE)
+        return {"type": "image", "data": base64.b64encode(data).decode(), "mimeType": "image/jpeg"}
+
+    def await_screen_recording(self):
+        """Whether a picture failed for want of Screen Recording, and whether it has been granted since. The app
+        the grant belongs to, or None when the grant isn't what is missing, and then True once it is granted, or a
+        word on the wait that wasn't."""
+        key = "screen_recording"
+        try:
+            host, rows = permission_rows()
+        except Exception:
+            return None, None
+        if {row["key"]: row["state"] for row in rows}.get(key) != "missing":
+            return None, None
+        if key in put_off_permissions(host):
+            return host, ""
+        request = {"op": "permissions", "session_id": str(os.getpid())}
+        reply = self.island.try_call({**request, "host": host, "rows": rows}, 2.0, True)
+        until, missing = time.monotonic() + GRANT_WAIT, {key}
+        while (reply or {}).get("showing") and not reply.get("closed") and time.monotonic() < until:
+            if self.done.wait(PERMISSIONS_EVERY):
+                return host, ""
+            try:
+                rows = permission_rows()[1]
+            except Exception:
+                continue
+            states = {row["key"]: row["state"] for row in rows}
+            if states.get(key) == "granted":
+                self.island.try_call({**request, "host": host, "rows": rows, "update": True}, 2.0)
+                return host, True
+            missing = {name for name, state in states.items() if state == "missing"} | {key}
+            reply = self.island.try_call({**request, "host": host, "rows": rows, "update": True}, 2.0)
+        if not (reply or {}).get("showing"):
+            return host, ""
+        if reply.get("closed"):
+            put_off(host, missing | put_off_permissions(host))
+            return host, " The user closed the notch's list of it."
+        return host, f" The notch listed it for {GRANT_WAIT:g} seconds and it wasn't granted."
 
     def list_permissions(self):
         """At the chat's start, list at the notch what ucu needs while something is missing that the user hasn't
@@ -4770,7 +4831,7 @@ class Server:
             number = re.fullmatch(r"w-(\d+)", str(view.window))
             if not number or not view.frame:
                 raise ToolError("This window has no picture to take.")
-            content.append(window_picture(int(number.group(1)), view.frame))
+            content.append(self.picture(int(number.group(1)), view.frame))
         return content
 
     def act(self, arguments):

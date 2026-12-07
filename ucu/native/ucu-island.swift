@@ -1826,6 +1826,16 @@ struct PermissionCard {
     let rows: [PermissionRow]
 
     var missing: Int { rows.filter { $0.state == "missing" }.count }
+
+    /// The line under the rows. While Screen Recording is missing it says what to answer macOS, which offers to
+    /// quit the app once it is turned on: ucu needs no restart, and quitting the app ends the chat that asked.
+    var footnote: String {
+        let owner = host.isEmpty ? "the app that runs your agent" : host
+        if rows.contains(where: { $0.key == "screen_recording" && $0.state == "missing" }) {
+            return "If macOS offers to quit \(owner), choose Later: quitting ends your chat."
+        }
+        return "These belong to \(owner). You grant them: ucu asks for nothing."
+    }
 }
 
 // What the Touch ID banner says of the sheet it stands for.
@@ -3720,9 +3730,8 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
 
         addDivider(to: host, x: ear + 16, y: footH, width: totalW - ear * 2 - 32)
         let doneW: CGFloat = 64
-        let owner = card.host.isEmpty ? "the app that runs your agent" : card.host
-        let note = makeLabel("These belong to \(owner). You grant them: ucu asks for nothing.", size: 10.5,
-                             weight: .regular, color: NSColor(white: 1.0, alpha: 0.52))
+        let note = makeLabel(card.footnote, size: 10.5, weight: .regular, color: NSColor(white: 1.0, alpha: 0.52))
+        note.toolTip = card.footnote
         note.lineBreakMode = .byTruncatingTail
         note.frame = NSRect(x: ear + 16, y: (footH - 14) / 2, width: totalW - ear * 2 - 32 - doneW - 10, height: 14)
         host.addSubview(note)
@@ -5644,6 +5653,18 @@ func selfTest() -> Never {
     let uses = stand.subviews.compactMap { $0 as? PillButton }.filter { $0.toolTip == nil }.map(\.tag).sorted()
     check("each account has its own button", uses == [0, 1, 2, 3] && drawn4.height > 200,
           "\(uses), \(Int(drawn4.height)) high")
+
+    func card(_ recording: String) -> PermissionCard {
+        PermissionCard(sessionId: "s", identity: who, host: "Terminal", rows: [
+            PermissionRow(["key": "accessibility", "state": "missing"]),
+            PermissionRow(["key": "screen_recording", "state": recording]),
+        ])
+    }
+    check("while Screen Recording is missing, the list says not to quit the app",
+          card("missing").footnote.contains("choose Later") && card("missing").footnote.contains("Terminal"),
+          card("missing").footnote)
+    check("once it is granted, the list says whose the grants are",
+          card("granted").footnote.hasPrefix("These belong to Terminal"), card("granted").footnote)
     exit(failed ? 1 : 0)
 }
 

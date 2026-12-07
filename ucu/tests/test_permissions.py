@@ -25,7 +25,8 @@ class ListingProxy(Proxy):
     def __init__(self, test, report, answers=({"ok": True, "showing": True, "closed": False},), island=True):
         usual, tempfile.tempdir = tempfile.tempdir, "/tmp"  # a Unix socket's path has to be short
         try:
-            with mock.patch.dict(os.environ, {"UCU_PERMISSIONS_EVERY": "0.1", "UCU_PERMISSIONS_WATCH": "1.5"}):
+            with mock.patch.dict(os.environ, {"UCU_PERMISSIONS_EVERY": "0.1", "UCU_PERMISSIONS_WATCH": "1.5",
+                                              "UCU_GRANT_WAIT": "1.2"}):
                 super().__init__(test)
         finally:
             tempfile.tempdir = usual
@@ -34,6 +35,10 @@ class ListingProxy(Proxy):
         helper = self.root / ".local/bin/ucu-window"
         helper.write_text(f'#!/bin/sh\n[ "$1" = permissions ] && cat "{self.root}/permissions.json"\nexit 0\n')
         helper.chmod(0o755)
+        # macOS gives a picture only to an app that may record the screen: this one, once the helper says so
+        (self.tools / "screencapture").write_text(
+            f'#!/bin/sh\nfor last; do :; done\n'
+            f'grep -q \'"screen_recording": true\' "{self.root}/permissions.json" && printf picture > "$last"\nexit 0\n')
         started = self.root / ".local/bin/ucu-island"  # the notch app, were the server to start one
         started.write_text(f'#!/bin/sh\ntouch "{self.root}/island-started"\n')
         started.chmod(0o755)
@@ -190,3 +195,75 @@ class PermissionListTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PictureWaitsForTheGrantTest(unittest.TestCase):
+    """A picture that Screen Recording is missing for: the notch lists it, and the picture is taken once the user
+    grants it, so the agent's step goes on without the app that runs it being quit."""
+
+    MISSING = {**ALL, "screen_recording": False}
+
+    def test_a_picture_waits_for_the_grant_and_is_taken_once_it_is_there(self):
+        proxy = ListingProxy(self, self.MISSING)
+        def grant():  # as the user does, once the notch has listed it
+            while not proxy.listed:
+                time.sleep(0.02)
+            proxy.report(ALL)
+        threading.Thread(target=grant, daemon=True).start()
+        reply = proxy.look(screenshot=True)
+        self.assertFalse(reply["result"]["isError"], proxy.text(reply))
+        self.assertEqual(reply["result"]["content"][1]["type"], "image")
+        self.assertEqual(proxy.states(proxy.listed[0])["screen_recording"], "missing")
+        self.assertNotIn("update", proxy.listed[0])
+        self.assertEqual(proxy.states(proxy.listed[-1])["screen_recording"], "granted")  # the notch is told too
+        self.assertIsNone(proxy.put_off())
+
+    def test_a_picture_nobody_grants_says_how_and_that_the_app_must_not_be_quit(self):
+        proxy = ListingProxy(self, self.MISSING)
+        reply = proxy.look(screenshot=True)
+        said = proxy.text(reply)
+        self.assertTrue(reply["result"]["isError"])
+        self.assertIn("Terminal has no Screen Recording permission", said)
+        self.assertIn("listed it for 1.2 seconds", said)
+        self.assertIn("choose Later: quitting Terminal ends this chat", said)
+        self.assertIsNone(proxy.put_off())  # unanswered isn't closed
+
+    def test_a_picture_does_not_wait_where_the_user_closed_the_list_before(self):
+        proxy = ListingProxy(self, self.MISSING)
+        (proxy.root / PUT_OFF).write_text(json.dumps({"Terminal": ["screen_recording"]}))
+        reply = proxy.look(screenshot=True)
+        self.assertTrue(reply["result"]["isError"])
+        self.assertIn("choose Later", proxy.text(reply))
+        self.assertEqual(proxy.listed, [])  # nothing was listed, so nothing was waited for
+
+    def test_the_list_closed_while_a_picture_waits_ends_the_wait_and_puts_it_off(self):
+        proxy = ListingProxy(self, self.MISSING, answers=({"ok": True, "showing": True, "closed": False},
+                                                          {"ok": True, "showing": True, "closed": True}))
+        reply = proxy.look(screenshot=True)
+        self.assertIn("closed the notch's list", proxy.text(reply))
+        self.assertNotIn("listed it for", proxy.text(reply))
+        self.assertEqual(proxy.put_off(), {"Terminal": ["screen_recording"]})
+
+    def test_a_picture_with_no_notch_app_to_list_it_does_not_wait(self):
+        proxy = ListingProxy(self, self.MISSING, answers=({"ok": False},))
+        reply = proxy.look(screenshot=True)
+        self.assertIn("Terminal has no Screen Recording permission", proxy.text(reply))
+        self.assertNotIn("listed it for", proxy.text(reply))
+        self.assertEqual(len(proxy.listed), 1)  # asked once, and not again
+
+    def test_a_picture_that_fails_with_the_grant_in_place_blames_no_permission(self):
+        proxy = ListingProxy(self, ALL)
+        (proxy.tools / "screencapture").write_text("#!/bin/sh\nexit 0\n")  # as for a window that has gone
+        reply = proxy.look(screenshot=True)
+        self.assertTrue(reply["result"]["isError"])
+        self.assertEqual(proxy.text(reply).splitlines()[-1], "Could not capture the window.")
+        self.assertEqual(proxy.listed, [])
+
+    def test_the_row_says_what_to_answer_macos_and_asks_for_no_restart(self):
+        proxy = ListingProxy(self, self.MISSING)
+        proxy.initialize()
+        proxy.wait_until(lambda: proxy.listed)
+        row = next(row for row in proxy.listed[0]["rows"] if row["key"] == "screen_recording")
+        self.assertIn("If macOS offers to quit Terminal, choose Later", row["grant"])
+        self.assertNotIn("restart", row["grant"])
+
