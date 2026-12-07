@@ -139,11 +139,13 @@ struct AuthPref: Codable {
     var provider: String?       // "google" | "apple" | "github" | "microsoft"
     var account: String?        // optional email / profile name to pick automatically
     var updatedAt: Double
+    var kind: String? = nil     // of a "saved_account", the browser's own: "passkey" | "password"
 
     func toDict() -> [String: Any] {
         var d: [String: Any] = ["method": method, "updated_at": updatedAt]
         if let provider, !provider.isEmpty { d["provider"] = provider }
         if let account, !account.isEmpty { d["account"] = account }
+        if let kind, !kind.isEmpty { d["kind"] = kind }
         return d
     }
 }
@@ -511,7 +513,8 @@ final class VaultStore {
         return nil
     }
 
-    func setAuthPref(domain: String, method: String, provider: String? = nil, account: String? = nil) {
+    func setAuthPref(domain: String, method: String, provider: String? = nil, account: String? = nil,
+                     kind: String? = nil) {
         lock.lock(); defer { lock.unlock() }
         ensureAuthPrefsLoadedLocked()
         guard let host = normalizeHost(domain) else { return }
@@ -521,7 +524,8 @@ final class VaultStore {
             method: method,
             provider: (provider?.isEmpty == false) ? provider?.lowercased() : nil,
             account: chosenAccount,
-            updatedAt: Date().timeIntervalSince1970
+            updatedAt: Date().timeIntervalSince1970,
+            kind: (kind?.isEmpty == false) ? kind : nil
         )
         persistAuthPrefsLocked()
     }
@@ -1742,7 +1746,21 @@ enum IslandDecision {
     case show
     case filled(username: String, secret: String, remember: Bool)
     case chooseAuth(method: String, provider: String?, remember: Bool)
+    case chose(index: Int)
     case timeout
+}
+
+// One of the things the user is asked to choose between: an account, by its name and what it is.
+struct ChoiceOption {
+    let label: String
+    let detail: String
+    let icon: String
+
+    init(_ dict: [String: Any]) {
+        label = dict["label"] as? String ?? ""
+        detail = dict["detail"] as? String ?? ""
+        icon = dict["icon"] as? String ?? "person.crop.circle"
+    }
 }
 
 final class InteractiveRequest {
@@ -1753,6 +1771,7 @@ final class InteractiveRequest {
         case credential(kind: String, title: String, subtitle: String, badge: String, usernameHint: String,
                         canShow: Bool, defaultRemember: Bool, rememberLabel: String,
                         availableOAuth: [String], hasPasskey: Bool)
+        case choose(title: String, badge: String, note: String, options: [ChoiceOption])
     }
     let id = UUID()
     let identity: AgentIdentity
@@ -2900,6 +2919,8 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
             installHotkeyMonitor()
         case .credential:
             renderCredential(next, expanded: false)
+        case .choose:
+            renderChoice(next)
         }
     }
 
@@ -3706,6 +3727,101 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
         done.frame = NSRect(x: totalW - ear - 16 - doneW, y: (footH - 24) / 2, width: doneW, height: 24)
         host.addSubview(done)
         return CGSize(width: innerW, height: totalH)
+    }
+
+    // 2b. Which of several: the accounts a browser has saved for a site, one row each. The user's click on a row is
+    //     the answer, and the cross is "none of these".
+    static let choiceRows = 6
+
+    private func renderChoice(_ request: InteractiveRequest) {
+        let geo = NotchGeometry.detect()
+        let (_, _, host) = ensurePanel()
+        let size = populateChoice(in: host, request: request, geo: geo)
+        present(width: size.width, height: size.height, geometry: geo, allowKey: false,
+                glowColor: request.identity.color)
+    }
+
+    @discardableResult
+    func populateChoice(in host: NSView, request: InteractiveRequest, geo: NotchGeometry) -> CGSize {
+        guard case let .choose(title, badge, note, options) = request.kind else { return .zero }
+        host.subviews.forEach { $0.removeFromSuperview() }
+        let ear: CGFloat = geo.hasNotch ? 12 : 0
+        let topH = max(geo.notchHeight, 36) + 4
+        let rowH: CGFloat = 40, footH: CGFloat = 40
+        let innerW = geo.hasNotch ? max(geo.notchWidth + 300, 486) : 390
+        let totalW = innerW + ear * 2
+        let totalH = topH + rowH * CGFloat(options.count) + footH
+        let topBandY = totalH - topH
+
+        let logo = HarnessLogoView(harnessId: request.identity.harnessId, tint: request.identity.color, size: 18)
+        logo.frame = NSRect(x: ear + 16, y: topBandY + (topH - 18) / 2, width: 18, height: 18)
+        host.addSubview(logo)
+        let leftAvail = geo.hasNotch ? max(64, (totalW - geo.notchWidth) / 2 - ear - 44) : 160
+        let left = makeLabel(title, size: 12, weight: .semibold, color: NSColor(white: 1.0, alpha: 0.92))
+        left.lineBreakMode = .byTruncatingTail
+        left.frame = NSRect(x: ear + 40, y: topBandY + (topH - 16) / 2, width: leftAvail, height: 16)
+        host.addSubview(left)
+        let rightStart = geo.hasNotch ? (totalW / 2.0 + geo.notchWidth / 2.0 + 10) : (ear + 200)
+        let right = makeLabel(badge, size: 12, weight: .medium, color: NSColor(white: 1.0, alpha: 0.72))
+        right.alignment = .right
+        right.lineBreakMode = .byTruncatingHead
+        right.frame = NSRect(x: rightStart, y: topBandY + (topH - 16) / 2, width: totalW - ear - 16 - rightStart, height: 16)
+        host.addSubview(right)
+
+        let buttonW: CGFloat = 58
+        for (index, option) in options.enumerated() {
+            let y = topBandY - rowH * CGFloat(index + 1)
+            if index > 0 { addDivider(to: host, x: ear + 16, y: y + rowH, width: totalW - ear * 2 - 32) }
+            let glyph = NSImageView(frame: NSRect(x: ear + 16, y: y + (rowH - 16) / 2, width: 16, height: 16))
+            if let image = NSImage(systemSymbolName: option.icon, accessibilityDescription: option.detail) {
+                glyph.image = image.withSymbolConfiguration(.init(pointSize: 13, weight: .semibold))
+                glyph.contentTintColor = NSColor(white: 1.0, alpha: 0.78)
+            }
+            host.addSubview(glyph)
+            let textW = totalW - ear * 2 - 40 - 16 - buttonW - 10
+            let name = makeLabel(option.label, size: 12, weight: .semibold, color: NSColor(white: 1.0, alpha: 0.95))
+            name.lineBreakMode = .byTruncatingMiddle
+            name.toolTip = option.label
+            name.frame = NSRect(x: ear + 40, y: y + 20, width: textW, height: 16)
+            host.addSubview(name)
+            let detail = makeLabel(option.detail, size: 10.5, weight: .regular, color: NSColor(white: 1.0, alpha: 0.52))
+            detail.lineBreakMode = .byTruncatingTail
+            detail.frame = NSRect(x: ear + 40, y: y + 5, width: textW, height: 14)
+            host.addSubview(detail)
+            let use = PillButton(title: "Use", fill: .white, hover: NSColor(white: 0.90, alpha: 1.0), text: .black,
+                                 target: self, action: #selector(onChoiceClicked(_:)))
+            use.tag = index
+            use.layer?.cornerRadius = 11
+            use.frame = NSRect(x: totalW - ear - 16 - buttonW, y: y + (rowH - 22) / 2, width: buttonW, height: 22)
+            host.addSubview(use)
+        }
+
+        addDivider(to: host, x: ear + 16, y: footH, width: totalW - ear * 2 - 32)
+        let noneW: CGFloat = 24
+        let foot = makeLabel(note, size: 10.5, weight: .regular, color: NSColor(white: 1.0, alpha: 0.52))
+        foot.lineBreakMode = .byTruncatingTail
+        foot.toolTip = note
+        foot.frame = NSRect(x: ear + 16, y: (footH - 14) / 2, width: totalW - ear * 2 - 32 - noneW - 10, height: 14)
+        host.addSubview(foot)
+        let none = PillButton(title: "", symbol: "xmark", fill: NSColor(white: 1.0, alpha: 0.12),
+                              hover: NSColor(srgbRed: 0.85, green: 0.22, blue: 0.22, alpha: 0.85),
+                              text: NSColor(white: 1.0, alpha: 0.88), target: self, action: #selector(onDenyClicked))
+        none.toolTip = "None of these"
+        none.layer?.cornerRadius = 12
+        none.frame = NSRect(x: totalW - ear - 16 - noneW, y: (footH - 24) / 2, width: noneW, height: 24)
+        host.addSubview(none)
+        return CGSize(width: innerW, height: totalH)
+    }
+
+    @objc private func onChoiceClicked(_ sender: NSButton) {
+        chooseOption(sender.tag)
+    }
+
+    /// The user's answer to the question that is up: the row they clicked. A click that comes after the question
+    /// went, or names no row of it, answers nothing.
+    func chooseOption(_ index: Int) {
+        guard let active, case let .choose(_, _, _, options) = active.kind, options.indices.contains(index) else { return }
+        finishActive(.chose(index: index))
     }
 
     // 3. Ultra-Minimal Quick Approval Pill (like Touch ID!).
@@ -4705,7 +4821,34 @@ final class IslandDaemon {
                     return ["ok": true, "decision": "denied"]
                 case .show:
                     return ["ok": true, "decision": "show"]
-                case .timeout, .filled, .chooseAuth:
+                case .timeout, .filled, .chooseAuth, .chose:
+                    return ["ok": true, "decision": "timeout"]
+                }
+
+            case "choose":
+                // Which of several, asked of the user: the reply holds the row they clicked and nothing else.
+                let options = (req["options"] as? [[String: Any]] ?? []).map(ChoiceOption.init)
+                guard (2...NotchIslandController.choiceRows).contains(options.count),
+                      !options.contains(where: { $0.label.isEmpty }) else {
+                    return ["ok": false, "error": "choose takes 2 to \(NotchIslandController.choiceRows) options, each with a label"]
+                }
+                let title = req["title"] as? String ?? "Which one?"
+                let badge = req["badge"] as? String ?? (req["domain"] as? String ?? "")
+                let note = req["note"] as? String ?? ""
+                let decision = awaitUI(timeout) { done in
+                    let item = InteractiveRequest(
+                        identity: identity,
+                        kind: .choose(title: title, badge: badge, note: note, options: options),
+                        completion: done)
+                    self.island.enqueue(item)
+                    return item.id
+                }
+                switch decision {
+                case .chose(let index):
+                    return ["ok": true, "decision": "chosen", "index": index]
+                case .denied:
+                    return ["ok": true, "decision": "denied"]
+                default:
                     return ["ok": true, "decision": "timeout"]
                 }
 
@@ -4740,6 +4883,14 @@ final class IslandDaemon {
                     }
                     if pref.method == "passkey", hasPasskey {
                         return ["ok": true, "action": "passkey", "auto": true, "source": "site_pref"]
+                    }
+                    // The account the browser has saved itself, which the user signed in with here before: the
+                    // caller looks for it in the browser's own list.
+                    if pref.method == "saved_account", let saved = pref.account, !saved.isEmpty {
+                        var out: [String: Any] = ["ok": true, "action": "saved_account", "account": saved,
+                                                  "auto": true, "source": "site_pref"]
+                        if let kind = pref.kind { out["kind"] = kind }
+                        return out
                     }
                     if pref.method == "password",
                        let entry = try vault.find(id: nil, domain: domain_norm, app: nil, kind: "login", account: chosenAccount) {
@@ -4797,7 +4948,7 @@ final class IslandDaemon {
                     return ["ok": false, "error": "missing domain or method"]
                 }
                 vault.setAuthPref(domain: domain, method: method, provider: req["provider"] as? String,
-                                  account: req["account"] as? String)
+                                  account: req["account"] as? String, kind: req["kind"] as? String)
                 return ["ok": true]
 
             case "vault_list":
@@ -4916,7 +5067,7 @@ final class IslandDaemon {
                     return ["ok": true, "decision": "show"]
                 case .denied:
                     return ["ok": true, "decision": "denied"]
-                case .timeout, .approved:
+                case .timeout, .approved, .chose:
                     return ["ok": true, "decision": "timeout"]
                 }
 
@@ -5052,7 +5203,7 @@ final class IslandDaemon {
                         return ["ok": true, "found": true, "decision": "show", "entry": entry.metadata()]
                     case .denied:
                         return ["ok": true, "found": true, "decision": "denied", "entry": entry.metadata()]
-                    case .timeout, .filled, .chooseAuth:
+                    case .timeout, .filled, .chooseAuth, .chose:
                         return ["ok": true, "found": true, "decision": "timeout", "entry": entry.metadata()]
                     }
                 } else {
@@ -5447,6 +5598,43 @@ func selfTest() -> Never {
     check("a dialog that went leaves the touch that is asked for", lit() == "touch", lit())
     banner(false, "touch")
     check("the touch banner goes as before", lit() == "none", lit())
+
+    // Which of several accounts: the row that is clicked is the answer, once.
+    var answers: [String] = []
+    func ask(_ count: Int) {
+        let options = (0..<count).map { ChoiceOption(["label": "name \($0)", "detail": "Password", "icon": "key.fill"]) }
+        controller.enqueue(InteractiveRequest(
+            identity: who, kind: .choose(title: "Which account?", badge: "a.test", note: "", options: options)
+        ) { decision in
+            switch decision {
+            case .chose(let index): answers.append("chose \(index)")
+            case .denied: answers.append("denied")
+            case .timeout: answers.append("timeout")
+            default: answers.append("other")
+            }
+        })
+    }
+    ask(3)
+    controller.chooseOption(7)
+    check("a row the question doesn't have answers nothing", answers.isEmpty, answers.joined(separator: ", "))
+    controller.chooseOption(1)
+    controller.chooseOption(2)
+    check("the row that is clicked is the answer, once", answers == ["chose 1"], answers.joined(separator: ", "))
+    ask(2)
+    ask(2)
+    controller.chooseOption(0)
+    controller.chooseOption(1)
+    check("a second question waits for the first, and each gets its own answer",
+          answers == ["chose 1", "chose 0", "chose 1"], answers.joined(separator: ", "))
+    let stand = NSView(frame: .zero)
+    let drawn4 = controller.populateChoice(in: stand, request: InteractiveRequest(
+        identity: who, kind: .choose(title: "Which account?", badge: "a.test", note: "",
+                                     options: (0..<4).map { ChoiceOption(["label": "name \($0)"]) })) { _ in },
+        geo: NotchGeometry(screen: NSScreen.screens.first ?? NSScreen(), hasNotch: true, notchWidth: 185,
+                           notchHeight: 32, centerX: 460, topY: 300))
+    let uses = stand.subviews.compactMap { $0 as? PillButton }.filter { $0.toolTip == nil }.map(\.tag).sorted()
+    check("each account has its own button", uses == [0, 1, 2, 3] && drawn4.height > 200,
+          "\(uses), \(Int(drawn4.height)) high")
     exit(failed ? 1 : 0)
 }
 
@@ -5818,6 +6006,20 @@ func renderPreview(to outputPath: String) -> Never {
             in: host, card: PermissionCard(sessionId: "demo", identity: demoAgents[0].identity, host: "Terminal",
                                            rows: demoRows.map(PermissionRow.init)), geo: fakeGeo)
     }
+    let which = makeCentered { host in
+        let options: [[String: Any]] = [
+            ["label": "beto@company.test", "detail": "Passkey", "icon": "person.badge.key.fill"],
+            ["label": "beto@company.test", "detail": "Password", "icon": "key.fill"],
+            ["label": "team@company.test", "detail": "Password, saved for id.company.test", "icon": "key.fill"],
+        ]
+        let req = InteractiveRequest(
+            identity: demoAgents[0].identity,
+            kind: .choose(title: "Which account?", badge: "app.company.test",
+                          note: "Safari fills it at your touch. The agent never sees the password.",
+                          options: options.map(ChoiceOption.init))
+        ) { _ in }
+        return controller.populateChoice(in: host, request: req, geo: fakeGeo)
+    }
     let marks = makeCentered { host in
         let big: CGFloat = 44, small: CGFloat = 18, gap: CGFloat = 22, top: CGFloat = fakeGeo.notchHeight + 14
         let width = CGFloat(HarnessLogoView.known.count) * (big + gap) - gap
@@ -5871,6 +6073,9 @@ func renderPreview(to outputPath: String) -> Never {
         ("6. What ucu needs, at a chat's first start while something is missing",
          "It says what is granted and opens the pane for what isn't. It grants nothing and asks macOS for nothing",
          .centered(perm.0, perm.1, perm.2), 340),
+        ("6a. Which account, where the browser has several saved for a site",
+         "A click on a row is the answer. The site remembers it, and the next sign-in asks only for the touch",
+         .centered(which.0, which.1, which.2), 260),
         ("7. Whose agent it is: the mark of each harness, as large as it gets and as small",
          "Claude Code, Cursor, Codex, opencode, Windsurf, and a harness with no mark of its own",
          .centered(marks.0, marks.1, marks.2), 230),

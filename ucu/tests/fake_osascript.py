@@ -307,11 +307,22 @@ def answer(request, state, reply):
         host = tab["url"].split("://", 1)[-1].split("/", 1)[0].lower()
         src = "clipboard_intercept" if (request.get("click_ref") or request.get("click_selector")) else "code"
         return {"secret": "sk-proj-supersecret987654", "host": host, "source": src}
+    if op == "login_frames":  # a page at /framed has its sign-in form in a frame of another host, until it leaves it
+        window = next(window for window in state["windows"] if window["window_id"] == request["window_id"])
+        tab = window["tabs"][request["tab_index"] - 1]
+        host = tab["url"].split("://", 1)[-1].split("/", 1)[0].lower()
+        home, path = os.environ["HOME"], tab["url"].split("?", 1)[0]
+        left = os.path.exists(os.path.join(home, "frame-left"))
+        there = "/framed" in tab["url"] and os.path.exists(os.path.join(home, "page-in-sight")) and not left
+        return {"frames": [{"host": "id." + host, "box": [540, 250, 400, 300]}] if there else [], "host": host,
+                "path": path.replace("/framed", "/apps") if left else path}
     if op in ("login_field", "login_state"):
         window = next(window for window in state["windows"] if window["window_id"] == request["window_id"])
         tab = window["tabs"][request["tab_index"] - 1]
         host = tab["url"].split("://", 1)[-1].split("/", 1)[0].lower()
         home = os.environ["HOME"]
+        if "/framed" in tab["url"]:
+            raise RuntimeError(f"No visible login fields found on {host}")  # the form is in a frame of another site
         typed, done = os.path.join(home, "login-name"), os.path.join(home, "login-filled")
         has_user, has_password = "step=password" not in tab["url"], "step=user" not in tab["url"]
         filled = json.load(open(done)) if os.path.exists(done) else {}

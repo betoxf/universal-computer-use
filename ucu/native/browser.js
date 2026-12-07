@@ -1322,6 +1322,37 @@ const OPS = {
   // it has saved for the page under it. With `username`, that text goes into the user-name field first, and an empty
   // one clears it: the browser lists the accounts whose names begin with what the field holds when it is pressed.
   // The reply never holds a password, only whether there is one.
+  // The frames of the page that its script can't read, each with its site and where it is on the screen: a sign-in
+  // form in a frame of another site has no field that login_field can find, and the app's own tree has them, so
+  // the caller looks there, within these places (measured on Safari, 7 December 2026).
+  login_frames(req) {
+    const { win, tab } = tabOf(req);
+    const found = page(tab, function () {
+      if (document.visibilityState !== "visible") return { frames: [], host: (location.host || "").toLowerCase() };
+      const edge = [Math.max(0, window.outerWidth - window.innerWidth), window.outerHeight - window.innerHeight];
+      const frames = [];
+      const all = document.querySelectorAll("iframe");
+      for (let i = 0; i < all.length && frames.length < 8; i++) {
+        const frame = all[i];
+        let readable = false;
+        try { readable = !!frame.contentDocument; } catch (e) {}
+        if (readable) continue;
+        const style = window.getComputedStyle(frame), r = frame.getBoundingClientRect();
+        if (style.display === "none" || style.visibility === "hidden" || r.width < 120 || r.height < 40) continue;
+        let host = "";
+        try { host = new URL(frame.src, location.href).host.toLowerCase(); } catch (e) {}
+        frames.push({ host, spot: [edge[0] + r.x, edge[1] + r.y, r.width, r.height] });
+      }
+      return { frames, host: (location.host || "").toLowerCase(), path: location.origin + location.pathname };
+    });
+    const at = win.bounds();
+    (found.frames || []).forEach(function (frame) {
+      frame.box = [at.x + frame.spot[0], at.y + frame.spot[1], frame.spot[2], frame.spot[3]];
+      delete frame.spot;
+    });
+    return found;
+  },
+
   login_field(req) {
     const { win, tab } = tabOf(req);
     return onScreen(win, page(tab, function (a) {

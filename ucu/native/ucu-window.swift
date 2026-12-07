@@ -1208,6 +1208,10 @@ final class Watcher {
             readChoices(wait: command["wait"] as? Double ?? 1.5, unlike: command["unlike"] as? String,
                         after: command["after"] as? Int, id: id)
         }
+        if command["fields"] != nil, let id = command["id"] {
+            entryFields(command["app"] as? String ?? "", number: command["window"] as? Int ?? 0,
+                        within: command["within"] as? [Double], id: id)
+        }
         if let name = command["touchPick"] as? String, let touch {
             // The server presses a row now: the sheet that opens is the one it asked for, if it names that account.
             (touch.picked, touch.says, touch.judged) = (true, name.isEmpty ? nil : name, false)
@@ -1759,28 +1763,69 @@ final class Watcher {
         return found
     }
 
-    // Under its accounts Safari's list has a row that leads on, and two such rows look alike: one shows the rest of
-    // the accounts saved for the site, in the same list, and the other opens every password the user has, which
-    // nobody presses here. Only their words differ, and those are in the user's language, or in the one they chose
-    // for Safari. So the words are read from Safari's own tables, in every language it has: the row for all
-    // passwords, the row for the rest of a site's, and that row where it names the site. The system's own AutoFill
-    // words its row for all passwords the same way, and is read too. Where no table can be read, no row is known,
-    // and none is pressed. Measured on Safari 27.2, 1 December 2026.
+    // Under its accounts Safari's list has rows that lead on, and they look alike: one shows the rest of the accounts
+    // saved for the site, in the same list, one opens every password the user has, and one asks another device for
+    // a passkey. Nobody presses the last two here. Only their words differ, and those are in the user's language, or
+    // in the one they chose for Safari. So the words are read from Safari's own tables, in every language it has:
+    // the row for all passwords, the row for the rest of a site's, that row where it names the site, and the row
+    // for a device nearby. The system's own AutoFill words its row for all passwords the same way, and is read too.
+    // Where no table can be read, no row is known, and none is pressed. Measured on Safari 27.2, 1 December 2026.
+    //
+    // An account's own row has its name and, under it, the site it was saved for. Where the page asks for a passkey
+    // too, Safari puts its own words there instead: that this is a passkey, or a password, for this website, or a
+    // passkey for a site it names (measured on 7 December 2026). Those words are read from the same tables, so
+    // that such a row is known as this website's whatever the language.
     struct RowWords {
         var all = Set<String>(), rest = Set<String>(), restAround = [(before: String, after: String)]()
+        var device = Set<String>(), here = [String: String](), hereAround = [(parts: [String], kind: String)]()
+        var named = [(parts: [String], kind: String)]()
 
         func leads(_ text: String) -> String? {
             if all.contains(text) { return "all" }
+            if device.contains(text) { return "device" }
             if rest.contains(text) { return "rest" }
             let named = restAround.contains {
                 text.count > $0.before.count + $0.after.count && text.hasPrefix($0.before) && text.hasSuffix($0.after)
             }
             return named ? "rest" : nil
         }
+
+        // What an account's row says under its name, when that is Safari's own words and not a site: the kind of
+        // account, whether it is this website's, and the site where the words name one.
+        func told(_ text: String) -> (kind: String, here: Bool, site: String?)? {
+            if let kind = here[text] { return (kind, true, nil) }
+            for form in hereAround where Self.names(in: text, around: form.parts) != nil { return (form.kind, true, nil) }
+            for form in named {
+                if let site = Self.names(in: text, around: form.parts)?.first { return (form.kind, false, site) }
+            }
+            return nil
+        }
+
+        // The names a text holds where its words have gaps for them, or nil when it isn't worded that way.
+        static func names(in text: String, around parts: [String]) -> [String]? {
+            guard parts.count >= 2, parts.joined().count >= 3, text.hasPrefix(parts[0]) else { return nil }
+            var left = text.dropFirst(parts[0].count), found = [String]()
+            for (index, part) in parts.enumerated().dropFirst() {
+                if index == parts.count - 1 {
+                    guard left.hasSuffix(part) else { return nil }
+                    found.append(String(left.dropLast(part.count)))
+                } else {
+                    guard !part.isEmpty, let gap = left.range(of: part) else { return nil }
+                    found.append(String(left[..<gap.lowerBound]))
+                    left = left[gap.upperBound...]
+                }
+            }
+            return found.contains("") ? nil : found
+        }
     }
 
-    static let allPasswordsKeys = ["Other Passwords…", "Passwords…", "Passwords & Verification Codes…"]
-    static let restOfSiteKey = "Other Passwords for This Website…", restOfNamedSiteKey = "Other Passwords for %@…"
+    static let allPasswordsKeys = ["Other Passwords…", "Passwords…", "Passwords & Verification Codes…", "Other Accounts…"]
+    static let restOfSiteKeys = ["Other Passwords for This Website…", "Other Accounts for This Website…"]
+    static let restOfNamedSiteKeys = ["Other Passwords for %@…", "Other Accounts for %@…"]
+    static let nearbyDeviceKeys = ["Passkey from Nearby Device…"]
+    static let hereKeys = ["Passkey for this website": "passkey", "Password for this website": "password"]
+    static let hereAroundKeys = ["Passkey for this website — %@": "passkey"]
+    static let namedSiteKeys = [("Passkey for %@ — %@", "passkey"), ("Passkey for %@", "passkey")]
     var rowWords = [pid_t: RowWords]()
 
     func rowWords(for app: NSRunningApplication) -> RowWords {
@@ -1796,12 +1841,24 @@ final class Watcher {
             for name in tables where name.hasSuffix(".lproj") {
                 guard let table = NSDictionary(contentsOfFile: "\(folder)/\(name)/Localizable.strings") else { continue }
                 for key in Self.allPasswordsKeys { if let text = table[key] as? String { words.all.insert(text) } }
-                if let text = table[Self.restOfSiteKey] as? String { words.rest.insert(text) }
-                if let text = table[Self.restOfNamedSiteKey] as? String, let name = text.range(of: "%@") {
-                    words.restAround.append((String(text[..<name.lowerBound]), String(text[name.upperBound...])))
+                for key in Self.nearbyDeviceKeys { if let text = table[key] as? String { words.device.insert(text) } }
+                for key in Self.restOfSiteKeys { if let text = table[key] as? String { words.rest.insert(text) } }
+                for key in Self.restOfNamedSiteKeys {
+                    if let text = table[key] as? String, let name = text.range(of: "%@") {
+                        words.restAround.append((String(text[..<name.lowerBound]), String(text[name.upperBound...])))
+                    }
+                }
+                for (key, kind) in Self.hereKeys { if let text = table[key] as? String { words.here[text] = kind } }
+                for (key, kind) in Self.hereAroundKeys {
+                    if let text = table[key] as? String { words.hereAround.append((text.components(separatedBy: "%@"), kind)) }
+                }
+                for (key, kind) in Self.namedSiteKeys {
+                    if let text = table[key] as? String { words.named.append((text.components(separatedBy: "%@"), kind)) }
                 }
             }
         }
+        // A text that words two rows, in two languages, is the one nobody presses.
+        words.rest.subtract(words.all.union(words.device))
         let system = "/System/Library/PrivateFrameworks/AutoFillUI.framework/Versions/A/Resources/Localizable.loctable"
         for (_, table) in NSDictionary(contentsOfFile: system) ?? [:] {
             guard let table = table as? [String: Any] else { continue }
@@ -1809,7 +1866,8 @@ final class Watcher {
         }
         rowWords[app.processIdentifier] = words
         log("read how \(app.localizedName ?? "?") words the rows under its list of accounts: "
-            + "\(words.all.count) for all passwords, \(words.rest.count + words.restAround.count) for the rest of a site's")
+            + "\(words.all.count) for all passwords, \(words.rest.count + words.restAround.count) for the rest of a site's, "
+            + "\(words.device.count) for a device nearby, \(words.here.count) for an account of this website")
         return words
     }
 
@@ -1839,10 +1897,53 @@ final class Watcher {
                 var said: [String: Any] = ["texts": texts, "at": [Double(place.midX), Double(place.midY)],
                                            "selected": flag(row, kAXSelectedAttribute)]
                 if texts.count == 1, let leads = words.leads(texts[0]) { said["to"] = leads }
+                if texts.count >= 2, let told = words.told(texts[1]) {
+                    said["kind"] = told.kind
+                    if told.here { said["here"] = true }
+                    if let site = told.site { said["site"] = site }
+                }
                 return said
             })
         }
         return nil
+    }
+
+    // The fields for typing in the page a window shows, as the app's own tree has them, from the top: where each
+    // is on the screen, whether it is one for a password, and whether it holds something, never what. A page's
+    // script can't read a form that sits in a frame of another site, and can't say where its fields are; the tree
+    // has them all the same (measured on Safari 27.2, 7 December 2026). `within` keeps to the fields in one part of
+    // the screen, which is how the server asks for those of one frame.
+    func entryFields(_ query: String, number: Int, within: [Double]?, id: Any) {
+        guard let app = running(query), let window = window(of: app, numbered: number) else {
+            return emit(["id": id, "fields": NSNull(), "state": "unknown"])
+        }
+        let part = within.flatMap { $0.count == 4 ? CGRect(x: $0[0], y: $0[1], width: $0[2], height: $0[3]) : nil }
+        var fields = [(box: CGRect, said: [String: Any])](), queue: [(AXUIElement, Bool)] = [(window, false)]
+        var visited = 0, page = false
+        let began = Date()
+        while visited < queue.count, visited < 6000, -began.timeIntervalSinceNow < 1.5 {
+            let (element, inPage) = queue[visited]
+            visited += 1
+            let role: String = attribute(element, kAXRoleAttribute) ?? ""
+            let isPage = inPage || role == "AXWebArea"
+            page = page || isPage
+            if inPage, role == kAXTextFieldRole, let box = Self.frame(of: element), box.width > 8, box.height > 8,
+               (attribute(element, kAXEnabledAttribute) as Bool?) != false,
+               part?.contains(CGPoint(x: box.midX, y: box.midY)) != false {
+                let subrole: String = attribute(element, kAXSubroleAttribute) ?? ""
+                if subrole != kAXSearchFieldSubrole {
+                    let holds = (attribute(element, kAXValueAttribute) as String?)?.isEmpty == false
+                    fields.append((box, ["at": [Double(box.midX), Double(box.midY)],
+                                         "secure": subrole == kAXSecureTextFieldSubrole, "holds": holds,
+                                         "dom": (attribute(element, "AXDOMIdentifier") as String?) ?? "",
+                                         "focused": flag(element, kAXFocusedAttribute)]))
+                }
+            } else if role != kAXTextFieldRole {
+                queue += ((attribute(element, kAXChildrenAttribute) as [AXUIElement]?) ?? []).map { ($0, isPage) }
+            }
+        }
+        fields.sort { ($0.box.minY, $0.box.minX) < ($1.box.minY, $1.box.minX) }
+        emit(["id": id, "fields": fields.prefix(12).map(\.said), "page": page])
     }
 
     // How a list reads, as a number: the server sends it back to hear of the list once it reads otherwise.

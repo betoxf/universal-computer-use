@@ -52,6 +52,7 @@ watched = []  # each time the server waited at a passkey sheet
 begun = []  # each time the server asked for the front to press in a window out of sight
 picked = []  # the account whose row the server said it presses
 listed = []  # each time the server read the rows of a list of saved accounts
+asked_fields = []  # each time the server asked for the fields of a page
 ALL_PASSWORDS, REST_OF_SITE = "Otras contraseñas…", "Otras contraseñas de este sitio web…"
 writing = threading.Lock()
 
@@ -99,12 +100,45 @@ def account_rows(saved, grown):
     else:
         count = saved.get("suggested", len(accounts))
         shown, leads_on = accounts[:count], REST_OF_SITE if count < len(accounts) else ALL_PASSWORDS
-    rows = [{"texts": list(found), "at": [700, 340 + 42 * index], "selected": index == 0}
+    # An account of three parts has the browser's own words under its name, and their kind: a passkey or a
+    # password "for this website", which is how a page that takes a passkey lists them.
+    rows = [{"texts": list(found[:2]), "at": [700, 340 + 42 * index], "selected": index == 0,
+             **({"kind": found[2], "here": True} if len(found) > 2 else {})}
             for index, found in enumerate(shown)]
     bottom = 340 + 42 * len(shown)
     leads = {} if saved.get("words") == "unknown" else {"to": "rest" if leads_on == REST_OF_SITE else "all"}
+    device = [{"texts": ["Passkey from Nearby Device…"], "at": [700, bottom + 42], "selected": False, "to": "device"}] \
+        if saved.get("device") else []
     return rows + [{"texts": [], "at": [700, bottom], "selected": False},
-                   {"texts": [leads_on], "at": [700, bottom + 20], "selected": False, **leads}]
+                   {"texts": [leads_on], "at": [700, bottom + 20], "selected": False, **leads}] + device
+
+
+def frame_fields():
+    """The fields of a form in a frame, as the browser's own tree has them: $HOME/frame-fields, or one name field."""
+    home = os.environ["HOME"]
+    if os.path.exists(os.path.join(home, "frame-left")):
+        return []
+    said = os.path.join(home, "frame-fields")
+    if os.path.exists(said):
+        return json.load(open(said))
+    return [{"at": [640, 300], "secure": False, "holds": False, "dom": "account", "focused": False}]
+
+
+def frame_ends():
+    """What a sign-in in a frame comes to once its sheet took the touch, as $HOME/frame-outcome says: the page
+    leaves its form, its fields are filled, or nothing happens. None where the form is in no frame."""
+    home = os.environ["HOME"]
+    said = os.path.join(home, "frame-outcome")
+    if not os.path.exists(said):
+        return None
+    outcome = open(said).read().strip()
+    if outcome == "left":
+        open(os.path.join(home, "frame-left"), "w").close()
+    elif outcome == "filled":
+        fields = [{**found, "holds": True} for found in frame_fields()]
+        with open(os.path.join(home, "frame-fields"), "w") as handle:
+            json.dump(fields, handle)
+    return outcome
 
 
 def fill_login(name, **how):
@@ -131,7 +165,7 @@ def watch_account_sheet(command):
         fill_login("", password="k")
     elif plan == "slow":  # the browser is still typing the password when the sheet has closed
         fill_login(name, after=time.time() + 0.7)
-    elif state == "closed" and plan != "refused":
+    elif state == "closed" and plan != "refused" and frame_ends() is None:
         fill_login("someone@else.test" if plan == "misfilled" else name)
     send({**answer, "state": state, "escaped": state == "timeout"})
     send({"event": "touch", "sheet": False, "state": state})
@@ -192,6 +226,11 @@ def answer(command):
         fronts.append(command)  # a click at a place asks twice: for the step, then for the place
         typed = {"typed": True} if name.startswith("Keys") and len(fronts) > 2 else {}
         send({"id": command["id"], "front": "Mail" if elsewhere else name, **covered, **typed})
+    elif "fields" in command:
+        if touch_plan() == "old":  # a helper from before it could read a page's fields says nothing
+            return
+        asked_fields.append(command)
+        send({"id": command["id"], "fields": frame_fields(), "page": True})
     elif "choices" in command:
         if touch_plan() == "old":  # a helper from before it could read such a list says nothing
             return

@@ -523,7 +523,14 @@ Sensitive actions don't need to interrupt your window or put passwords and API k
   Safari uses the accounts Safari has saved in Passwords. The agent's tab goes to its private desktop, ucu presses
   the login field there as a user would, and reads the list Safari puts up under it: each account's name and the
   site it was saved for. One account saved for the page's own address is filled without asking which. Of several,
-  the agent gets the names as `accounts` and calls `fill` again with `account`. A name the page already holds, in
+  the notch asks you `"Which account?"` with one row for each, and your click on a row is the answer. Safari's list
+  is taken down while you read, so your app has the front back, and opened again for the account you chose. The
+  notch app keeps the account that signed in as that site's (in `auth-prefs.json`, beside the vault), and the next
+  sign-in there takes it without asking and comes before a login in ucu's own vault. An account the agent names
+  with `account` is filled without a question and doesn't replace the one the site has. When you close the
+  question, nothing is filled and the agent is told so. When nobody answers in 90 seconds, when Safari lists more
+  than six accounts, or when the notch app is from before it could ask, the agent gets the names as `accounts`
+  and calls `fill` again with `account`. A name the page already holds, in
   its field or kept from the page before, chooses the account too. Safari then asks for Touch ID in a sheet of that
   hidden window, the notch says `"Sign in to example.com"`, and you touch the sensor, as for a passkey. Safari fills
   the form itself. ucu never gets the password. It reads whether the password field carries Safari's own mark of
@@ -549,6 +556,19 @@ Sensitive actions don't need to interrupt your window or put passwords and API k
   is up. Where Safari lists no
   account, for a site it has nothing saved for or a password page that shows it no user name, `fill` asks at the
   notch as before. This is built for Safari only, and measured on Safari 27.2.
+
+  A sign-in form in a frame of another site, as on a page that embeds its identity provider's form, has no field
+  the page's script can reach. ucu finds the field in Safari's own accessibility tree instead and presses it the
+  same way. It types nothing into such a form and reads nothing from it. Where the page takes a passkey too,
+  Safari says under each name `"Passkey for this website"` or `"Password for this website"`, which ucu reads in
+  every language, and the one account Safari suggests under those words is filled without asking which. An account
+  saved for the site the frame's host is part of (`example.com` for a frame from `id.example.com`) counts as this
+  site's. Whether the sign-in went through is read from the page: `signed_in: true` when it left its form, which
+  is how a passkey ends, or `filled` with `submitted: false` when the fields hold something new. ucu doesn't send a
+  form in a frame, and the page's hold on Return doesn't reach into one, so the agent presses the form's own
+  button next. A page that still shows its form after 10 seconds is reported as such, and nothing is pressed a
+  second time. A passkey in a frame was measured once with a real touch. A password in a frame has run only
+  against stand-ins.
 - **Quick notch approvals:** for actions such as clicking `"Continue with Google"` or pasting a secret to a new target,
   the notch expands quietly without stealing focus (`Approve` / `Show` / `Deny`, or `⌃⌥↵` / `⌃⌥⎋`).
 - **Remembered logins & blind API keys:** logins and captured secrets live in an AES-256-GCM encrypted vault

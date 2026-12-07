@@ -146,12 +146,19 @@ LIST_TRIES = 3        # times the list is opened in one call, when the user got 
 LIST_PAUSE = "Pause a moment"  # what the notch says while the user types and no account is chosen yet
 FILL_SHEET_OPENS = 2  # seconds the browser has to ask for the touch once a row is pressed: Safari took 0.5 to 0.9
 FILL_SETTLES = 2      # seconds it has to finish filling once it began: Safari typed a password in 0.06 to 0.12
+# Seconds a page has to leave a sign-in form in a frame once the touch is given: Apple's took 4.
+FRAME_SETTLES = float(os.environ.get("UCU_FRAME_SETTLES") or 10)
+FIELDS_TIMEOUT = 3    # seconds ucu-window has to read a page's fields from the browser's own tree
 ACCOUNT_FILLED = ("{} filled the account it has saved for this site, at the user's touch where it asked for one. "
                   "The password never left the browser. Read the page to see where the sign-in went.")
 ACCOUNTS_NOTE = ("{} has these accounts saved for this site, and none was filled. Call `vault` (op: \"fill\") again "
                  "with `account` set to the `user` of the one this task is for: it is filled at the user's touch. "
                  "If the task doesn't say which, ask the user.")
 ACCOUNTS_MORE = " It may have more of them than it listed: the user name of any of those works as `account` too."
+ACCOUNT_DECLINED = ("The notch asked the user which of the accounts {} has saved for this site to sign in with, and "
+                    "they chose none. Ask them how they want to sign in.")
+CHOICE_ROWS = 6       # accounts the notch asks about at once: with more, the agent hears their names instead
+CHOICE_NOTE = "{} fills it at your touch. The agent never sees the password."
 ACCOUNT_MISTAKEN = ("Each time an account's row was pressed, {} filled nothing or asked for the touch for something "
                     "else, which was cancelled. `show` the user the tab and ask them to sign in there.")
 ACCOUNT_OTHER_SITE = ("{} offers one account here, saved for {} and not for this page's own address, so it wasn't "
@@ -166,6 +173,14 @@ ACCOUNT_UNTAKEN = ("The row of {1} was pressed in {0}'s list, and it asked for n
                    "page, which may have changed, and try again.")
 ACCOUNT_MISFILLED = ("{} filled another account than {}, so what it filled was taken out again and nothing was "
                      "sent. Try again, or `show` the user the tab.")
+ACCOUNT_SIGNED_IN = ("{} signed in with the {} it has saved for this site, at the user's touch: the page left its "
+                     "sign-in form. Nothing of it passed through ucu. Read the page to see where it went.")
+FRAME_FILLED = ("{} filled the account it has saved for this site, at the user's touch, in a form that sits in a frame "
+                "of {}, where a page's script reaches nothing. The password never left the browser, and the form "
+                "wasn't sent. Read the page, and send the form as the page offers.")
+FRAME_STAYED = ("{}'s sheet for {} closed, and {} s later the page still shows its sign-in form: the touch was "
+                "refused, the sheet was cancelled, or the page takes longer than that. Nothing was tried again, so "
+                "that the user isn't asked twice. Read the page before you call this again.")
 ACCOUNT_PAGE_LEFT = ("The page no longer shows a login field: it went on while {} had its list of saved accounts up, "
                      "which a key of the user's can do. Nothing was filled. Read the page, and go back to the "
                      "sign-in if it isn't signed in.")
@@ -321,8 +336,8 @@ passkey button out of the user's sight, and the notch asks for their touch only 
 - For logins, passwords, API keys and tokens, use `vault` so raw secrets never enter chat: `vault` (op: "fill") \
 autofills saved logins autonomously on matching domains or asks the user right in the notch (with "Remember for \
 future times"). In Safari it first offers the accounts Safari itself has saved in Passwords: the one saved for the \
-site is filled once the user touches the sensor, which the notch asks for, and of several you get the names as \
-`accounts` and call it again with `account`. `vault` (op: "capture") reads a newly created API key blindly (or \
+site is filled once the user touches the sensor, which the notch asks for. Of several, the notch asks the user \
+which, and the site keeps it. If you get the names as `accounts` instead, call it again with `account`. `vault` (op: "capture") reads a newly created API key blindly (or \
 intercepts a Copy button without \
 touching the user's clipboard) and returns only an id; `vault` (op: "paste") puts that id into a browser field, a \
 native app field, or a `.env` file.
@@ -3520,6 +3535,7 @@ class Server:
 
             # 1) Check smart per-site sign-in plan (remembered Google/Passkey preference, global Google rule,
             #    saved account chooser, learned 2-step email identity, or saved Vault login matching optional `account`)!
+            plan = {}
             if not arguments.get("id") and not arguments.get("force_prompt"):
                 plan = self.island.try_call({
                     "op": "auth_plan",
@@ -3546,8 +3562,16 @@ class Server:
                     return self.passkey_sign_in(workspace, arguments, host, plan.get("source"))
                 # Passkey available on the page (and no site preference / saved login / quick session took priority):
                 # auto-click Passkey immediately so the user only taps Touch ID!
-                if has_passkey and plan_action not in ("password", "oauth", "quick_login"):
+                if has_passkey and plan_action not in ("password", "oauth", "quick_login", "saved_account"):
                     return self.passkey_sign_in(workspace, arguments, host, "passkey_auto")
+
+            # The account of the browser's own that signed in here before comes first, where no other was asked for.
+            usual = plan if plan.get("action") == "saved_account" and plan.get("account") else None
+            tried = bool(usual and not account and not arguments.get("use_browser_passwords"))
+            if tried:
+                offered = self.saved_account(workspace, arguments, host, account, timeout, usual)
+                if offered is not None:
+                    return offered
 
             resolved = self.island.call({
                 "op": "vault_resolve",
@@ -3573,8 +3597,8 @@ class Server:
                                 "asking the user for a password; call vault(op: \"fill\", force_prompt: true) only if "
                                 "a password is still required afterwards.",
                     }, ensure_ascii=False)}]
-                if not arguments.get("force_prompt") and not arguments.get("use_browser_passwords"):
-                    offered = self.saved_account(workspace, arguments, host, account, timeout)
+                if not arguments.get("force_prompt") and not arguments.get("use_browser_passwords") and not tried:
+                    offered = self.saved_account(workspace, arguments, host, account, timeout, usual)
                     if offered is not None:
                         return offered
                 if arguments.get("use_browser_passwords"):
@@ -3795,24 +3819,38 @@ class Server:
 
     # --- the accounts the browser has saved itself --------------------------
     @staticmethod
-    def listed(rows):
+    def listed(rows, address=None):
         """What a list of saved accounts holds, told by the shape of its rows, whatever language they are in: a row
         with two texts is an account, its name and the site it was saved for, and a row with one leads on, to where
         its `to` says when ucu-window knows the browser's words for it. Return the accounts, each with its row, and
         the rows that lead on."""
-        accounts = [{"user": row["texts"][0], "site": row["texts"][1], "row": row}
-                    for row in rows if len(row.get("texts") or []) >= 2]
+        accounts = []
+        for row in rows:
+            texts = row.get("texts") or []
+            if len(texts) < 2:
+                continue
+            # Under an account's name Safari says the site it was saved for, or, where the page takes a passkey too,
+            # that it is a passkey or a password for this website: ucu-window tells those words from a site's name.
+            found = {"user": texts[0], "site": address if row.get("here") and address else row.get("site") or texts[1],
+                     "row": row}
+            found.update({key: row[key] for key in ("kind", "here") if row.get(key)})
+            accounts.append(found)
         return accounts, [row for row in rows if len(row.get("texts") or []) == 1]
 
     @staticmethod
     def same_site(site, address):
-        """Whether an account was saved for the very address a page is at."""
+        """Whether an account was saved for the address a page is at: for that very address, or for the site the
+        address is a part of, as Safari says "example.com" under an account it offers at login.example.com. A port
+        is part of an address, and a site with one is only ever that address."""
         def bare(text):
             text = str(text or "").strip().casefold()
             return text[4:] if text.startswith("www.") else text
-        return bool(site) and bare(site) == bare(address)
+        site, address = bare(site), bare(address)
+        if not site or site == address:
+            return bool(site)
+        return ":" not in site and "." in site and address.split(":")[0].endswith("." + site)
 
-    def saved_account(self, workspace, arguments, host, account, limit=TOUCH_LIMIT):
+    def saved_account(self, workspace, arguments, host, account, limit=TOUCH_LIMIT, usual=None):
         """Sign in with an account the browser has saved itself, without bringing the user the page and without the
         password ever reaching ucu. In the chat's tab on its private desktop the login field is pressed as a user
         would press it, the browser lists its accounts for the page, the row of the one that is meant is pressed,
@@ -3825,7 +3863,19 @@ class Server:
         suggests, and a row below shows the rest of the site's accounts in the same list. With a name in the field
         it lists the accounts whose names begin with that. ucu-window says which row leads where, from Safari's own
         words for them, and the one that leads to every password the user has is never pressed (measured on Safari,
-        1 December 2026)."""
+        1 December 2026).
+
+        A sign-in form in a frame of another site has no field the page's script can find. There the field is found
+        in the browser's own tree and pressed the same way, and nothing is typed into it or read from it. Where the
+        page takes a passkey too, Safari says under an account's name that it is a passkey or a password for this
+        website. The one account Safari suggests under those words is filled without asking which, though it has
+        more for the site behind the row below: the notch names it when it asks for the touch (measured on Safari,
+        7 December 2026).
+
+        `usual` is the account that signed in on this site before, as the notch app keeps it: where the agent names
+        none it is the one, if the browser still lists it. Where several are listed and nothing says which, the
+        notch asks the user. The list is taken down for the time of the question, so that the browser doesn't keep
+        the front while they read, and opened again for the account they chose."""
         if workspace.tool != "safari" or not workspace.desktop_place():
             return None
         self.windows.start()
@@ -3835,25 +3885,35 @@ class Server:
         limit = max(10, min(float(limit or TOUCH_LIMIT), TOUCH_LIMIT))
         until, turn = time.monotonic() + limit, None
         typing, before, seen = wanted, None, None  # what goes into the field, what it held, the last list's window
+        kind = None  # "passkey" or "password", where the account that is meant was chosen as one of the two
+        known = (usual or {}).get("account")  # the account that signed in here before
+        pick = None  # the account the user chose at the notch
         interrupted = mistaken = 0
         prefer = None  # the field to press, when the one the page suggests brought no list
         held_return = False  # the page holds Return for the time of the sign-in, and is told when it is over
+        framed = False  # the form is in a frame the page's script can't read: its field comes from the app's tree
         self.touching = {"host": host, "limit": limit, "choosing": True}
         try:
             turn = self.front_turn()
             while interrupted < LIST_TRIES and mistaken < LIST_TRIES:
                 try:
+                    if framed:
+                        raise RuntimeError("the form is in a frame")
                     # Return is held in the page for as long as the sign-in may take, and a little longer.
                     request = {"op": "login_field", "reset": True,
                                "hold": round(max(10, until - time.monotonic())) + FILL_SETTLES + 10,
                                **({} if typing is None else {"username": typing}),
                                **({"prefer": prefer} if prefer else {})}
                     page, field = workspace.away_spot(request, arguments)
+                    held_return = True
                 except RuntimeError:
-                    if seen is None and not interrupted:
+                    first = seen is None and not interrupted
+                    found = self.frame_field(workspace, arguments, prefer) if framed or first else None
+                    if found is None and first:
                         return None  # a tab of the user's, or a page with no login field in sight
-                    raise ToolError(ACCOUNT_PAGE_LEFT.format(workspace.app)) from None
-                held_return = True
+                    if found is None:
+                        raise ToolError(ACCOUNT_PAGE_LEFT.format(workspace.app)) from None
+                    (page, field), framed = found, True
                 address = field.get("host") or host
                 before = (field.get("username_before") or "") if before is None else before
                 opened = self.open_account_list(workspace, page, field, until, seen)
@@ -3866,32 +3926,62 @@ class Server:
                     interrupted += 1
                     continue
                 seen = opened["window"]
-                accounts, leading = self.listed(opened["rows"])
+                accounts, leading = self.listed(opened["rows"], address)
                 # The account that is meant: the one the agent named, or the one whose name the page holds
                 # already, in its field or kept from the page before.
                 name = wanted or field.get("username") or None
                 rest = next((row for row in leading if row.get("to") == "rest"), None)
-                found = self.choose_account(accounts, name, address, False, bool(wanted)) if name else None
+                # With no name, the account that signed in here before is the one, and failing that the one
+                # account Safari suggests as this website's own, whatever is behind the row below it.
+                def before_here():
+                    return (self.choose_account(accounts, known, address, False, False, usual.get("kind"))
+                            if known and not name else None)
+                suggested = accounts[0] if not name and len(accounts) == 1 and accounts[0].get("here") else None
+                found = before_here() or (not known and suggested) or (
+                    self.choose_account(accounts, name, address, False, bool(wanted), kind) if name else None)
                 if rest and not found:  # the site has more accounts than are listed: all of them are read
                     grown = self.rest_of_accounts(workspace, opened, rest)
                     if grown == "interrupted":
                         interrupted += 1
                         continue
                     if grown:
-                        (accounts, leading), opened, rest = self.listed(grown["rows"]), grown, None
+                        (accounts, leading), opened, rest = self.listed(grown["rows"], address), grown, None
+                        suggested = suggested and next(  # its row, where it stands in the list as it is now
+                            (new for new in accounts if new.get("here") and new["user"] == suggested["user"]
+                             and new.get("kind") == suggested.get("kind")), None)
                 # Whether the list is all there is: it is where a row leads to all passwords and none to the rest.
                 more = bool(rest) or (bool(leading) and not any(row.get("to") == "all" for row in leading))
-                chosen = self.choose_account(accounts, name, address, more, bool(wanted))
+                chosen = (pick and next((new for new in accounts if all(new.get(key) == pick.get(key)
+                                                                       for key in ("user", "kind", "site"))), None)
+                          or before_here() or suggested
+                          or self.choose_account(accounts, name, address, more, bool(wanted), kind))
                 if chosen is None:
                     self.windows.send({"touchEnd": True})
                     if (field.get("username") or "") != before and field.get("has_username"):
                         workspace.tab_op({"op": "login_field", "username": before}, arguments, mutating=True)
-                    return self.accounts_reply(workspace, accounts, wanted, address, more)
-                outcome = self.fill_account(workspace, arguments, page, opened, chosen, host, until)
+                    turn.close()  # the front is anyone's while the user reads the question
+                    turn = None
+                    self.touching.update(shown=None)
+                    self.island.passkey(active=False)
+                    pick = None if wanted else self.ask_which(workspace, host, accounts, address, limit)
+                    if pick == "denied":
+                        return [{"type": "text", "text": json.dumps({
+                            "filled": [], "found": True, "host": address, "declined": True,
+                            "note": ACCOUNT_DECLINED.format(workspace.app)}, ensure_ascii=False)}]
+                    if not isinstance(pick, dict):
+                        return self.accounts_reply(workspace, accounts, wanted, address, more)
+                    typing = wanted = pick["user"]
+                    kind, until, turn = pick.get("kind"), time.monotonic() + limit, self.front_turn()
+                    continue
+                outcome = self.fill_account(workspace, arguments, page, opened, chosen, host, until,
+                                            field if framed else None)
                 if outcome == "interrupted":
                     interrupted += 1
                     continue
                 if outcome is not None:
+                    # The site's account from now on, unless the agent named another than the one it has.
+                    if pick or not known or not account:
+                        self.learn_account(host, chosen, outcome)
                     return outcome
                 mistaken += 1  # the sheet that came up wasn't this account's, and is gone: once more, by its name
                 typing, wanted = chosen["user"], wanted or chosen["user"]
@@ -3907,6 +3997,109 @@ class Server:
                     workspace.tab_op({"op": "login_state", "release": True}, arguments, mutating=False)
                 except (RuntimeError, ToolError):
                     pass
+
+    def ask_which(self, workspace, host, accounts, address, limit):
+        """Ask the user at the notch which of the accounts the browser lists to sign in with. The account they
+        chose, "denied" when they chose none, or None where nobody answered or the question can't be put: to one
+        account, to more than the notch shows at once, or to a notch app from before it could ask."""
+        if not 2 <= len(accounts) <= CHOICE_ROWS:
+            return None
+        options = []
+        for found in accounts:
+            passkey = found.get("kind") == "passkey"
+            where = "" if self.same_site(found["site"], address) else f"saved for {found['site']}"
+            options.append({"label": found["user"], "icon": "person.badge.key.fill" if passkey else "key.fill",
+                            "detail": ("Passkey" if passkey else "Password") + (f", {where}" if where else "")})
+        reply = self.island.try_call({"op": "choose", "title": "Which account?", "badge": host, "domain": host,
+                                      "note": CHOICE_NOTE.format(workspace.app), "options": options,
+                                      "timeout_seconds": limit}, timeout=limit + 10, start=True) or {}
+        index = reply.get("index")
+        if reply.get("decision") == "chosen" and isinstance(index, int) and 0 <= index < len(accounts):
+            return accounts[index]
+        return "denied" if reply.get("decision") == "denied" else None
+
+    def learn_account(self, host, chosen, outcome):
+        """Have the notch app keep the account that just signed in as this site's: the next sign-in here takes it
+        without asking which. Nothing is kept of a sign-in that filled nothing."""
+        said = json.loads(outcome[0]["text"])
+        if said.get("signed_in") or said.get("filled"):
+            self.island.try_call({"op": "set_auth_pref", "domain": host, "method": "saved_account",
+                                  "account": chosen["user"],
+                                  **({"kind": chosen["kind"]} if chosen.get("kind") else {})}, timeout=2.0)
+
+    def frame_state(self, workspace, arguments):
+        """What stands where a page has a frame its script can't read: the page's address, and for the first such
+        frame that has fields for typing, its site and those fields, as ucu-window reads them from the browser's
+        own tree. None where the page can't be asked, in a tab of the user's for one."""
+        try:
+            page, found = workspace.away_spot({"op": "login_frames"}, arguments)
+        except (RuntimeError, ToolError):
+            return None
+        state = {"page": page, "path": found.get("path"), "frames": len(found.get("frames") or []), "fields": []}
+        for frame in found.get("frames") or []:
+            said = self.windows.ask({"fields": True, "app": workspace.app, "window": page["window_id"],
+                                     "within": frame["box"]}, FIELDS_TIMEOUT)
+            if not isinstance((said or {}).get("fields"), list) or not said.get("page"):
+                state["unread"] = True  # ucu-window didn't say: that is not a frame without fields
+            elif said["fields"]:
+                state.update(fields=said["fields"], host=frame.get("host") or found.get("host"))
+                break
+        return state
+
+    def frame_field(self, workspace, arguments, prefer=None):
+        """The login field of a sign-in form that sits in a frame of another site, where login_field finds nothing:
+        the page and the field, as away_spot gives them for a form the script can read, or None. The name field is
+        the one above the password, and the password is pressed where the name is there already."""
+        state = self.frame_state(workspace, arguments)
+        fields = (state or {}).get("fields") or []
+        if not fields:
+            return None
+        secret = next((found for found in fields if found.get("secure")), None)
+        names = [found for found in fields if not found.get("secure")]
+        above = [found for found in names if secret and found["at"][1] <= secret["at"][1]]
+        name = above[-1] if above else names[0] if names else None
+        named = name and name.get("holds") and secret and not secret.get("holds")
+        target = secret if secret and (prefer == "password" or name is None or (named and prefer != "username")) else name
+        return state["page"], {"field": "password" if target is secret else "username", "point": target["at"],
+                               "has_username": bool(name), "has_password": bool(secret), "username": "",
+                               "username_before": "", "host": state.get("host"), "path": state.get("path"),
+                               "held": [bool(found.get("holds")) for found in fields]}
+
+    def frame_outcome(self, workspace, arguments, field, chosen, state, out, wait=FRAME_SETTLES):
+        """What became of a sign-in in a frame once its sheet is gone. A sheet that took the touch closes like one
+        that was cancelled, and no field can be asked for the browser's mark, so the page says it: it left its
+        form, which is how a passkey ends, or its fields hold something they didn't. Nothing is pressed again where
+        neither happens in time: the user would be asked for a second touch for what may be on its way."""
+        began, held, now, gone = time.monotonic(), field.get("held") or [], None, 0
+        while True:
+            now = self.frame_state(workspace, arguments) or now
+            fields = (now or {}).get("fields") or []
+            away = now is not None and not now.get("unread") and (not fields or now.get("path") != field.get("path"))
+            gone = gone + 1 if away else 0
+            left = gone >= 2  # read twice: a page that is drawing itself anew has no fields for a moment either
+            holds = [bool(found.get("holds")) for found in fields]
+            filled = (chosen.get("kind") != "passkey" and len(holds) == len(held)
+                      and any(new and not old for new, old in zip(holds, held)))
+            if left or filled or time.monotonic() - began >= wait:
+                break
+            time.sleep(0.3)
+        user, app = chosen["user"], workspace.app
+        if left:
+            out.update(filled=[], signed_in=True, touched=state == "closed",
+                       note=ACCOUNT_SIGNED_IN.format(app, "passkey" if chosen.get("kind") == "passkey" else "account"))
+        elif filled:
+            what = [("password" if found.get("secure") else "username")
+                    for found, new, old in zip(fields, holds, held) if new and not old]
+            out.update(filled=sorted(set(what), reverse=True), submitted=False, touched=state == "closed",
+                       note=FRAME_FILLED.format(app, now.get("host") or "another site"))
+            if "password" not in what:
+                out["needs_next_step"] = True
+        else:
+            out.update(filled=[], note=FRAME_STAYED.format(app, quoted(user), round(time.monotonic() - began)))
+        if left or filled:
+            self.island.toast(f"Signed in as {user} · {out['host']}" if left else f"Filled {user} · {out['host']}",
+                              icon="person.badge.key.fill")
+        return [{"type": "text", "text": json.dumps(out, ensure_ascii=False)}]
 
     def open_account_list(self, workspace, page, field, until, seen=None):
         """Give the browser the front in a pause of the user's, press the login field in the chat's window out of
@@ -3964,7 +4157,7 @@ class Server:
             return None
         return grown if len(self.listed(grown["rows"])[0]) > len(before) else None
 
-    def choose_account(self, accounts, name, address, more, asked=False):
+    def choose_account(self, accounts, name, address, more, asked=False, kind=None):
         """The account to fill, or None when it is the agent's to say which. A name chooses the account of that
         name: the one saved for this very address, or, where the agent gave the name itself (`asked`), one saved
         for another. A name the page merely holds doesn't reach an account saved elsewhere. With no name, only an
@@ -3973,7 +4166,10 @@ class Server:
         if name:
             named = [found for found in accounts if found["user"].casefold() == name.casefold()]
             here = [found for found in named if self.same_site(found["site"], address)]
-            return (here or (named if asked else []) or [None])[0]
+            fit = here or (named if asked else [])
+            # A passkey and a password can share a name: the kind that was asked for, or else the one Safari
+            # lists first.
+            return ([found for found in fit if kind and found.get("kind") == kind] or fit or [None])[0]
         if len(accounts) == 1 and not more and self.same_site(accounts[0]["site"], address):
             return accounts[0]
         return None
@@ -3981,7 +4177,8 @@ class Server:
     def accounts_reply(self, workspace, accounts, unknown, address, more):
         """What the agent hears of the accounts the browser offers when none was filled: their names and sites, and
         how to have one filled. None when it offers none, so that the caller asks for the password otherwise."""
-        offered = [{"user": found["user"], "site": found["site"]} for found in accounts]
+        offered = [{"user": found["user"], "site": found["site"],
+                    **({"kind": found["kind"]} if found.get("kind") else {})} for found in accounts]
         if not offered and not unknown:
             return None
         if unknown and not more:
@@ -3995,7 +4192,7 @@ class Server:
             out["more"] = True
         return [{"type": "text", "text": json.dumps(out, ensure_ascii=False)}]
 
-    def fill_account(self, workspace, arguments, page, opened, chosen, host, until):
+    def fill_account(self, workspace, arguments, page, opened, chosen, host, until, framed=None):
         """Press an account's row, wait at the sheet the browser asks for the touch in, and say what the page holds
         afterwards. Whether it worked is read from the page, as a sheet that was cancelled closes like one that took
         the touch. None when the sheet that came up was not this account's, and was cancelled: the caller chooses
@@ -4007,9 +4204,17 @@ class Server:
             touching.update(choosing=True)
             return "interrupted"  # the user got in before the press, and the list is gone
         left = max(10, until - time.monotonic())
-        ended = self.wait_at_fill_sheet(workspace, arguments, user, left)
+        ended = self.wait_at_fill_sheet(workspace, arguments, user, left, framed is not None)
         state = {"ended": "none"}.get(ended.get("state"), ended.get("state"))
         if state in ("wrong", "password") or (state == "none" and touching.get("ended") in ("wrong", "password")):
+            touching.update(choosing=True, ended=None)
+            return None
+        out = {"method": "saved_account", "host": host, "account": user, "source": workspace.tool}
+        if state == "none" and ended.get("interrupted") and framed is not None:
+            # The user got in as the row was pressed. Whether it took all the same, only the page can say.
+            said = self.frame_outcome(workspace, arguments, framed, chosen, state, out, wait=FILL_SETTLES)
+            if out.get("signed_in") or out.get("filled"):
+                return said
             touching.update(choosing=True, ended=None)
             return None
         if state == "none" and ended.get("interrupted"):  # the user got in as the row was pressed, and it didn't take
@@ -4017,7 +4222,6 @@ class Server:
             if not held.get("password_autofilled") and (held.get("username") or "").casefold() != user.casefold():
                 touching.update(choosing=True, ended=None)
                 return None
-        out = {"method": "saved_account", "host": host, "account": user, "source": workspace.tool}
         if state == "timeout":
             still = (self.windows.ask({"dialog": workspace.app, "window": page["window_id"]}, DIALOG_LOOK) or {})
             gone = ended.get("cancelled") or (ended.get("escaped") and not still.get("dialog"))
@@ -4026,6 +4230,8 @@ class Server:
             return [{"type": "text", "text": json.dumps(out, ensure_ascii=False)}]
         if state not in ("closed", "none"):
             raise ToolError(TOUCH_FAILED.format(workspace.app, state or "no answer"))
+        if framed is not None:
+            return self.frame_outcome(workspace, arguments, framed, chosen, state, out)
         # The browser types a password a character at a time. Nothing is judged, emptied or sent before it is done:
         # the password field carries the browser's mark then, and a page with no such field has its name.
         settles = time.monotonic() + FILL_SETTLES
@@ -4056,7 +4262,7 @@ class Server:
             self.island.toast(f"Filled {user} · {host}", icon="person.badge.key.fill")
         return [{"type": "text", "text": json.dumps(out, ensure_ascii=False)}]
 
-    def wait_at_fill_sheet(self, workspace, arguments, user, left):
+    def wait_at_fill_sheet(self, workspace, arguments, user, left, framed=False):
         """Wait with ucu-window at the sheet a browser asks for the touch in, and return how that ended. A browser
         that asks for none fills the password at once: the page is asked meanwhile, and once its password field
         carries the browser's mark and no sheet is up, the browser needn't keep the front for a sheet that isn't
@@ -4070,6 +4276,8 @@ class Server:
             waiter.join(0.2)
             if not waiter.is_alive() or self.touching.get("sheet"):
                 break
+            if framed:  # no field of the form can be asked whether the browser filled it
+                continue
             try:
                 held = workspace.tab_op({"op": "login_state"}, arguments, mutating=False)
             except (RuntimeError, ToolError):

@@ -39,6 +39,7 @@ class FakeIslandProxy(WatchingProxy):
                              "secret": "typed-in-notch-pass-99", "remember": True}
         self.passkey_events = []
         self.island_version = "fake-island 1"
+        self.next_choice = None  # what the user answers when asked which of several: None is a notch app that can't ask
 
         sock_path = Path(self.home.name) / "Library/Application Support/ucu/island.sock"
         sock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -103,14 +104,20 @@ class FakeIslandProxy(WatchingProxy):
                             "source": "site_pref", **({"account": acct or pref.get("account")} if (acct or pref.get("account")) else {})}
                 if pref["method"] == "passkey" and has_pk:
                     return {"ok": True, "action": "passkey", "auto": True, "source": "site_pref"}
+                if pref["method"] == "saved_account" and pref.get("account"):
+                    return {"ok": True, "action": "saved_account", "account": pref["account"], "auto": True,
+                            "source": "site_pref", **({"kind": pref["kind"]} if pref.get("kind") else {})}
             for prov in oauth:
                 if f"oauth:{prov.lower()}" in self.remembered_keys:
                     return {"ok": True, "action": "oauth", "provider": prov, "auto": True, "source": "global_oauth"}
             return {"ok": True, "action": "ask"}
         if op == "set_auth_pref":
             self.auth_prefs[(req.get("domain") or "").lower()] = {
-                "method": req.get("method"), "provider": req.get("provider"), "account": req.get("account")}
+                "method": req.get("method"), "provider": req.get("provider"), "account": req.get("account"),
+                "kind": req.get("kind")}
             return {"ok": True}
+        if op == "choose" and self.next_choice is not None:
+            return {"ok": True, **self.next_choice}
         if op == "account_list":
             return {"ok": True, "accounts": list(self.accounts.values())}
         if op == "account_save":
