@@ -22,6 +22,7 @@
     <a href="#see-it-work">See it work</a> ·
     <a href="#tools">Tools</a> ·
     <a href="#how-it-works">How it works</a> ·
+    <a href="#sign-in-with-a-touch">Sign in</a> ·
     <a href="#at-the-notch">At the notch</a> ·
     <a href="#how-fast-it-is">Speed</a> ·
     <a href="#faq">FAQ</a> ·
@@ -202,30 +203,55 @@ where closed apps open out of your sight, and the notch app asks you when a step
 | `ucu/scripts/ucu-chrome-host.py` | The extension's native messaging host. It relays between the extension and each chat's server over `~/Library/Application Support/ucu/chrome.sock`. |
 | [FORK.md](FORK.md) and the rest of this repository | [agent-desktop](https://github.com/vercel-labs/agent-desktop), the Rust engine UCU drives, with UCU's changes to it. |
 
+## Sign in with a touch
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="ucu/assets/readme/sign-in-dark.png">
+    <img src="ucu/assets/readme/sign-in-light.png" alt="Three steps beside pictures of the notch. 1, Choose the account: the notch asks Which account? for github.com and lists a passkey and two passwords, each with a Use button. 2, Touch the sensor: the notch shows a Touch ID mark and Sign in to github.com. 3, Signed in: the notch shows Signing in, then a green check and Done." width="880">
+  </picture>
+</p>
+
+When a site in Safari asks for a sign-in, the agent calls `vault` with `op: "fill"`. Where UCU's own vault holds no
+login for the site, UCU uses what Safari has saved in Passwords. The page stays in the agent's hidden tab the whole
+time:
+
+1. **Choose the account.** UCU reads the accounts Safari lists for the site. One account saved for that site is used
+   without a question. With several, the notch asks `"Which account?"` and you click **Use** on a row.
+2. **Touch the sensor.** Safari asks for Touch ID in a sheet of the hidden window, and the notch names the site. macOS
+   reads a finger only for the app in front, so UCU waits for a pause in your typing and gives your app back when
+   you move again.
+3. **Signed in.** Safari fills the form itself, so UCU and the agent never get the password. The notch app remembers
+   the account you chose for that site, and the next sign-in there doesn't ask which.
+
+A passkey signs in the same way. This is built for Safari and measured on Safari 27.2. In Chrome, the agent's window
+comes to you and you touch there. Timings and limits are in the
+[full reference](ucu/README.md#notch-island--encrypted-vault).
+
 ## At the notch
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="ucu/assets/readme/notch-dark.png">
-    <img src="ucu/assets/readme/notch-light.png" alt="Illustration of two notch states. Left: the notch shows a Touch ID mark and the words Sign in to example.com. Right: a list titled ucu access, 2 to grant, with rows for Accessibility, Screen Recording, Control of Safari and Safari's Allow JavaScript from Apple Events, Open Settings buttons, and a Later button." width="880">
+    <img src="ucu/assets/readme/notch-light.png" alt="Five pictures of the notch. Three colored agent cursors at the left of the notch. A preview under the notch of the browser window one agent is working in, with its name and what it is doing. An approval with Allow, deny, Always everywhere and View buttons. A login form titled Sign in to github.com, stored encrypted in the UCU vault and hidden from the agent. A list titled ucu access, 2 to grant, with a row for each permission and Open Settings buttons." width="880">
   </picture>
 </p>
 
 Sensitive steps don't interrupt your window or put passwords and API keys into the chat:
 
+- **Who is working:** each agent's cursor sits at the notch while it works. Hover one to see what that agent sees,
+  and click the preview to bring that app to you.
 - **Approvals:** for a step such as clicking `"Continue with Google"`, the notch opens without taking focus, and you
   allow or deny it there, or with `⌃⌥↵` and `⌃⌥⎋`.
-- **Passkeys and saved accounts:** in Safari, the Touch ID sheet opens where you don't see it, the notch names the
-  site, and you touch the sensor. An account Safari has saved is filled by Safari itself, so UCU never gets the
-  password. In Chrome, the agent's window comes to you and you touch there.
 - **Encrypted vault:** logins and captured API keys live in an AES-256-GCM vault whose key is in the macOS Keychain.
-  An agent gets an id and a masked preview, never the secret.
+  A login you type at the notch is kept there. An agent gets an id and a masked preview, never the secret.
 - **Permission list:** when a chat starts and something is missing, the notch lists what each permission is for and
   opens the right pane. UCU grants nothing itself.
-- **Who is working:** each agent's cursor sits at the notch while it works. Hover one to see what that agent sees.
 
-`./ucu island demo passkey` previews a prompt, and `./ucu vault list` shows what the vault holds. Timings, limits and
-what was measured are in the [full reference](ucu/README.md#notch-island--encrypted-vault).
+The pictures in these two sections are the notch app's own drawing of each state, with sample names.
+`~/.local/bin/ucu-island render-preview notch.png` draws them all into a file and puts nothing on your screen.
+`./ucu island demo passkey` previews a prompt at your notch, and `./ucu vault list` shows what the vault holds. The
+[full reference](ucu/README.md#notch-island--encrypted-vault) has the rest.
 
 ## How fast it is
 

@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>UCU sign-in at the notch</title>
+<link rel="stylesheet" href="shared.css">
+<style>
+  .stage { width: 1100px; height: 620px; }
+  .steps { position: absolute; left: 56px; right: 44px; top: 40px; display: grid; grid-template-columns: 1fr 616px; column-gap: 40px; row-gap: 22px; align-items: center; }
+  .rail { position: absolute; left: 69px; top: 150px; bottom: 150px; width: 2px; background: var(--line-2); }
+  .step { position: relative; padding-left: 44px; }
+  .step .n { position: absolute; left: 0; top: -2px; width: 28px; height: 28px; border-radius: 50%; background: var(--ink); color: var(--paper); font-size: 14px; font-weight: 700; display: grid; place-items: center; box-shadow: 0 0 0 6px var(--paper); }
+  .step h3 { font-family: -apple-system, "SF Pro Display", "Helvetica Neue", Arial, sans-serif; font-size: 23px; line-height: 1.15; letter-spacing: -0.02em; font-weight: 700; }
+  .step p { margin-top: 8px; font-size: 14.5px; line-height: 1.5; color: var(--ink-2); max-width: 310px; }
+  .shots { display: grid; gap: 10px; }
+  .shot { border-radius: 16px; border: 5px solid #000; overflow: hidden; background: #000; box-shadow: var(--shadow); }
+  .shot img { display: block; width: 100%; }
+  html.dark .shot { outline: 1px solid rgba(240, 239, 236, 0.16); }
+</style>
+</head>
+<body>
+<div class="stage">
+  <div class="rail"></div>
+  <div class="steps">
+    <div class="step">
+      <div class="n">1</div>
+      <h3>Choose the account</h3>
+      <p>Where Safari has several saved for the site, the notch asks which one. A single saved account is used without the question.</p>
+    </div>
+    <div class="shots"><div class="shot"><img src="shots/accounts.png" alt=""></div></div>
+
+    <div class="step">
+      <div class="n">2</div>
+      <h3>Touch the sensor</h3>
+      <p>Safari&rsquo;s Touch ID sheet opens out of your sight. The notch names the site and waits for a pause in your typing.</p>
+    </div>
+    <div class="shots"><div class="shot"><img src="shots/touch-ready.png" alt=""></div></div>
+
+    <div class="step">
+      <div class="n">3</div>
+      <h3>Signed in</h3>
+      <p>Safari fills the form itself, so the agent never gets the password. Next time on this site, only the touch is asked.</p>
+    </div>
+    <div class="shots">
+      <div class="shot"><img src="shots/touch-signing.png" alt=""></div>
+      <div class="shot"><img src="shots/touch-done.png" alt=""></div>
+    </div>
+  </div>
+</div>
+<script>if (location.search.includes("dark")) document.documentElement.classList.add("dark");</script>
+</body>
+</html>
