@@ -575,7 +575,7 @@ Sensitive actions don't need to interrupt your window or put passwords and API k
   from another host, Safari filled the name and the password into the frame at a real touch, once for the
   account picked at the notch and once for one the agent named, which the site then kept. Both runs reported
   only the name as filled: an empty password field gives its placeholder as its value, which read as filled
-  already. That reading is corrected and was checked on empty and typed fields, not with another touch.
+  already. With that reading corrected, a third touch reported the name and the password as filled.
 - **Quick notch approvals:** for actions such as clicking `"Continue with Google"` or pasting a secret to a new target,
   the notch expands quietly without stealing focus (`Approve` / `Show` / `Deny`, or `⌃⌥↵` / `⌃⌥⎋`).
 - **Remembered logins & blind API keys:** logins and captured secrets live in an AES-256-GCM encrypted vault
