@@ -1219,7 +1219,7 @@ final class Watcher {
         }
         if let name = command["dialog"] as? String, let id = command["id"] {
             answerDialog(name, number: command["window"] as? Int ?? 0, press: command["press"] as? String,
-                         type: command["type"] as? String, id: id)
+                         type: command["type"] as? String, inSight: command["inSight"] as? Bool ?? false, id: id)
         }
         if command["touchWatch"] != nil, let id = command["id"] {
             watchTouch(open: command["opens"] as? Double ?? 3, limit: command["limit"] as? Double ?? 90, id: id,
@@ -2298,11 +2298,12 @@ final class Watcher {
 
     // MARK: a dialog over a window the user can't see
 
-    // A page's dialog, or its browser's, that came up over a window the chat has out of the user's sight, where no
-    // one sees it. It is a sheet of the window, a part of the window that says it is a dialog, outside the page
-    // itself, which can hold thousands of elements and things it calls dialogs, or another window of the app that is
-    // a dialog and lies over this one.
-    func dialog(over window: AXUIElement, of app: NSRunningApplication) -> AXUIElement? {
+    // A page's dialog, or its browser's, that came up over a window. It is a sheet of the window, a part of the
+    // window that says it is a dialog, outside the page itself, which can hold thousands of elements and things it
+    // calls dialogs, or another window of the app that is a dialog and lies over this one. That last is taken only
+    // over a window on an agent's desktop (`inside` false): on the user's screen a dialog of another of the app's
+    // windows can lie over this one too.
+    func dialog(over window: AXUIElement, of app: NSRunningApplication, inside: Bool = false) -> AXUIElement? {
         // A browser that holds a dialog is slow to answer, and this runs where a click on the Dock is heard too.
         let until = Date() + 1.5
         AXUIElementSetMessagingTimeout(window, 0.5)
@@ -2316,7 +2317,7 @@ final class Watcher {
             if visited > 1, (attribute(element, kAXSubroleAttribute) as String?) == kAXDialogSubrole { return element }
             queue += attribute(element, kAXChildrenAttribute) as [AXUIElement]? ?? []
         }
-        guard let frame = Self.frame(of: window) else { return nil }
+        guard !inside, let frame = Self.frame(of: window) else { return nil }
         let others: [AXUIElement] = attribute(appElement(app.processIdentifier), kAXWindowsAttribute) ?? []
         return others.first { other in
             guard !CFEqual(other, window), let lies = Self.frame(of: other),
@@ -2353,13 +2354,18 @@ final class Watcher {
     }
 
     // Says what dialog is over the window, and presses one of its buttons when asked to, after typing into its field.
-    // Only over a window on an agent's desktop: a dialog before the user is theirs to answer.
-    func answerDialog(_ query: String, number: Int, press: String?, type: String?, id: Any) {
+    // Over a window on the user's screen only when the server says it has made sure the dialog is its chat's
+    // (`inSight`), as it does for a page it showed them, and then only a dialog inside that window. A press by
+    // accessibility answers it without taking the front or the pointer.
+    func answerDialog(_ query: String, number: Int, press: String?, type: String?, inSight: Bool, id: Any) {
         guard let app = running(query), let window = window(of: app, numbered: number) else {
             return emit(["id": id, "dialog": NSNull(), "state": "unknown"])
         }
-        guard Self.isOnAgentDesktop(window) else { return emit(["id": id, "dialog": NSNull(), "state": "inSight"]) }
-        guard let dialog = dialog(over: window, of: app) else { return emit(["id": id, "dialog": NSNull()]) }
+        let away = Self.isOnAgentDesktop(window)
+        guard away || inSight else { return emit(["id": id, "dialog": NSNull(), "state": "inSight"]) }
+        guard let dialog = dialog(over: window, of: app, inside: !away) else {
+            return emit(["id": id, "dialog": NSNull()])
+        }
         let found = parts(of: dialog)
         var reply: [String: Any] = ["id": id, "dialog": ["text": found.text, "buttons": found.buttons.map(\.name),
                                                          "field": found.field != nil]]
@@ -2372,7 +2378,8 @@ final class Watcher {
                 AXUIElementPerformAction($0.element, kAXPressAction as CFString) == .success
             } ?? false
             if reply["pressed"] as? Bool == true {
-                log("pressed \"\(press)\" in a dialog of \(app.localizedName ?? "?") over a window on the agent's desktop")
+                let place = away ? "a window on the agent's desktop" : "a window on the user's screen"
+                log("pressed \"\(press)\" in a dialog of \(app.localizedName ?? "?") over \(place)")
             }
         }
         emit(reply)

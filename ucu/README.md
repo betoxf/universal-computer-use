@@ -427,8 +427,12 @@ covers what a page raises once the agent has taken a step in it, in Safari and C
 A dialog that a page raises as it loads still comes up, and so does a prompt of the browser itself, such as one for
 the camera. Over a window the agent has on its private desktop, its step ends within about two seconds with what the
 dialog says and its buttons, where it used to wait 45 seconds and learn nothing. The agent then presses the button it
-names, with `dialog`, after asking you at the notch where the answer is yours to give. In a tab behind yours nothing
-reaches such a dialog, so there the agent still has to ask you to go to that tab.
+names, with `dialog`, after asking you at the notch where the answer is yours to give. In Safari the same holds for a
+dialog in a tab in front of you, such as the agent's page while it waits for your Done: the wait ends as the dialog
+comes up, the agent is told what it says, and `dialog` presses its button by accessibility, without taking your
+screen or pointer. ucu presses there only once Safari's list of tabs shows that the window shows the agent's tab with
+every other tab where the agent's last step left them, as no script of a page answers while it holds a dialog. In a
+tab behind yours nothing reaches such a dialog, so there the agent still has to ask you to go to that tab.
 
 **A tab or window a page opens is told to the agent.** A link with a target, or a page's `window.open`, puts the page
 the agent asked for in a tab beside its own or in a new window, and the step that caused it returns as if nothing had

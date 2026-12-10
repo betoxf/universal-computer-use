@@ -272,6 +272,9 @@ def answer(command):
         send({"id": command["id"], "state": "armed"})
         send({"event": "touch", "armed": True})
     elif "dialog" in command:  # $HOME/dialog-up holds what a dialog over the chat's window says, until it is pressed
+        old = os.path.exists(os.path.join(os.environ["HOME"], "old-dialog-helper"))  # one that never answers there
+        if command.get("window") == 51 and (old or not command.get("inSight")):  # the user's Safari window
+            return send({"id": command["id"], "dialog": None, "state": "inSight"})
         said = os.path.join(os.environ["HOME"], "dialog-up")
         found = json.load(open(said)) if os.path.exists(said) else None
         reply = {"id": command["id"], "dialog": found}
