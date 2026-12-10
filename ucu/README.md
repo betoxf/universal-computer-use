@@ -427,8 +427,12 @@ covers what a page raises once the agent has taken a step in it, in Safari and C
 A dialog that a page raises as it loads still comes up, and so does a prompt of the browser itself, such as one for
 the camera. Over a window the agent has on its private desktop, its step ends within about two seconds with what the
 dialog says and its buttons, where it used to wait 45 seconds and learn nothing. The agent then presses the button it
-names, with `dialog`, after asking you at the notch where the answer is yours to give. In a tab behind yours nothing
-reaches such a dialog, so there the agent still has to ask you to go to that tab.
+names, with `dialog`, after asking you at the notch where the answer is yours to give. In Safari the same holds for a
+dialog in a tab in front of you, such as the agent's page while it waits for your Done: the wait ends as the dialog
+comes up, the agent is told what it says, and `dialog` presses its button by accessibility, without taking your
+screen or pointer. ucu presses there only once Safari's list of tabs shows that the window shows the agent's tab with
+every other tab where the agent's last step left them, as no script of a page answers while it holds a dialog. In a
+tab behind yours nothing reaches such a dialog, so there the agent still has to ask you to go to that tab.
 
 **A tab or window a page opens is told to the agent.** A link with a target, or a page's `window.open`, puts the page
 the agent asked for in a tab beside its own or in a new window, and the step that caused it returns as if nothing had
@@ -439,7 +443,11 @@ is on your screen, the note says a tab opened and that it may be yours, and the 
 its own instead of working in that one. A tab that lands beside a Safari page on the agent's desktop still goes to
 your window, as before, and the agent is told so. A new window is reported by the step it opened during. Among your
 tabs, and for every new window, only a step that acts in the page counts as a cause: a click, typing, a script or an
-upload. What opens while the agent reads or waits is taken for yours, and it hears nothing of it.
+upload. What opens while the agent reads or waits is taken for yours, and it hears nothing of it. One new window that
+comes during such a step in the agent's own page is that page's popup, such as a "Sign in with Google" window, and the
+agent works in it by its `window_id`, without being told it may change your tabs: a sign-in popup hands its result
+back only to the page that opened it, so a copy of its address in another tab would sign nothing in. Two or more at
+once can't be told from yours, and stay yours.
 
 **Coming to Safari always gets you a window.** While a page is away, Safari has a window you can't see, so it opens
 none when you click its Dock icon or switch to it. With no window of your own on screen that would get you nothing.

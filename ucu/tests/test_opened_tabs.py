@@ -91,6 +91,43 @@ class OpenedNoteTest(unittest.TestCase):
         self.assertIn('- "Sign in" https://id.test/login', said)
         self.assertIn("If not, it is the user's", said)
 
+    POPUP = {"window_id": 77, "tab_index": 1, "title": "Sign in", "url": "https://accounts.test/consent",
+             "opener": True}
+
+    def test_a_window_the_chats_page_opened_is_its_popup_to_work_in(self):
+        for browser, app in (("safari", "Safari"), ("chrome", "Google Chrome")):
+            proxy = WatchingProxy(self)
+            call = getattr(proxy, browser)
+            call(op="open", url="https://a.test")
+            self.opened(proxy, windows=[self.POPUP])
+            said = texts(call(op="click", selector="a"))
+            self.assertIn(f"Your page opened a {app} window, its popup, during this step", said)
+            self.assertIn('- window_id 77 "Sign in" https://accounts.test/consent', said)
+            self.assertIn("Work in it with window_id 77 and tab_index 1", said)
+            self.assertIn("don't open its address elsewhere", said)
+            pressed = call(op="click", window_id=77, tab_index=1, selector="#continue")
+            self.assertNotIn("That tab is the user's", texts(pressed), browser)  # no allow_user_tab needed there
+            other = call(op="click", window_id=78, tab_index=1, selector="a")
+            self.assertIn("That tab is the user's", texts(other), browser)  # every other window is still theirs
+
+    def test_a_window_is_no_popup_where_the_step_couldnt_have_opened_it(self):
+        proxy = WatchingProxy(self)
+        proxy.safari(op="open", url="https://a.test")
+        self.opened(proxy, windows=[self.POPUP])
+        proxy.safari(op="read")  # it came while the agent read: it is somebody else's
+        self.assertIn("That tab is the user's", texts(proxy.safari(op="click", window_id=77, tab_index=1,
+                                                                    selector="a")))
+        self.opened(proxy, windows=[{**self.POPUP, "opener": False}])  # one the user opened, as Command-N does
+        said = texts(proxy.safari(op="click", selector="a"))
+        self.assertIn("A new Safari window opened during this step", said)
+        self.assertIn("That tab is the user's", texts(proxy.safari(op="click", window_id=77, tab_index=1,
+                                                                    selector="a")))
+        self.opened(proxy, windows=[self.POPUP, {**self.POPUP, "window_id": 79}])
+        said = texts(proxy.safari(op="click", selector="a"))  # two at once can't be told from the user's
+        self.assertIn("2 new Safari windows opened during this step", said)
+        self.assertIn("That tab is the user's", texts(proxy.safari(op="click", window_id=77, tab_index=1,
+                                                                    selector="a")))
+
     def test_what_opens_while_a_step_reads_or_waits_isnt_taken_for_its_doing(self):
         window = {"window_id": 77, "tab_index": 1, "title": "News", "url": "https://n.test"}
         proxy = WatchingProxy(self)

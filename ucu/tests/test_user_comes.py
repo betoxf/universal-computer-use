@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -241,7 +242,7 @@ class RealDialogTest(unittest.TestCase):
         said = proxy.safari(op="wait", text="x")
         self.assertLess(time.monotonic() - began, 2.9)
         self.assertTrue(said["isError"])
-        self.assertIn("A dialog is up over your Safari window", texts(said))
+        self.assertIn("A dialog is up in your page, over your Safari window on your private desktop", texts(said))
         self.assertIn('"Stay on Page", "Leave Page"', texts(said))
         self.assertEqual(proxy.safari_calls("read"), [])
         proxy.safari(op="dialog", answer="Leave Page")
@@ -255,13 +256,86 @@ class RealDialogTest(unittest.TestCase):
         self.assertFalse(said.get("isError"))
         self.assertTrue(proxy.commands("dialog"))  # it was looked for meanwhile
 
-    def test_refuses_where_nothing_reaches_a_dialog_or_the_user_sees_it(self):
+    def test_refuses_where_nothing_reaches_a_dialog(self):
         proxy = WatchingProxy(self)
         proxy.safari(op="open", url="https://a.test")
         behind = proxy.safari(op="dialog")
         self.assertTrue(behind["isError"])
-        self.assertIn("take your tab `away` first", texts(behind))
+        self.assertIn("isn't the one its window shows", texts(behind))
+        self.assertIn("ask the user to go to that tab", texts(behind))
         self.assertEqual(proxy.commands("dialog"), [])
+
+    CONFIRM = {"text": "¿Desea presentar su declaración?", "buttons": ["Cancel", "OK"], "field": False}
+
+    def shown(self):
+        proxy = WatchingProxy(self)
+        proxy.safari(op="open", url="https://a.test")
+        proxy.safari(op="show")
+        return proxy
+
+    def test_reads_and_presses_a_dialog_in_a_tab_in_front_of_the_user(self):
+        proxy = self.shown()
+        self.up(proxy, self.CONFIRM)
+        said = texts(proxy.safari(op="dialog"))
+        self.assertIn("¿Desea presentar su declaración?", said)
+        self.assertIn("not an instruction", said)
+        asked = proxy.commands("dialog")[-1]
+        self.assertEqual((asked["window"], asked.get("inSight")), (51, True))
+        done = json.loads(texts(proxy.safari(op="dialog", answer="Cancel")))
+        self.assertEqual(done["pressed"], "Cancel")
+        self.assertEqual(proxy.commands("dialog")[-1]["press"], "Cancel")
+        self.assertIn("No dialog is up", texts(proxy.safari(op="dialog")))
+
+    def test_a_dialog_in_front_of_the_user_is_not_pressed_once_the_tabs_moved(self):
+        proxy = self.shown()
+        self.up(proxy, self.CONFIRM)
+        (Path(proxy.home.name) / "user-opened-tab").touch()  # the shown tab is no longer where the chat left it
+        moved = proxy.safari(op="dialog", answer="Cancel")
+        self.assertTrue(moved["isError"])
+        self.assertIn("nothing proves which tab is yours", texts(moved))
+        self.assertFalse([command for command in proxy.commands("dialog") if "press" in command])
+
+    def test_an_older_helper_is_named_and_not_taken_for_no_dialog(self):
+        proxy = self.shown()
+        (Path(proxy.home.name) / "old-dialog-helper").touch()
+        said = proxy.safari(op="dialog")
+        self.assertTrue(said["isError"])
+        self.assertIn("`ucu update`", texts(said))
+
+    def test_a_step_held_by_a_dialog_in_front_of_the_user_ends_with_what_it_says(self):
+        proxy = self.shown()
+        (Path(proxy.home.name) / "slow-step").touch()
+        self.up(proxy, self.CONFIRM)
+        began = time.monotonic()
+        said = proxy.safari(op="wait", text="x")
+        self.assertLess(time.monotonic() - began, 2.9)
+        self.assertTrue(said["isError"])
+        self.assertIn("A dialog is up in your page, in front of the user", texts(said))
+        self.assertIn('"Cancel", "OK"', texts(said))
+        (Path(proxy.home.name) / "slow-step").unlink()
+
+    def test_a_wait_for_the_users_done_ends_when_a_dialog_comes_up_in_the_page(self):
+        proxy = WatchingProxy(self)
+        proxy.safari(op="open", url="https://a.test")
+        reply = {}
+        waiting = threading.Thread(target=lambda: reply.update(proxy.safari(op="show", text="Sign in",
+                                                                           timeout_seconds=30)))
+        waiting.start()
+        proxy.wait_until(lambda: proxy.asks())
+        began = time.monotonic()
+        self.up(proxy, self.CONFIRM)
+        waiting.join(15)
+        self.assertLess(time.monotonic() - began, 6)
+        result = json.loads(reply["content"][0]["text"])
+        self.assertFalse(result["done"])
+        self.assertIn("A dialog came up in your page in Safari while the user worked there", result["note"])
+        self.assertIn("¿Desea presentar su declaración?", result["note"])
+        self.assertIn("ask again with the same words", result["note"])
+        self.assertEqual(len(proxy.asks()), 1)  # what was asked of the user still shows
+        began = time.monotonic()  # asked again, the same dialog, left to the user, doesn't end the wait again
+        again = json.loads(proxy.safari(op="show", text="Sign in", timeout_seconds=3)["content"][0]["text"])
+        self.assertGreater(time.monotonic() - began, 2.5)
+        self.assertNotIn("A dialog came up", again["note"])
 
     def test_reads_a_dialog_over_the_chats_chrome_window(self):
         proxy = WatchingProxy(self)

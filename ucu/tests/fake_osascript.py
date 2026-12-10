@@ -168,6 +168,8 @@ def answer_safari(request, state, reply):
         if not window["tabs"]:
             state["windows"].remove(window)
         return {"closed": True}
+    if op == "show_tab":  # the window shows the chat's tab from now on
+        window["current_tab_index"] = index
     reply["own"] = where(window, tab, request["own"])
     if op == "navigate":
         tab["url"] = request["url"]

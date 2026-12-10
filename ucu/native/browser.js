@@ -163,9 +163,12 @@ function openedSince(stood, request) {
     const fresh = windowIds().some((id) => stood.windows.indexOf(id) < 0)
       ? B.windows(browser).filter((w) => stood.windows.indexOf(B.id(w)) < 0) : [];
     if (fresh.length) {
+      // A page's popup knows the page that opened it, and a window the user opened doesn't: that tells the agent's
+      // doing from a window that came at the same moment.
       opened.windows = fresh.map((w) => {
-        const index = B.currentIndex(w);
-        return describe(w, w.tabs[index - 1], index);
+        const index = B.currentIndex(w), at = describe(w, w.tabs[index - 1], index);
+        try { at.opener = js(w.tabs[index - 1], "!!window.opener") === true; } catch (e) { /* no script there yet */ }
+        return at;
       });
     }
   } catch (e) { /* a window on its way out */ }
