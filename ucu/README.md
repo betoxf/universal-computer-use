@@ -443,7 +443,11 @@ is on your screen, the note says a tab opened and that it may be yours, and the 
 its own instead of working in that one. A tab that lands beside a Safari page on the agent's desktop still goes to
 your window, as before, and the agent is told so. A new window is reported by the step it opened during. Among your
 tabs, and for every new window, only a step that acts in the page counts as a cause: a click, typing, a script or an
-upload. What opens while the agent reads or waits is taken for yours, and it hears nothing of it.
+upload. What opens while the agent reads or waits is taken for yours, and it hears nothing of it. One new window that
+comes during such a step in the agent's own page is that page's popup, such as a "Sign in with Google" window, and the
+agent works in it by its `window_id`, without being told it may change your tabs: a sign-in popup hands its result
+back only to the page that opened it, so a copy of its address in another tab would sign nothing in. Two or more at
+once can't be told from yours, and stay yours.
 
 **Coming to Safari always gets you a window.** While a page is away, Safari has a window you can't see, so it opens
 none when you click its Dock icon or switch to it. With no window of your own on screen that would get you nothing.
