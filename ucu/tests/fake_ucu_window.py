@@ -277,7 +277,7 @@ def answer(command):
             return send({"id": command["id"], "dialog": None, "state": "inSight"})
         said = os.path.join(os.environ["HOME"], "dialog-up")
         found = json.load(open(said)) if os.path.exists(said) else None
-        reply = {"id": command["id"], "dialog": found}
+        reply = {"id": command["id"], "dialog": found, "inSight": command.get("window") == 51}
         if found and "press" in command:
             reply["pressed"] = command["press"] in found["buttons"]
             if reply["pressed"]:

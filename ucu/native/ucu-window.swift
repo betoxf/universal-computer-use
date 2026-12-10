@@ -2300,20 +2300,21 @@ final class Watcher {
 
     // A page's dialog, or its browser's, that came up over a window. It is a sheet of the window, a part of the
     // window that says it is a dialog, outside the page itself, which can hold thousands of elements and things it
-    // calls dialogs, or another window of the app that is a dialog and lies over this one. That last is taken only
-    // over a window on an agent's desktop (`inside` false): on the user's screen a dialog of another of the app's
-    // windows can lie over this one too.
+    // calls dialogs, or another window of the app that is a dialog and lies over this one. On the user's screen
+    // (`inside`) only the part of the window that says it is a dialog is taken, as a page's alert, confirm or prompt
+    // is in Safari: a sheet there can be the user's own, such as the file chooser of an upload field or Print, and a
+    // dialog of another of the app's windows can lie over this one.
     func dialog(over window: AXUIElement, of app: NSRunningApplication, inside: Bool = false) -> AXUIElement? {
         // A browser that holds a dialog is slow to answer, and this runs where a click on the Dock is heard too.
         let until = Date() + 1.5
         AXUIElementSetMessagingTimeout(window, 0.5)
-        if let sheets: [AXUIElement] = attribute(window, "AXSheets"), let sheet = sheets.first { return sheet }
+        if !inside, let sheets: [AXUIElement] = attribute(window, "AXSheets"), let sheet = sheets.first { return sheet }
         var queue = [window], visited = 0
         while visited < queue.count, visited < 400, Date() < until {
             let element = queue[visited]
             visited += 1
             let role: String = attribute(element, kAXRoleAttribute) ?? ""
-            if role == "AXWebArea" { continue }
+            if role == "AXWebArea" || (inside && role == kAXSheetRole) { continue }
             if visited > 1, (attribute(element, kAXSubroleAttribute) as String?) == kAXDialogSubrole { return element }
             queue += attribute(element, kAXChildrenAttribute) as [AXUIElement]? ?? []
         }
@@ -2368,7 +2369,7 @@ final class Watcher {
         }
         let found = parts(of: dialog)
         var reply: [String: Any] = ["id": id, "dialog": ["text": found.text, "buttons": found.buttons.map(\.name),
-                                                         "field": found.field != nil]]
+                                                         "field": found.field != nil], "inSight": !away]
         if let press {
             if let type, let field = found.field {
                 AXUIElementSetAttributeValue(field, kAXValueAttribute as CFString, type as CFString)

@@ -1208,8 +1208,9 @@ class BrowserWorkspace:
                     if (acted or alone) and (key != "windows" or acted)}
             own = (self.window is not None and request.get("window_id") == self.window) or "own" in request \
                 or bool(request.get("away"))
-            popup = own and len(kept.get("windows") or []) == 1 and not kept.get("count")
-            if popup:  # one window, during a step that acted in the chat's own page: that page's popup
+            popup = own and len(kept.get("windows") or []) == 1 and not kept.get("count") \
+                and kept["windows"][0].get("opener") is True
+            if popup:  # one window, opened by a page during a step that acted in the chat's own: its popup
                 self.popups.add(kept["windows"][0]["window_id"])
             if kept.get("tabs") or kept.get("count") or kept.get("windows"):
                 self.opened.append(self.opened_note(kept, alone, popup))
@@ -1328,7 +1329,7 @@ class BrowserWorkspace:
                 if not found:
                     raise
                 raise RuntimeError(self.DIALOG_UP.format(
-                    self.SEEN if (said or {}).get("inSight") else self.UNSEEN.format(self.app),
+                    self.SEEN if said.get("inSight") else self.UNSEEN.format(self.app),
                     json.dumps(str(found.get("text") or ""), ensure_ascii=False),
                     json.dumps(found.get("buttons") or [], ensure_ascii=False))) from None
 
@@ -2073,8 +2074,8 @@ class SafariWorkspace(BrowserWorkspace):
 
     def look_for_dialog(self, request):
         """A slow step in a tab in front of the user may be held by a dialog there too."""
-        if request.get("away"):
-            return super().look_for_dialog(request)
+        if request.get("away"):  # the chat's own window, holding its tab alone, wherever it is now
+            return self.dialog_over(request.get("window_id"), inSight=True)
         page = request.get("own")
         theirs = None if page else {"window_id": request.get("window_id"), "tab_index": request.get("tab_index")}
         if page is None and (theirs["window_id"] is None or theirs["tab_index"] is None):
@@ -2085,13 +2086,13 @@ class SafariWorkspace(BrowserWorkspace):
         """What the helper says of a dialog in a page's window, once it is shown to be that page's: the helper is
         asked first, which costs little, and Safari's list of tabs only when it saw one."""
         said = self.dialog_over((page or theirs)["window_id"], inSight=True)
-        if not (said or {}).get("dialog"):
+        if not (said or {}).get("dialog") or said.get("inSight") is False:
             return said
         try:
-            number, more = self.dialog_spot(page, theirs)
+            self.dialog_spot(page, theirs)
         except RuntimeError:
             return {}
-        return {**said, "inSight": bool(more)}
+        return said
 
     def page_dialog(self, page):
         """The dialog that holds one of the chat's pages, or None: what a wait for the user's Done looks for."""
@@ -3038,6 +3039,7 @@ class Ask:
         self.state = "up"       # then "done", "gone" (its window closed), "lost" (no helper) or "over"
         self.waiters = 0        # calls that wait for its end right now
         self.lock, self.note = threading.Lock(), None  # what the agent is told of its end, made once
+        self.dialog = None      # the page's dialog the agent was told of while it waited, not to be told twice
 
     def reading(self):
         """What the window shows now, or None: telling what changed is an extra that never fails the ask."""
@@ -5036,14 +5038,20 @@ class Server:
         if alone:  # the agent does nothing while the user does: its apps needn't be kept from their focus
             self.windows.send({"busy": False})
         seen = {}
+
+        def look():
+            found = watch()
+            new = found and (found.get("text"), found.get("buttons")) != ask.dialog
+            seen["dialog"] = found if new else None
+            return seen["dialog"]
         try:
-            state = self.windows.wait_for_done(ask, timeout, self.is_dropped, watch and (lambda: seen.update(
-                dialog=watch()) or seen.get("dialog")))
+            state = self.windows.wait_for_done(ask, timeout, self.is_dropped, look if watch else None)
         finally:
             if alone:
                 self.windows.send({"busy": True})
         if state == "up" and seen.get("dialog") and not self.is_dropped():
             dialog = seen["dialog"]
+            ask.dialog = (dialog.get("text"), dialog.get("buttons"))
             return state, ASK_DIALOG_NOTE.format(app, round(time.monotonic() - ask.since),
                                                  json.dumps(str(dialog.get("text") or ""), ensure_ascii=False),
                                                  json.dumps(dialog.get("buttons") or [], ensure_ascii=False))

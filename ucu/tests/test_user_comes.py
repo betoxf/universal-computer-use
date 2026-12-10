@@ -332,6 +332,10 @@ class RealDialogTest(unittest.TestCase):
         self.assertIn("¿Desea presentar su declaración?", result["note"])
         self.assertIn("ask again with the same words", result["note"])
         self.assertEqual(len(proxy.asks()), 1)  # what was asked of the user still shows
+        began = time.monotonic()  # asked again, the same dialog, left to the user, doesn't end the wait again
+        again = json.loads(proxy.safari(op="show", text="Sign in", timeout_seconds=3)["content"][0]["text"])
+        self.assertGreater(time.monotonic() - began, 2.5)
+        self.assertNotIn("A dialog came up", again["note"])
 
     def test_reads_a_dialog_over_the_chats_chrome_window(self):
         proxy = WatchingProxy(self)

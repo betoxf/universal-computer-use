@@ -91,7 +91,8 @@ class OpenedNoteTest(unittest.TestCase):
         self.assertIn('- "Sign in" https://id.test/login', said)
         self.assertIn("If not, it is the user's", said)
 
-    POPUP = {"window_id": 77, "tab_index": 1, "title": "Sign in", "url": "https://accounts.test/consent"}
+    POPUP = {"window_id": 77, "tab_index": 1, "title": "Sign in", "url": "https://accounts.test/consent",
+             "opener": True}
 
     def test_a_window_the_chats_page_opened_is_its_popup_to_work_in(self):
         for browser, app in (("safari", "Safari"), ("chrome", "Google Chrome")):
@@ -114,6 +115,11 @@ class OpenedNoteTest(unittest.TestCase):
         proxy.safari(op="open", url="https://a.test")
         self.opened(proxy, windows=[self.POPUP])
         proxy.safari(op="read")  # it came while the agent read: it is somebody else's
+        self.assertIn("That tab is the user's", texts(proxy.safari(op="click", window_id=77, tab_index=1,
+                                                                    selector="a")))
+        self.opened(proxy, windows=[{**self.POPUP, "opener": False}])  # one the user opened, as Command-N does
+        said = texts(proxy.safari(op="click", selector="a"))
+        self.assertIn("A new Safari window opened during this step", said)
         self.assertIn("That tab is the user's", texts(proxy.safari(op="click", window_id=77, tab_index=1,
                                                                     selector="a")))
         self.opened(proxy, windows=[self.POPUP, {**self.POPUP, "window_id": 79}])
