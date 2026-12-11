@@ -191,6 +191,16 @@ def answer(command):
         send({"id": command["id"], "state": state, "active": name in ("Safari", "Google Chrome")})
     elif "show" in command and "id" in command:
         send({"id": command["id"]})
+    elif "park" in command and "id" in command and command.get("onlyFullScreen"):
+        full = [name for name in command["park"] if name.startswith("Full")]
+        if not full:
+            send({"id": command["id"], "state": "none"})
+        elif any("Stuck" in name for name in full):
+            send({"id": command["id"], "state": "no desktop"})
+        else:
+            for name in full:
+                open(os.path.join(os.environ["HOME"], f"full-left-{name}"), "w").close()
+            send({"id": command["id"], "state": "parked", "moved": True})
     elif "park" in command and "id" in command:
         stuck = any("Stuck" in name for name in command["park"])
         fresh = not set(command["park"]) <= parked

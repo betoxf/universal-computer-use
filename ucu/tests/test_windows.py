@@ -403,6 +403,25 @@ class WatchTest(unittest.TestCase):
         proxy.act({"do": "click", "xy": [10, 10]})
         self.assertEqual(proxy.commands("park"), [])
 
+    def test_moves_a_window_in_full_screen_elsewhere_to_the_desktop_and_reads_it(self):
+        proxy = WatchingProxy(self)
+        reply = proxy.look("Full Remote")
+        self.assertIn("Full Remote", proxy.text(reply))
+        self.assertIn("in full screen on a Space the user isn't looking at", proxy.notes(reply)[0])
+        self.assertEqual((proxy.commands("park")[0]["park"], proxy.commands("park")[0]["onlyFullScreen"]),
+                         (["Full Remote"], True))
+
+    def test_says_why_it_cant_reach_a_window_in_full_screen_without_a_desktop(self):
+        proxy = WatchingProxy(self)
+        said = proxy.text(proxy.look("Full Stuck"))
+        self.assertIn("in full screen on a Space the user isn't looking at", said)
+        self.assertIn("focus_window with activate: true", said)
+
+    def test_asks_nothing_of_full_screen_for_an_app_that_has_its_windows(self):
+        proxy = WatchingProxy(self)
+        proxy.look("Calculator", window="One")
+        self.assertEqual(proxy.commands("park"), [])
+
     def test_moves_an_app_to_the_desktop_when_asked(self):
         proxy = WatchingProxy(self)
         self.assertIn("private desktop", proxy.text(proxy.call("move_to_desktop", app="Calculator")))
