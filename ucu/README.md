@@ -148,6 +148,11 @@ The first use of each app by a chat, and every refusal, goes to `~/Library/Logs/
 - `look {app, window?, find?, full?, screenshot?}`: an app's window as numbered text, then only what changed, up to 300
   lines. `find` shows only the lines with a text, under what they are inside of, and `full` the whole tree.
 - `act {app, window?, steps, front?}`: steps in order, then what changed. It stops at the first step that fails.
+- An app in full screen on a Space you aren't looking at can't be read there: macOS draws nothing on that Space, and
+  its window is missing from the app's own list. `look` and `act` take it out of full screen onto the agent's desktop,
+  which leaves you where you are, and work on it there. It goes back to full screen when you come to the app, which
+  takes you to it, or when the agent brings it to you with `focus_window` and `activate: true`. When the chat ends
+  first, it comes back to your desktop as an ordinary window, so that nothing moves you.
 - `list_windows {app?}`: the windows of an app, or of every app, and which is the main window. It begins with a line
   about you (see "What an agent is told about you"), and says of each window whether it is on your screen
   (`user-screen`), on an agent's desktop (`private-desktop`) or on no screen (`off-screen`). Windows on a Space you

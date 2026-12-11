@@ -101,6 +101,7 @@ ALERT_LINE = re.compile(r"actionID 4096, inClientPID \d+\((.+?)\)")  # 4096 is t
 ALERT_LATE = 1  # seconds after a call in which a sound still belongs to it
 OPEN_TIMEOUT, SHOW_TIMEOUT = 50, 3  # seconds; the helper gives up on an app before OPEN_TIMEOUT
 PARK_TIMEOUT, SHOT_TIMEOUT = 6, 15
+FULL_SCREEN_EXIT = 5  # seconds a window may take to leave full screen before it goes to the agent's desktop
 SITUATION_TIMEOUT = 1  # the helper answers from what it already knows
 SESSIONS = Path.home() / "Library/Application Support/ucu/sessions"
 SHARED_APP_AGE = 180  # seconds since another chat last got an app
@@ -275,6 +276,13 @@ DENIED = "{} is on the user's deny list, or the list can't be read. Don't switch
 OPENED_NOTE = ("[ucu: {} was closed, so ucu opened it {}, out of the user's sight. It works as usual. If the user asks "
                "to see it, call list_windows, then focus_window with activate: true.]")
 REOPENED_NOTE = "[ucu: {} had no open window, so ucu opened one {}, out of the user's sight.]"
+FULL_SCREEN_NOTE = ("[ucu: {} was in full screen on a Space the user isn't looking at, where macOS draws nothing and "
+                    "no step reaches it. ucu took it out of full screen onto your private desktop without moving the "
+                    "user, and it works as usual there. It goes back to full screen when the user comes to it, or "
+                    "when you bring it to them with focus_window and activate: true.]")
+FULL_SCREEN_STUCK = ("{} is in full screen on a Space the user isn't looking at, where macOS draws nothing, and there "
+                     "is no private desktop to move it to. Ask the user, or work there with them: focus_window with "
+                     "activate: true takes them to it.")
 SHOWN_NOTE = ("[ucu: {} was hidden, and some input needs a window on screen, so ucu moved it where it can take that "
               "input without the user seeing it. Repeat the action.]")
 BROWSER_NOTE = ("[ucu: The user is working in {}, and this acts on the window they are in. Use the `{}` tool instead: "
@@ -4860,6 +4868,9 @@ class Server:
     # --- look and act -----------------------------------------------------
     def window_id(self, app, title):
         windows = Engine.run("list-windows", "--app", app) or []  # the engine's data is the list itself
+        named = title and not any(title.casefold() in str(window.get("title")).casefold() for window in windows)
+        if (not windows or named) and self.out_of_full_screen(app):
+            windows = Engine.run("list-windows", "--app", app) or []
         if not title:
             return windows[0]["id"] if windows else None
         found = [window for window in windows if title.casefold() in str(window.get("title")).casefold()]
@@ -4868,6 +4879,23 @@ class Server:
         if len(found) != 1:
             raise ToolError(f"{len(found)} windows match {quoted(title)}. {self.titles(windows)}")
         return found[0]["id"]
+
+    def out_of_full_screen(self, app):
+        """An app whose windows are all in full screen on a Space the user isn't looking at has none that AX lists, a
+        picture shows, or a step reaches. ucu-window takes them out of full screen onto the agent's desktop, which
+        doesn't move the user, and back into it when the user comes to the app. Return whether they moved."""
+        self.windows.start()
+        reply = self.windows.ask({"park": [app], "onlyFullScreen": True}, PARK_TIMEOUT + FULL_SCREEN_EXIT) or {}
+        if reply.get("state") in (None, "none"):
+            return False
+        if reply.get("state") != "parked":
+            raise ToolError(FULL_SCREEN_STUCK.format(app))
+        with self.lock:
+            self.hidden_apps[app_key(app)] = app
+            self.parked_apps.add(app_key(app))
+        if reply.get("moved"):
+            self.windows.note(FULL_SCREEN_NOTE.format(app))
+        return True
 
     @staticmethod
     def titles(windows):
@@ -4946,6 +4974,8 @@ class Server:
         key = (app_key(app), title)
         window = self.window_id(app, title) if title else None
         seen = self.views.get(key)  # without it the agent hasn't read this window, so the result shows all of it
+        if seen and self.out_of_full_screen(app):  # the user took it back to full screen since: its places changed
+            seen = None
         view = before = seen or self.read(app, window)
         workspace = self.browser_of(app_key(app))
         if any(isinstance(step, dict) and step.get("do") != "wait" for step in steps):

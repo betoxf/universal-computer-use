@@ -803,6 +803,7 @@ final class AskLabel: NSObject {
 //   {"id": 2, "show": ["Blender"]}                      show hidden apps, behind the user's windows
 //   {"id": 3, "desktop": true}                          make the agent's desktop and say where it is
 //   {"id": 4, "park": ["Blender"]}                      move apps' windows to that desktop and show them there
+//   {"id": 4, "park": ["Windows App"], "onlyFullScreen": true}   only if it is in full screen on another Space
 //   {"watch": ["safari"]}                               report these apps' new windows from now on
 //   {"watch": ["safari"], "own": true}                  and the agent works there in a window of its own
 //   {"busy": true}                                      an agent's call began (false: it ended)
@@ -836,6 +837,7 @@ final class Watcher {
     static let authDialogOwners: Set<String> = ["coreautha", "AuthenticationServicesAgent", "SecurityAgent"]
     static let quietTail = 1.5, windowSettle = 0.3, hideGuard = 3.0, noWindowLimit = 6.0, openLimit = 45.0
     static let inputWindow = 1.5, longestCall = 300.0, moveSettle = 0.3
+    static let fullScreenExit = 4.0, fullScreenSettle = 0.3  // leaving full screen off the user's Space took 0.1 s
     static let secondLookWait = 3.0  // longer than a move to a desktop takes, which is up to 2.3 s
     // Apps come forward by themselves seconds after an action too, such as a browser once a page has loaded.
     static let guardTail = 10.0, allowGrace = 5.0, switchWindow = 1.0, modifierWindow = 0.5, focusTick = 0.1
@@ -856,6 +858,7 @@ final class Watcher {
     let cursor = AgentCursor()
     let ask = AskLabel()
     var parked = [pid_t: (app: NSRunningApplication, places: [(AXUIElement, CGPoint)], target: CGPoint)]()
+    var leftFullScreen = [pid_t: [String]]()  // titles of parked apps' windows that were in full screen, to go back
     var busySince = Date.distantFuture
     var busyUntil = Date.distantPast
     var guardUntil = Date.distantPast  // until then, the apps this chat drives can't take the user's focus
@@ -943,9 +946,11 @@ final class Watcher {
     }
 
     // Between turns this goes, and the agent's desktop with it, unless it keeps apps ucu opened: with nothing here to
-    // put the user's app back, one of them could come forward over it at any time.
+    // put the user's app back, one of them could come forward over it at any time. Nor while it keeps a window of the
+    // user's that was in full screen, which goes back to full screen only when they come to it.
     func restIfDone() {
-        if resting, keptApps().isEmpty, !ask.isShowing { finish() }  // a user who is asked something still sees it
+        // A user who is asked something still sees it.
+        if resting, keptApps().isEmpty, leftFullScreen.isEmpty, !ask.isShowing { finish() }
     }
 
     // When the chat ends, the apps ucu opened for it are quit, so that none can come forward later with nothing to put
@@ -963,9 +968,16 @@ final class Watcher {
                 log("\($0.localizedName ?? "?"), which ucu opened, didn't quit when the chat ended: left hidden")
             }
             // An app the user had open, which the agent moved to its desktop, is theirs again where it was. One that
-            // ucu opened has no place of the user's, so it hides.
+            // ucu opened has no place of the user's, so it hides. One that was in full screen comes back as a window:
+            // full screen on their screen would take them to it, wherever they are. Full screen on the agent's desktop
+            // doesn't, and macOS gives that Space to their screen once the desktop is gone, but it gives it back to
+            // the desktop when the next one is made, with the app in it (measured on 2026-12-11).
             for place in Array(parked.values) where !place.app.isTerminated {
-                if launchedHidden.contains(place.app.processIdentifier) { place.app.hide() } else { bringBack(place.app) }
+                if launchedHidden.contains(place.app.processIdentifier) {
+                    place.app.hide()
+                } else {
+                    bringBack(place.app, toFullScreen: false)
+                }
             }
             returnStrays()
             rescueStranded()
@@ -1160,7 +1172,8 @@ final class Watcher {
             emit(reply)
         }
         if let names = command["park"] as? [String] {
-            park(names, onlyHidden: command["onlyHidden"] as? Bool ?? false, id: command["id"])
+            park(names, onlyHidden: command["onlyHidden"] as? Bool ?? false,
+                 onlyFullScreen: command["onlyFullScreen"] as? Bool ?? false, id: command["id"])
         }
         if let name = command["borrow"] as? String, let id = command["id"] {
             borrow(name, window: command["window"] as? String ?? "", wait: command["wait"] as? Double ?? 8,
@@ -2511,17 +2524,71 @@ final class Watcher {
         }
     }
 
-    func park(_ names: [String], onlyHidden: Bool, id: Any?) {
+    func park(_ names: [String], onlyHidden: Bool, onlyFullScreen: Bool, id: Any?) {
+        // Asked before every step that may need the front, so with nothing in full screen no desktop is made.
+        let elsewhere = names.compactMap(running).filter { !Self.fullScreenElsewhere($0).isEmpty }
+        if onlyFullScreen && elsewhere.isEmpty {
+            if let id { emit(["id": id, "state": "none"]) }
+            return
+        }
         withDesktop { [self] area in
             if let area {
                 // An app that isn't hidden any more is one the user took back.
-                let apps = names.compactMap(running).filter {
+                let apps = onlyFullScreen ? elsewhere : names.compactMap(running).filter {
                     !onlyHidden || $0.isHidden || parked[$0.processIdentifier] != nil
                 }
-                moveToDesktop(apps, area: area, id: id)
+                leaveFullScreen(of: apps) { [self] in moveToDesktop(apps, area: area, id: id) }
             } else if let id {
                 emit(["id": id, "state": "no desktop"])
             }
+        }
+    }
+
+    // An app's windows in full screen on a Space of the user's that they aren't looking at. macOS draws nothing there,
+    // so no picture can be taken of them, and AX leaves them out of the app's windows. The app's main and focused
+    // windows are still its own elements, and say they are in full screen.
+    static func fullScreenElsewhere(_ app: NSRunningApplication) -> [AXUIElement] {
+        guard let layout = Spaces.layout() else { return [] }
+        let element = appElement(app.processIdentifier)
+        let listed: [AXUIElement] = attribute(element, kAXWindowsAttribute) ?? []
+        var found = [AXUIElement]()
+        for name in [kAXMainWindowAttribute, kAXFocusedWindowAttribute] {
+            guard let window: AXUIElement = attribute(element, name), flag(window, "AXFullScreen"),
+                  !(listed + found).contains(where: { CFEqual($0, window) }) else { continue }
+            var number = CGWindowID(0)
+            guard windowNumber?(window, &number) == .success else { continue }
+            let spaces = Spaces.of(window: Int(number))
+            guard !spaces.isEmpty, layout.showing.isDisjoint(with: spaces), !layout.all.isDisjoint(with: spaces)
+            else { continue }
+            found.append(window)
+        }
+        return found
+    }
+
+    // Such a window leaves full screen before it goes to the agent's desktop. Measured on 2026-12-11 with Windows App:
+    // leaving full screen on a Space the user isn't on keeps them where they are, and the window joins the Space they
+    // look at, behind their app. Entering full screen again takes them to it, so that waits until they come to the app.
+    func leaveFullScreen(of apps: [NSRunningApplication], then done: @escaping () -> Void) {
+        var leaving = [(pid_t, AXUIElement)]()
+        for app in apps where parked[app.processIdentifier] == nil {
+            for window in Self.fullScreenElsewhere(app) {
+                AXUIElementSetAttributeValue(window, "AXFullScreen" as CFString, kCFBooleanFalse)
+                leaving.append((app.processIdentifier, window))
+                leftFullScreen[app.processIdentifier, default: []].append(title(window))
+                log("\(app.localizedName ?? "?") left full screen on a Space the user isn't on, for the agent's desktop")
+            }
+        }
+        guard !leaving.isEmpty else { return done() }
+        let started = Date()
+        Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { timer in
+            // Out of full screen, the window is among those AX lists, under a new element where the app made one.
+            let out = leaving.allSatisfy { pid, window in
+                let listed: [AXUIElement] = attribute(appElement(pid), kAXWindowsAttribute) ?? []
+                return !flag(window, "AXFullScreen") && !listed.isEmpty
+            }
+            guard out || -started.timeIntervalSinceNow > Self.fullScreenExit else { return }
+            timer.invalidate()
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.fullScreenSettle) { done() }
         }
     }
 
@@ -2635,19 +2702,47 @@ final class Watcher {
         log("a new window of \(place.app.localizedName ?? "?") joined it on the agent's desktop")
     }
 
-    func bringBack(_ app: NSRunningApplication) {
-        launchedHidden.remove(app.processIdentifier)
-        unpark(app)
+    // The windows that were in full screen, told by title: Windows App gives its window a new element when it leaves
+    // full screen (2026-12-11).
+    func windowsThatWere(_ titles: [String], in app: NSRunningApplication, before: [AXUIElement]) -> [AXUIElement] {
+        let opened: [AXUIElement] = attribute(appElement(app.processIdentifier), kAXWindowsAttribute) ?? []
+        let windows = opened.isEmpty ? before : opened
+        var chosen = [AXUIElement]()
+        for name in titles {
+            let same = windows.first { window in title(window) == name && !chosen.contains { CFEqual($0, window) } }
+            let main: AXUIElement? = titles.count == 1 ? attribute(appElement(app.processIdentifier), kAXMainWindowAttribute)
+                                                        : nil
+            if let window = same ?? main { chosen.append(window) }
+        }
+        return chosen
     }
 
-    // An app's windows go back from the agent's desktop to where they were, and it is no longer kept there.
-    func unpark(_ app: NSRunningApplication) {
-        guard let place = parked.removeValue(forKey: app.processIdentifier) else { return }
-        stopWatchingWindows(of: app.processIdentifier)
+    func bringBack(_ app: NSRunningApplication, toFullScreen: Bool = true) {
+        launchedHidden.remove(app.processIdentifier)
+        unpark(app, toFullScreen: toFullScreen)
+    }
+
+    // An app's windows go back from the agent's desktop to where they were, and it is no longer kept there. Those that
+    // were in full screen go back to it once they are on the user's screen, which takes the user to them: only where
+    // they came to the app, or the agent brings it to them.
+    func unpark(_ app: NSRunningApplication, toFullScreen: Bool = false) {
+        let pid = app.processIdentifier, wasFull = leftFullScreen.removeValue(forKey: pid) ?? []
+        guard let place = parked.removeValue(forKey: pid) else { return }
+        stopWatchingWindows(of: pid)
         place.places.forEach { move($0.0, to: $0.1) }
-        let opened: [AXUIElement] = attribute(appElement(app.processIdentifier), kAXWindowsAttribute) ?? []
+        let opened: [AXUIElement] = attribute(appElement(pid), kAXWindowsAttribute) ?? []
         for window in opened where !place.places.contains(where: { CFEqual($0.0, window) }) {
             move(window, to: place.places.first?.1 ?? CGPoint(x: 100, y: 100))  // opened while it was on the desktop
+        }
+        guard !wasFull.isEmpty else { return }
+        guard toFullScreen else {
+            return log("\(app.localizedName ?? "?") is back on the user's screen as a window: full screen again would "
+                + "have taken them to it")
+        }
+        let chosen = windowsThatWere(wasFull, in: app, before: place.places.map(\.0))
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.fullScreenSettle) { [self] in
+            chosen.forEach { AXUIElementSetAttributeValue($0, "AXFullScreen" as CFString, kCFBooleanTrue) }
+            restIfDone()  // between turns, it was all that kept this here
         }
     }
 

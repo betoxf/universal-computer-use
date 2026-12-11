@@ -69,6 +69,11 @@ def snapshot(app):
                  "available_actions": ["SetValue", "SetFocus"], "states": ["focused"]}, *extra]}]}}
 
 
+def full_left(app):
+    """Whether ucu-window took the app's window out of full screen on another Space, which AX lists only then."""
+    return (Path(os.environ["HOME"]) / f"full-left-{app}").exists()
+
+
 def main():
     arguments = sys.argv[1:]
     stdin_text = sys.stdin.read() if "--stdin" in arguments else None
@@ -90,6 +95,10 @@ def main():
         elif app == "Nowhere":
             reply(error={"code": "APP_NOT_FOUND", "message": "No running application matches 'Nowhere'",
                          "suggestion": "Run 'list-apps' to see running applications, or launch the app first."})
+        elif app.startswith("Full") and not full_left(app) and "--window-id" not in arguments:
+            reply(error={"code": "WINDOW_NOT_FOUND",
+                         "message": f"Application '{app}' is running but has no matching window",
+                         "suggestion": "Wait for the app to present a window, or run 'list-windows --app'."})
         elif app == "Closing" and clicks():
             reply(error={"code": "WINDOW_NOT_FOUND", "message": "No window with id w-2",
                          "suggestion": "Run 'list-windows' to see available window IDs."})
@@ -106,6 +115,9 @@ def main():
     elif command == "list-windows" and arguments[arguments.index("--app") + 1] == "Dated Twin":
         place = {"x": 100.0, "y": 200.0, "width": 300.0, "height": 400.0}
         reply([{"id": "w-1", "title": "One", "bounds": place}, {"id": "w-2", "title": "Two", "bounds": place}])
+    elif command == "list-windows" and arguments[arguments.index("--app") + 1].startswith("Full"):
+        app = arguments[arguments.index("--app") + 1]  # in full screen on another Space until ucu-window moved it
+        reply([{"id": "w-7", "title": app}] if full_left(app) else [])
     elif command == "list-windows":  # the real engine's data is the list itself
         reply([{"id": "w-1", "title": "One"}, {"id": "w-2", "title": "Two"}])
     elif command == "batch" and any(str(entry["args"].get("app", "")).startswith("Dated")

@@ -401,6 +401,37 @@ class WatchTest(unittest.TestCase):
         proxy = WatchingProxy(self)
         proxy.look("Calculator")
         proxy.act({"do": "click", "xy": [10, 10]})
+        self.assertEqual([command for command in proxy.commands("park") if not command.get("onlyFullScreen")], [])
+
+    def test_moves_a_window_in_full_screen_elsewhere_to_the_desktop_and_reads_it(self):
+        proxy = WatchingProxy(self)
+        reply = proxy.look("Full Remote")
+        self.assertIn("Full Remote", proxy.text(reply))
+        self.assertIn("in full screen on a Space the user isn't looking at", proxy.notes(reply)[0])
+        self.assertEqual((proxy.commands("park")[0]["park"], proxy.commands("park")[0]["onlyFullScreen"]),
+                         (["Full Remote"], True))
+
+    def test_says_why_it_cant_reach_a_window_in_full_screen_without_a_desktop(self):
+        proxy = WatchingProxy(self)
+        said = proxy.text(proxy.look("Full Stuck"))
+        self.assertIn("in full screen on a Space the user isn't looking at", said)
+        self.assertIn("focus_window with activate: true", said)
+
+    def test_looks_for_a_named_window_in_full_screen_elsewhere(self):
+        proxy = WatchingProxy(self)
+        reply = proxy.look("Full Named", window="Full Named")
+        self.assertIn("in full screen on a Space the user isn't looking at", proxy.notes(reply)[0])
+
+    def test_moves_a_window_the_user_put_back_in_full_screen_before_acting_on_it(self):
+        proxy = WatchingProxy(self)
+        proxy.look("Full Again")
+        (Path(proxy.home.name) / "full-left-Full Again").unlink()  # the user came to it, and it is in full screen
+        proxy.act({"do": "click", "on": 1}, app="Full Again")
+        self.assertEqual([command["park"] for command in proxy.commands("park")], [["Full Again"]] * 2)
+
+    def test_asks_nothing_of_full_screen_for_an_app_that_has_its_windows(self):
+        proxy = WatchingProxy(self)
+        proxy.look("Calculator", window="One")
         self.assertEqual(proxy.commands("park"), [])
 
     def test_moves_an_app_to_the_desktop_when_asked(self):
@@ -504,7 +535,8 @@ class WatchTest(unittest.TestCase):
         proxy.report(event="taken", app="Closed App", names=["closed app"])
         self.assertIn("The user brought Closed App to their screen", proxy.notes(proxy.look("Closed App"))[0])
         proxy.act({"do": "click", "xy": [10, 10]}, app="Closed App")
-        self.assertEqual(len(proxy.commands("park")), 1)  # as it opened, and not again
+        self.assertEqual(len([command for command in proxy.commands("park") if not command.get("onlyFullScreen")]),
+                         1)  # as it opened, and not again
 
     def test_marks_the_time_a_call_runs_and_the_apps_it_drives(self):
         proxy = WatchingProxy(self)
