@@ -4868,7 +4868,8 @@ class Server:
     # --- look and act -----------------------------------------------------
     def window_id(self, app, title):
         windows = Engine.run("list-windows", "--app", app) or []  # the engine's data is the list itself
-        if not windows and self.out_of_full_screen(app):
+        named = title and not any(title.casefold() in str(window.get("title")).casefold() for window in windows)
+        if (not windows or named) and self.out_of_full_screen(app):
             windows = Engine.run("list-windows", "--app", app) or []
         if not title:
             return windows[0]["id"] if windows else None
@@ -4973,6 +4974,8 @@ class Server:
         key = (app_key(app), title)
         window = self.window_id(app, title) if title else None
         seen = self.views.get(key)  # without it the agent hasn't read this window, so the result shows all of it
+        if seen and self.out_of_full_screen(app):  # the user took it back to full screen since: its places changed
+            seen = None
         view = before = seen or self.read(app, window)
         workspace = self.browser_of(app_key(app))
         if any(isinstance(step, dict) and step.get("do") != "wait" for step in steps):
