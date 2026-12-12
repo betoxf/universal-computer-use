@@ -8,7 +8,7 @@
 
   <h3>Universal Computer Use</h3>
   <p><strong>Let your AI agents use your Mac's apps in the background, without touching your mouse or getting in your way.</strong></p>
-  <p>Fast, light on tokens, and ready for Claude Code, opencode and any MCP client. Built on <a href="https://github.com/vercel-labs/agent-desktop">agent-desktop</a> from Vercel Labs.</p>
+  <p>Fast, light on tokens, and ready for Claude Code, Codex, opencode and any MCP client. Built on <a href="https://github.com/vercel-labs/agent-desktop">agent-desktop</a> from Vercel Labs.</p>
 </div>
 
 ## Why UCU
@@ -66,7 +66,7 @@ that changes nothing on that page takes 1.1 s, and a screenshot of its 1280 x 90
 - macOS, with the Xcode Command Line Tools (`xcode-select --install`)
 - Rust, through [rustup](https://rustup.rs)
 - Python 3.9 or newer
-- [Claude Code](https://claude.com/claude-code), with the `claude` command on your `PATH`
+- The `codex` or `claude` CLI on your `PATH`, or an existing opencode configuration
 
 ## Install
 
@@ -77,9 +77,9 @@ cd universal-computer-use/ucu
 ./ucu doctor
 ```
 
-UCU runs from this folder, so keep it, and it updates itself from there (see [Update](#update)). Start a new Claude Code
-session to pick it up; open sessions need a restart. If `doctor` reports a problem, it says what to do next. The app that
-runs Claude Code, such as Terminal, needs Accessibility permission in **System Settings > Privacy & Security >
+UCU runs from this folder, so keep it, and it updates itself from there (see [Update](#update)). Start a new session
+to pick it up. If `doctor` reports a problem, it says what to do next. The app that
+runs your agent, such as Terminal, needs Accessibility permission in **System Settings > Privacy & Security >
 Accessibility**, and Screen Recording for screenshots.
 
 `./ucu permissions` lists what ucu's tools need from macOS and the browsers, what each is for, and whether it is
@@ -110,15 +110,42 @@ when something else is missing, or for another app that runs an agent. What was 
 
 - builds the engine to `~/.local/bin/ucu-engine` and the helper to `~/.local/bin/ucu-window`
 - writes the approval policy, unless you already have one
-- registers the `ucu` server in `~/.claude.json`
-- adds a `Stop` hook to `~/.claude/settings.json`, so UCU knows when Claude's turn ends
-- registers `ucu` in `~/.config/opencode/opencode.json`, if opencode is set up
+- registers the server for the clients you select
+- for Codex, updates the UCU entry in `$CODEX_HOME/config.toml` and adds turn hooks to `$CODEX_HOME/hooks.json`
+- for Claude Code, registers UCU in `~/.claude.json` and adds a `Stop` hook to `~/.claude/settings.json`
+- for opencode, updates `~/.config/opencode/opencode.json`
 - lets UCU's Chrome extension start its host, if Chrome is set up (see [Safari and Chrome](#safari-and-chrome))
 
-To make Claude Code prefer UCU over its built-in computer use, add this to your `~/.claude/CLAUDE.md`:
+By default, `./ucu install` selects Claude Code if available, otherwise Codex, plus opencode if configured.
+Choose one client with `--client codex`, `--client claude` or `--client opencode`. To use this checkout for every
+detected client, run `./ucu install --all`. This also aligns clients installed from different checkouts.
+
+### Codex setup and diagnostics
+
+Run these commands from `ucu/`. Codex setup works without Claude Code.
+
+```bash
+./ucu install --client codex
+./ucu doctor --client codex
+```
+
+The installer uses the Codex CLI to edit a private copy of the UCU server entry. It verifies the entry before
+applying it and keeps existing timeout settings. New entries allow 300 seconds per call. `CODEX_HOME` defaults to
+`~/.codex`. Other client registrations stay in place.
+
+In Codex, use `/hooks` to review UCU's [MCP tool hooks](https://learn.chatgpt.com/docs/hooks#mcp-tool-hooks).
+`Stop`, `SubagentStop` and `Interrupt` call `end_turn` on the current connection with only the session and turn IDs.
+UCU checks both IDs and waits for any running action to finish before hiding the cursor and returning browser tabs.
+The installer leaves hook trust to you. Missing metadata or untrusted hooks leave the 2-minute idle fallback active.
+
+Run `./ucu doctor` to check all registered clients. It reports a client using a different checkout, missing tools or
+hooks, and hooks awaiting review. For Codex, use a CLI version with MCP tool hooks and the app server configuration
+API. These commands were tested with Codex CLI 0.172.0.
+
+To make UCU the default for Mac apps, add this instruction to `~/.codex/AGENTS.md` or `~/.claude/CLAUDE.md`.
 
 ```markdown
-To operate native Mac apps, use the `ucu` MCP server instead of the built-in computer-use tools.
+For native Mac apps, use the `ucu` MCP server. Start with `look`, then use `act`. Respect denied apps.
 ```
 
 ## Choosing which apps agents can use
@@ -506,7 +533,7 @@ it, remove it at `chrome://extensions`.
 
 Safari needs **Safari > Settings > Advanced > Show features for web developers**, then **Develop > Allow JavaScript from
 Apple Events**. Chrome needs **View > Developer > Allow JavaScript from Apple Events** for everything that runs in a page.
-Both need permission for the app running Claude Code to control the browser, which macOS asks for the first time, and
+Both need permission for the app running your agent to control the browser, which macOS asks for the first time, and
 `shot` needs Screen Recording for that app. Clicks and typing are synthetic, so some logins ignore them.
 
 A native Open dialog, such as Chrome's Load unpacked, opens in the background and its sidebar works, but choosing a file
@@ -622,6 +649,20 @@ Each chat has its own engine, so chats on different apps work at the same time. 
 gets a note saying who. Two agents on the same window still undo each other's work, so the note asks it to wait or ask you.
 Each chat's browser window is its own, on its own desktop, and a chat that ends leaves the others' windows alone.
 
+For Codex calls with a thread ID, the notch shows a short code derived from the ID before the project folder.
+This distinguishes chats in the same folder without reading chat titles or messages. A custom `UCU_AGENT` label
+takes precedence.
+
+### Local statistics
+
+Run `./ucu stats` for today's call counts, success rates, mean elapsed milliseconds and retries per tool.
+Success means the tool returned without an MCP error. Retries count automatic attempts to find a changed element
+again or click it by position. Timing includes waits for the user. The report also summarizes focus changes
+over the last 24 hours from the existing focus log when available.
+
+`~/Library/Logs/ucu/stats.json` holds one local day's totals. The first call on a new day replaces them.
+The counters omit app names, arguments, results and chat IDs. UCU skips a sample if the file is busy.
+
 ### Cursors
 
 Each chat has a cursor with a soft shadow, in a color no other chat is using. A chat in the same folder gets the same
@@ -643,7 +684,7 @@ Any client that speaks MCP over stdio can run the server directly, once `./ucu i
 }
 ```
 
-Without the `Stop` hook, a turn ends after 2 minutes without a call.
+Without a turn hook, UCU treats 2 minutes without a tool call as the end of the turn.
 
 ## Update
 
@@ -652,7 +693,10 @@ every 10 minutes and in the background. It fast-forwards the clone and rebuilds 
 code changed, and the next chat runs the new version. It leaves a clone with local changes or commits of its own alone,
 and undoes an update whose engine doesn't build. What it did is in `~/Library/Logs/ucu/update.log`.
 
-To update now, run `./ucu update`. To stop updating by itself:
+Run `./ucu update` to update now. With `./ucu update --client codex`, UCU first checks that Codex uses this
+checkout. All clients that use the checkout share the update.
+
+To turn off automatic updates, run the following command.
 
 ```bash
 touch ~/Library/Application\ Support/ucu/no-auto-update
@@ -664,8 +708,11 @@ touch ~/Library/Application\ Support/ucu/no-auto-update
 ./ucu uninstall
 ```
 
-This removes the server, hook, engine, `ucu-window`, `ucu-island` and the Chrome extension's host. Your policy,
-encrypted vault, logs and backups stay in `~/Library/Application Support/ucu/` and `~/Library/Logs/ucu/`.
+This removes UCU from registered clients and removes the shared engine, helpers and Chrome extension host.
+Your policy, encrypted vault, logs and backups stay in `~/Library/Application Support/ucu/` and `~/Library/Logs/ucu/`.
+
+Use `./ucu uninstall --client codex` to remove only the Codex registration and UCU hooks. This keeps the shared
+components. After removing clients individually, `./ucu uninstall --all` also removes the shared components.
 
 ## How it works
 

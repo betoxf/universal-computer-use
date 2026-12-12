@@ -6,7 +6,7 @@
 
   <h3>Universal Computer Use</h3>
   <p><strong>Your agents work in your Mac's apps, and you don't get interrupted.</strong></p>
-  <p>An MCP server that lets Claude Code, opencode and other agents click, type and read in the background: your pointer doesn't move and your window keeps the focus. Built on <a href="https://github.com/vercel-labs/agent-desktop">agent-desktop</a> from Vercel Labs.</p>
+  <p>An MCP server that lets Claude Code, Codex, opencode and other agents click, type and read in the background: your pointer doesn't move and your window keeps the focus. Built on <a href="https://github.com/vercel-labs/agent-desktop">agent-desktop</a> from Vercel Labs.</p>
 
   <p>
     <a href="ucu/LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-2563EB" alt="Apache-2.0 license"></a>
@@ -68,7 +68,7 @@ You need:
 - macOS, with the Xcode Command Line Tools (`xcode-select --install`)
 - Rust, through [rustup](https://rustup.rs)
 - Python 3.9 or newer
-- [Claude Code](https://claude.com/claude-code), with the `claude` command on your `PATH`
+- The `codex` or `claude` CLI on your `PATH`, or an existing opencode configuration
 
 ```bash
 git clone https://github.com/betoxf/universal-computer-use.git
@@ -80,6 +80,13 @@ cd universal-computer-use/ucu
 UCU runs from the `ucu/` folder, so keep that clone. The `./ucu` commands in this README are run from `ucu/`. If
 `doctor` reports a problem, it says what to do next.
 
+For Codex alone, use `./ucu install --client codex` and `./ucu doctor --client codex`. In Codex, review UCU's
+`Stop`, `SubagentStop` and `Interrupt` hooks with `/hooks`. Until you trust them, UCU uses idle cleanup.
+See [Codex setup and diagnostics](ucu/README.md#codex-setup-and-diagnostics).
+
+By default, installation selects Claude Code if available, otherwise Codex, plus opencode if configured.
+Use `./ucu install --all` to point every detected client at this checkout.
+
 <details>
 <summary><strong>What <code>./ucu install</code> changes</strong></summary>
 
@@ -87,9 +94,10 @@ It backs up what it changes to `~/Library/Application Support/ucu/backups/<time>
 
 - builds the engine to `~/.local/bin/ucu-engine` and the helper to `~/.local/bin/ucu-window`
 - writes the approval policy, unless you already have one
-- registers the `ucu` server in `~/.claude.json`
-- adds a `Stop` hook to `~/.claude/settings.json`, so UCU knows when Claude's turn ends
-- registers `ucu` in `~/.config/opencode/opencode.json`, if opencode is set up
+- registers the server for the clients you select
+- for Codex, updates the UCU entry in `$CODEX_HOME/config.toml` and adds turn hooks to `$CODEX_HOME/hooks.json`
+- for Claude Code, registers UCU in `~/.claude.json` and adds a `Stop` hook to `~/.claude/settings.json`
+- for opencode, updates `~/.config/opencode/opencode.json`
 - lets UCU's Chrome extension start its host, if Chrome is set up
 
 </details>
@@ -101,7 +109,7 @@ It backs up what it changes to `~/Library/Application Support/ucu/backups/<time>
    screenshots, in **System Settings > Privacy & Security**. `./ucu permissions` lists what is granted and what each
    permission is for, and it asks macOS for nothing. When a chat starts and something is missing, the notch shows the
    same list.
-3. **Start a new Claude Code session.** Open sessions need a restart to pick UCU up.
+3. **Start a new session.** Open sessions need a restart to pick UCU up.
 4. **Ask for something in an app**, for example:
 
    ```text
@@ -111,10 +119,10 @@ It backs up what it changes to `~/Library/Application Support/ucu/backups/<time>
    The agent reads Calculator, presses the keys and reads the answer. If Calculator was closed, it opens on the
    agent's private desktop, so nothing moves on your screen.
 
-To make Claude Code prefer UCU over its built-in computer use, add this to your `~/.claude/CLAUDE.md`:
+To make UCU the default for Mac apps, add this instruction to `~/.codex/AGENTS.md` or `~/.claude/CLAUDE.md`.
 
 ```markdown
-To operate native Mac apps, use the `ucu` MCP server instead of the built-in computer-use tools.
+For native Mac apps, use the `ucu` MCP server. Start with `look`, then use `act`. Respect denied apps.
 ```
 
 ## See it work
@@ -305,7 +313,7 @@ Any client that speaks MCP over stdio can run the server directly, once `./ucu i
 }
 ```
 
-Without the `Stop` hook, a turn ends after 2 minutes without a call.
+Without a turn hook, UCU treats 2 minutes without a tool call as the end of the turn.
 
 ## Update and uninstall
 
@@ -316,7 +324,10 @@ every 10 minutes and in the background. It fast-forwards the clone and rebuilds 
 code changed, and the next chat runs the new version. It leaves a clone with local changes or commits of its own alone,
 and undoes an update whose engine doesn't build. What it did is in `~/Library/Logs/ucu/update.log`.
 
-To update now, run `./ucu update`. To stop updating by itself:
+Run `./ucu update` to update now. With `./ucu update --client codex`, UCU first checks that Codex uses this
+checkout. All clients that use the checkout share the update.
+
+To turn off automatic updates, run the following command.
 
 ```bash
 touch ~/Library/Application\ Support/ucu/no-auto-update
@@ -328,8 +339,11 @@ touch ~/Library/Application\ Support/ucu/no-auto-update
 ./ucu uninstall
 ```
 
-This removes the server, hook, engine, `ucu-window`, `ucu-island` and the Chrome extension's host. Your policy,
-encrypted vault, logs and backups stay in `~/Library/Application Support/ucu/` and `~/Library/Logs/ucu/`.
+This removes UCU from registered clients and removes the shared engine, helpers and Chrome extension host.
+Your policy, encrypted vault, logs and backups stay in `~/Library/Application Support/ucu/` and `~/Library/Logs/ucu/`.
+
+Use `./ucu uninstall --client codex` to remove only the Codex registration and UCU hooks. This keeps the shared
+components. After removing clients individually, `./ucu uninstall --all` also removes the shared components.
 
 ## FAQ
 
@@ -346,7 +360,7 @@ No. Reading, clicking and typing work on apps in the background. The one excepti
 position, described above: the pointer goes back where you had it.
 
 **Which agents does it work with?**
-`./ucu install` sets up Claude Code, and opencode if it is installed. Any other client that speaks MCP over stdio can
+The installer supports Claude Code, Codex and opencode. Any other client that speaks MCP over stdio can
 [run the server directly](#other-mcp-clients).
 
 **Can an agent see my passwords?**

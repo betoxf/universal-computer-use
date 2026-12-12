@@ -259,6 +259,21 @@ class FakeIslandProxy(WatchingProxy):
 
 
 class IslandApprovalAndPasskeyTest(unittest.TestCase):
+    def test_codex_chats_in_one_folder_have_distinct_private_notch_labels(self):
+        proxy = FakeIslandProxy(self)
+        proxy.initialize("codex-mcp-client")
+        labels = []
+        for thread in ("thread-one", "thread-two", "thread-one"):
+            reply = proxy.request("tools/call", {"name": "ask_user", "arguments": {"title": "Continue?"},
+                                                  "_meta": {"threadId": thread}})
+            self.assertFalse(reply["result"]["isError"])
+            prompt = [r for r in proxy.island_requests if r["op"] == "approve"][-1]
+            self.assertEqual(prompt["harness_id"], "codex")
+            self.assertRegex(prompt["agent"], r"^[a-f0-9]{6} · My-Project$")
+            labels.append(prompt["agent"])
+        self.assertEqual(labels[0], labels[2])
+        self.assertNotEqual(labels[0], labels[1])
+
     def test_asks_user_at_notch_and_remembers_session_approval(self):
         proxy = FakeIslandProxy(self)
         proxy.next_approve = {"decision": "approved", "remembered": True, "scope": "everywhere"}

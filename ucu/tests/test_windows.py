@@ -13,6 +13,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import Mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tests"))
@@ -27,8 +28,8 @@ def load_proxy():
 
 
 class WatchingProxy(Proxy):
-    def __init__(self, test):
-        super().__init__(test)
+    def __init__(self, test, turn_idle=120):
+        super().__init__(test, turn_idle=turn_idle)
         path = Path(self.home.name) / ".local/bin/ucu-window"
         path.write_text(f'#!/bin/sh\nexec "{sys.executable}" -I "{ROOT / "tests/fake_ucu_window.py"}" "$@"\n')
         path.chmod(0o755)
@@ -80,6 +81,60 @@ class WatchingProxy(Proxy):
 
 
 class WatchTest(unittest.TestCase):
+    def test_exited_helper_closes_its_input_before_waking_a_waiting_tool(self):
+        watcher = load_proxy().WindowWatcher(None, None, None)
+        process = watcher.process = Mock(stdout=[])
+        process.wait.return_value = 0
+        process.stdin.close.side_effect = BrokenPipeError
+        wakeups = []
+        watcher.ask_ended = lambda state: wakeups.append((state, watcher.process, process.stdin.close.called))
+        watcher.read(process)
+        self.assertEqual(wakeups, [("lost", None, True)])
+
+    def test_codex_stop_matches_both_session_and_turn_and_runs_once(self):
+        proxy = WatchingProxy(self)
+        proxy.initialize("codex-mcp-client")
+        turn = {"session_id": "s", "turn_id": "new"}
+        request = {"name": "look", "arguments": {"app": "Calculator"},
+                   "_meta": {"x-codex-turn-metadata": turn}}
+        proxy.request("tools/call", request)
+        for wrong in ({"session_id": "other", "turn_id": "new"}, {"session_id": "s", "turn_id": "old"}, {}):
+            self.assertEqual(proxy.text(proxy.call("end_turn", **wrong)), "{}")
+        request["_meta"]["x-codex-turn-metadata"] = json.dumps(turn)
+        proxy.request("tools/call", request)
+        self.assertFalse(proxy.commands("turnEnded"))
+        proxy.call("end_turn", **turn)
+        proxy.wait_until(lambda: proxy.commands("exited"))
+        proxy.call("end_turn", **turn)
+        self.assertEqual(len(proxy.commands("turnEnded")), 1)
+        self.assertEqual(len(proxy.commands("cursor")), 1)
+
+    def test_codex_interrupt_during_a_call_waits_for_the_last_step(self):
+        proxy = WatchingProxy(self)
+        proxy.initialize("codex-mcp-client")
+        turn = {"session_id": "s", "turn_id": "new"}
+        proxy.send({"id": 101, "method": "tools/call", "params": {
+            "name": "act", "arguments": {"app": "Calculator", "steps": [{"do": "wait", "amount": 0.4}]},
+            "_meta": {"x-codex-turn-metadata": turn}}})
+        proxy.wait_until(lambda: proxy.commands("busy"))
+        proxy.send({"id": 102, "method": "tools/call", "params": {"name": "end_turn", "arguments": turn}})
+        replies = {}
+        while len(replies) < 2:
+            response = proxy.receive()
+            if "id" in response:
+                replies[response["id"]] = response["result"]
+        self.assertFalse(replies[101]["isError"])
+        proxy.wait_until(lambda: proxy.commands("exited"))
+        self.assertFalse(proxy.commands("busy")[-1]["busy"])
+        self.assertLessEqual(proxy.commands("busy")[-1]["at"], proxy.commands("turnEnded")[0]["at"])
+
+    def test_idle_cleanup_also_rests_the_cursor_when_hooks_are_unavailable(self):
+        proxy = WatchingProxy(self, turn_idle=0.1)
+        proxy.initialize("codex-mcp-client")
+        proxy.look()
+        proxy.wait_until(lambda: proxy.commands("exited"))
+        self.assertEqual(len(proxy.commands("turnEnded")), 1)
+
     def test_opens_a_closed_app_hidden_before_reading_it(self):
         proxy = WatchingProxy(self)
         proxy.policy(deny=["Terminal"])

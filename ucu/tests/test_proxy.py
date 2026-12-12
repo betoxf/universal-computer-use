@@ -27,7 +27,7 @@ exec tail -n 0 -f "$FAKE_ALERTS"
 class Proxy:
     """A running server around the fake engine. --stop-grace 0 stops the helpers as soon as a turn ends."""
 
-    def __init__(self, test, policy=True):
+    def __init__(self, test, policy=True, turn_idle=120):
         self.home = tempfile.TemporaryDirectory()
         self.engine_log = Path(self.home.name) / "engine.log"
         self.alert_file = Path(self.home.name) / "alerts.txt"
@@ -49,6 +49,7 @@ class Proxy:
         engine.write_text(f'#!/bin/sh\nexec "{sys.executable}" -I "{FAKE}" "$@"\n')
         engine.chmod(0o755)
         env = {**os.environ, "HOME": self.home.name, "FAKE_ENGINE_LOG": str(self.engine_log),
+               "CODEX_HOME": str(Path(self.home.name) / ".codex"), "UCU_AGENT": "", "AGENT_DESKTOP_AGENT_ID": "",
                "FAKE_ALERTS": str(self.alert_file), "FAKE_WINDOW_LOG": str(self.window_log),
                "FAKE_WINDOW_REPORTS": str(self.window_reports),
                "FAKE_SAFARI_STATE": str(Path(self.home.name) / "safari.json"), "PATH": f"{tools}:{os.environ['PATH']}"}
@@ -57,7 +58,8 @@ class Proxy:
         updates_off = Path(self.home.name) / "Library/Application Support/ucu/no-auto-update"
         updates_off.parent.mkdir(parents=True)
         updates_off.touch()  # or the server would update the clone these tests run from
-        self.process = subprocess.Popen([sys.executable, "-I", str(PROXY), "--stop-grace", "0"],
+        self.process = subprocess.Popen([sys.executable, "-I", str(PROXY), "--stop-grace", "0",
+                                         "--turn-idle", str(turn_idle)],
                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env, cwd=folder)
         self.messages = queue.Queue()
         self.ids = itertools.count(1)
@@ -105,9 +107,9 @@ class Proxy:
         assert reply.get("id") == request_id, reply
         return reply
 
-    def initialize(self):
+    def initialize(self, client="test client"):
         reply = self.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {"elicitation": {}},
-                                            "clientInfo": {"name": "test client", "version": "1"}})
+                                            "clientInfo": {"name": client, "version": "1"}})
         self.send({"method": "notifications/initialized"})
         return reply
 
@@ -177,12 +179,36 @@ class ServerTest(unittest.TestCase):
         tools = json.dumps(self.server.request("tools/list")["result"]["tools"])
         self.assertLess(len(tools), 10600)  # two browser tools, notch approvals, blind vault and a page's dialogs
 
+    def test_codex_budget_includes_the_rules_it_adds_to_each_tool(self):
+        server = Proxy(self)
+        rules = server.initialize("codex-mcp-client")["result"]["instructions"]
+        tools = server.request("tools/list")["result"]["tools"]
+        self.assertEqual(tools[-1]["name"], "end_turn")
+        self.assertLess(len(rules) * len(tools), 12000)
+        for instruction in ("ask_user", "vault", "clipboard", "paywalls", "CAPTCHAs", "permissions"):
+            self.assertIn(instruction, rules)
+        self.assertIn("error", self.server.call("end_turn", session_id="s", turn_id="t"))
+
     def test_shows_a_window_as_numbered_text(self):
         text = self.server.text(self.server.look())
         self.assertIn('Window: "Calculator".', text)
         self.assertIn("\t1 button Add", text)
         self.assertIn("2 textfield (focused) Note, Value: hi, Actions: SetValue", text)
         self.assertIn("statictext 0, Description: Display", text)
+
+    def test_daily_stats_only_store_counts_and_timings(self):
+        self.server.act({"do": "click", "name": "Fresh"}, app="Rebuilt")
+        self.server.act({"do": "type", "name": "never recorded", "text": "private example"}, app="Nowhere")
+        path = Path(self.server.home.name) / "Library/Logs/ucu/stats.json"
+        data = json.loads(path.read_text())
+        self.assertEqual(set(data), {"day", "tools"})
+        row = data["tools"]["act"]
+        self.assertGreater(row.pop("ms"), 0)
+        self.assertEqual(data["tools"], {"act": {"calls": 2, "errors": 1, "retries": 1}})
+        data["day"] = "1999-01-01"
+        path.write_text(json.dumps(data))
+        self.server.look()
+        self.assertEqual(list(json.loads(path.read_text())["tools"]), ["look"])
 
     def test_says_when_nothing_changed_and_shows_all_when_asked(self):
         self.server.look()
