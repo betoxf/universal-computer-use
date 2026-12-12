@@ -305,7 +305,10 @@ func emit(_ message: [String: Any]) {
 }
 
 func applicationURL(_ query: String) -> URL? {
-    if query.hasPrefix("/") { return FileManager.default.fileExists(atPath: query) ? URL(fileURLWithPath: query) : nil }
+    if query.hasPrefix("/") {
+        let url = URL(fileURLWithPath: query)
+        return (try? url.resourceValues(forKeys: [.isApplicationKey]).isApplication) == true ? url : nil
+    }
     if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: query) { return url }
     return NSWorkspace.shared.fullPath(forApplication: query).map(URL.init(fileURLWithPath:))
 }
@@ -800,6 +803,7 @@ final class AskLabel: NSObject {
 // JSON object per line on stdin; replies and reports go out the same way on stdout.
 //
 //   {"id": 1, "open": "Blender", "deny": ["Terminal"]}  open a closed app hidden, unless it is denied
+//   {"id": 1, "openFile": "Editor", "document": "/path/to/file", "deny": []}  send a file only to a private app
 //   {"id": 2, "show": ["Blender"]}                      show hidden apps, behind the user's windows
 //   {"id": 3, "desktop": true}                          make the agent's desktop and say where it is
 //   {"id": 4, "park": ["Blender"]}                      move apps' windows to that desktop and show them there
@@ -1143,7 +1147,10 @@ final class Watcher {
                 scan()
             }
         }
-        if let name = command["open"] as? String {
+        if let name = command["openFile"] as? String, let path = command["document"] as? String,
+           let deny = command["deny"] as? [String], let id = command["id"] {
+            open(name, deny: deny, id: id, document: path)
+        } else if let name = command["open"] as? String {
             open(name, deny: command["deny"] as? [String] ?? [], id: command["id"] ?? NSNull(),
                  desktopFirst: command["desktopFirst"] as? Bool ?? false)
         }
@@ -1154,7 +1161,7 @@ final class Watcher {
             // the app listed or "*", and for that app's windows on Spaces the user isn't looking at. This helper
             // answers in half a millisecond, where the `list` command, started anew each time, took 55 ms more.
             let layout = Spaces.layout()
-            var reply: [String: Any] = ["id": id, "doing": userActivity()]
+            var reply: [String: Any] = ["id": id, "doing": userActivity(), "fileRouting": true]
             if let app = NSWorkspace.shared.frontmostApplication { reply["app"] = app.localizedName ?? "an app" }
             if let layout { reply["fullscreen"] = !layout.showing.isDisjoint(with: layout.fullScreen) }
             if let detail = command["detail"] as? String {
@@ -2401,7 +2408,16 @@ final class Watcher {
 
     // MARK: quiet launches
 
-    func open(_ query: String, deny: [String], id: Any, desktopFirst: Bool = false) {
+    // Opening or parking the system's folder viewer can change the user's desktop as well as their windows.
+    static let folderViewer = NSWorkspace.shared.urlForApplication(toOpen: URL(fileURLWithPath: "/", isDirectory: true))
+
+    static func viewsFolders(_ url: URL?) -> Bool {
+        guard let url, let viewer = folderViewer else { return false }
+        return url.standardizedFileURL == viewer.standardizedFileURL
+            || Bundle(url: url)?.bundleIdentifier.map { $0 == Bundle(url: viewer)?.bundleIdentifier } == true
+    }
+
+    func open(_ query: String, deny: [String], id: Any, desktopFirst: Bool = false, document: String? = nil) {
         var app = running(query)
         guard let url = app?.bundleURL ?? applicationURL(query) else {
             emit(["id": id, "state": app == nil ? "unknown" : "running"])  // the engine may still find it
@@ -2415,10 +2431,17 @@ final class Watcher {
             emit(["id": id, "state": "denied"])
             return
         }
+        if Self.viewsFolders(url) {
+            emit(["id": id, "state": "viewer"])
+            return
+        }
         // The name asked for may not be the one it runs under: "Visual Studio Code" runs as "Code".
         if app == nil, let identifier = bundle?.bundleIdentifier {
             app = NSRunningApplication.runningApplications(withBundleIdentifier: identifier).first
             known[key(query)] = app
+        }
+        if let document {
+            return openDocument(document, with: url, running: app, id: id)
         }
         // Some apps show a window in spite of a hidden launch, where they last had one. For an app an agent used
         // before, that is on the agent's desktop, where it shows the user nothing, if the desktop is there by then.
@@ -2439,22 +2462,79 @@ final class Watcher {
         start("opened", limit: Self.noWindowLimit)
     }
 
-    func launch(_ url: URL, id: Any, state: String, limit: Double) {
+    func privateWindows(_ app: NSRunningApplication) -> Bool {
+        guard parked[app.processIdentifier]?.app == app, let area = desktop.bounds, desktop.isReady,
+              let list: [AXUIElement] = attribute(appElement(app.processIdentifier), kAXWindowsAttribute),
+              !list.isEmpty, list.allSatisfy({ Self.titleBar(of: $0).map(area.contains) == true }),
+              Self.fullScreenElsewhere(app).isEmpty, !seesWindow(of: app) else { return false }
+        return !app.isTerminated && !app.isActive
+    }
+
+    // A document goes to exactly the named handler, never a default opener or an app with the user's windows.
+    // An existing app must still be on this watcher's display at dispatch, even if it was private a moment ago.
+    func openDocument(_ path: String, with url: URL, running app: NSRunningApplication?, id: Any) {
+        func reply(_ state: String) { emit(["id": id, "state": state]) }
+        let file = URL(fileURLWithPath: path)
+        guard #available(macOS 12, *), path.hasPrefix("/"), let identifier = Bundle(url: url)?.bundleIdentifier,
+              let facts = try? file.resourceValues(forKeys: [.isRegularFileKey, .isAliasFileKey, .isSymbolicLinkKey,
+                                                              .isExecutableKey, .volumeIsLocalKey]),
+              facts.isRegularFile == true, facts.isAliasFile == false, facts.isSymbolicLink == false,
+              facts.isExecutable == false, facts.volumeIsLocal == true,
+              !NSWorkspace.shared.urlsForApplications(toOpen: URL(string: "https://example.invalid/")!).contains(where: {
+                  Bundle(url: $0)?.bundleIdentifier == identifier
+              }),
+              NSWorkspace.shared.urlsForApplications(toOpen: file).contains(where: {
+                  $0.standardizedFileURL == url.standardizedFileURL
+              }) else { return reply("unsupported") }
+        if let app {
+            let pid = app.processIdentifier
+            guard app.bundleURL?.standardizedFileURL == url.standardizedFileURL,
+                  NSRunningApplication.runningApplications(withBundleIdentifier: identifier).count == 1,
+                  privateWindows(app) else { return reply("shared") }
+            oursUntil[pid] = Date() + Self.oursGrace
+            launch(url, id: id, state: "sent", limit: 0, document: file, recipient: app)
+        } else {
+            withDesktop { [self] area in
+                guard area != nil else { return reply("no desktop") }
+                guard NSRunningApplication.runningApplications(withBundleIdentifier: identifier).isEmpty else {
+                    return reply("shared")
+                }
+                launch(url, id: id, state: "openedFile", limit: Self.noWindowLimit, document: file)
+            }
+        }
+    }
+
+    func launch(_ url: URL, id: Any, state: String, limit: Double, document: URL? = nil,
+                recipient: NSRunningApplication? = nil) {
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.activates = false
-        configuration.hides = true
+        configuration.hides = recipient == nil
         configuration.addsToRecentItems = false
         configuration.promptsUserIfNeeded = false
-        opening.insert(url.standardizedFileURL)
-        NSWorkspace.shared.openApplication(at: url, configuration: configuration) { app, _ in
+        if recipient == nil { opening.insert(url.standardizedFileURL) }
+        let completed: (NSRunningApplication?, Error?) -> Void = { [self] app, error in
             DispatchQueue.main.async { [self] in
+                if let recipient {
+                    let sent = error == nil && app == recipient && privateWindows(recipient)
+                    emit(["id": id, "state": sent ? "sent" : "unconfirmed"])
+                    return
+                }
                 opening.remove(url.standardizedFileURL)
+                if document != nil && (error != nil || app?.bundleURL?.standardizedFileURL != url.standardizedFileURL) {
+                    emit(["id": id, "state": "unconfirmed"])
+                    return
+                }
                 if let app {
                     launchedHidden.insert(app.processIdentifier)
-                    if state == "opened" { launchedFresh.insert(app.processIdentifier) }
+                    if state == "opened" || state == "openedFile" { launchedFresh.insert(app.processIdentifier) }
                 }
                 keepHidden(app, id: id, state: state, limit: limit)
             }
+        }
+        if let document {
+            NSWorkspace.shared.open([document], withApplicationAt: url, configuration: configuration, completionHandler: completed)
+        } else {
+            NSWorkspace.shared.openApplication(at: url, configuration: configuration, completionHandler: completed)
         }
     }
 
@@ -2462,7 +2542,18 @@ final class Watcher {
     // window, so this hides the app until it has one, and for a moment after in case it shows itself again.
     func keepHidden(_ launched: NSRunningApplication?, id: Any?, state: String = "opened",
                     limit: Double = noWindowLimit) {
-        func reply(_ state: String) { if let id { emit(["id": id, "state": state]) } }
+        func reply(_ state: String) {
+            guard let id else { return }
+            if state == "openedFile" {
+                // Keep the process we launched. Resolving a name again could park somebody else's app.
+                guard let app = launched, app.isHidden, !app.isTerminated, !app.isActive,
+                      launchedHidden.contains(app.processIdentifier), let area = desktop.bounds, desktop.isReady else {
+                    return emit(["id": id, "state": "unconfirmed"])
+                }
+                return moveToDesktop([app], area: area, id: id, document: true)
+            }
+            emit(["id": id, "state": state])
+        }
         guard let app = launched else {
             reply("failed")
             return
@@ -2525,6 +2616,10 @@ final class Watcher {
     }
 
     func park(_ names: [String], onlyHidden: Bool, onlyFullScreen: Bool, id: Any?) {
+        if names.compactMap(running).contains(where: { Self.viewsFolders($0.bundleURL) }) {
+            if let id { emit(["id": id, "state": onlyFullScreen ? "none" : "viewer"]) }
+            return
+        }
         // Asked before every step that may need the front, so with nothing in full screen no desktop is made.
         let elsewhere = names.compactMap(running).filter { !Self.fullScreenElsewhere($0).isEmpty }
         if onlyFullScreen && elsewhere.isEmpty {
@@ -2593,7 +2688,7 @@ final class Watcher {
     }
 
     // A window moved while its app shows slides there, across the user's screen. Moved while hidden, it is just there.
-    func moveToDesktop(_ apps: [NSRunningApplication], area: CGRect, id: Any?) {
+    func moveToDesktop(_ apps: [NSRunningApplication], area: CGRect, id: Any?, document: Bool = false) {
         let moved = apps.contains { parked[$0.processIdentifier] == nil }
         var targets = [(NSRunningApplication, CGPoint)]()
         for app in apps {
@@ -2621,14 +2716,32 @@ final class Watcher {
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + (moved ? Self.moveSettle : 0)) {
             let started = Date()
-            func placed() -> Bool { targets.allSatisfy { !$0.0.isHidden && Self.isOnScreen($0.0, at: $0.1) } }
+            func placed() -> Bool {
+                targets.allSatisfy { !$0.0.isHidden && Self.isOnScreen($0.0, at: $0.1) }
+                    && (!document || (apps.count == 1 && self.privateWindows(apps[0])))
+            }
             func finish() {
                 let done = placed()
                 // An app whose window was moved away from there meanwhile is as it was before. Left as one that is on
                 // the desktop, every later try would find it done and not there, and say again that there is no
                 // desktop. One whose windows are there and only don't show yet is left: the next try finds them.
-                if !done { for (app, target) in targets where self.strayed(app, from: target) { self.unpark(app) } }
-                if let id { emit(["id": id, "state": done ? "parked" : "no desktop", "moved": moved]) }
+                if !done {
+                    for (app, target) in targets {
+                        if document {
+                            // Leave an unverified launch hidden unless the user took it back.
+                            if self.launchedHidden.contains(app.processIdentifier) { app.hide() }
+                        } else if self.strayed(app, from: target) {
+                            self.unpark(app)
+                        }
+                    }
+                }
+                let state = document ? (done ? "openedFile" : "unconfirmed") : (done ? "parked" : "no desktop")
+                if let id { emit(["id": id, "state": state, "moved": moved]) }
+            }
+            // A window that's stuck or has no verifiable position stays hidden.
+            if document && (apps.count != 1 || !self.privateWindows(apps[0])) {
+                if let id { emit(["id": id, "state": "unconfirmed"]) }
+                return
             }
             apps.filter(\.isHidden).forEach { $0.unhide() }
             if placed() { return finish() }
@@ -3433,14 +3546,18 @@ case "list":
     printWindows(of: app, element: element, list: list)
 case "focus", "unfullscreen":
     guard args.count >= 3 else { fail("usage: ucu-window \(command) <app> <title substring>") }
+    let options = args.dropFirst(3), activate = options.contains("--activate")
+    if Watcher.viewsFolders(app.bundleURL) && !activate {
+        fail("The system file browser belongs to the user. Use filesystem tools to inspect folders.")
+    }
     let window = find(args[2], in: list)
-    if command == "unfullscreen" || args.contains("--unfullscreen") { leaveFullScreen(window) }
+    if command == "unfullscreen" || options.contains("--unfullscreen") { leaveFullScreen(window) }
     if command == "focus" {
         if flag(window, kAXMinimizedAttribute) {
             AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
         }
         AXUIElementSetAttributeValue(window, kAXMainAttribute as CFString, kCFBooleanTrue)
-        if args.contains("--activate") {
+        if activate {
             if Watcher.isOutOfSight(window) { bringIntoSight(window) }  // the user asked to see it
             AXUIElementPerformAction(window, kAXRaiseAction as CFString)
             app.unhide()
@@ -3461,7 +3578,7 @@ case "focus", "unfullscreen":
     // with another of its windows as the one the user is in, over the one asked for, so that one is raised again
     // once the app is there. If they still aren't in it, the result says so: a label shows only once they are.
     var shown = false, elsewhere = false
-    if command == "focus", !main, args.contains("--activate") {
+    if command == "focus", !main, activate {
         func arrived() -> Bool { flag(element, kAXFrontmostAttribute) && !Watcher.isOutOfSight(window) }
         func userIsInIt() -> Bool {
             guard let current: AXUIElement = attribute(element, kAXFocusedWindowAttribute) else { return false }
@@ -3483,7 +3600,7 @@ case "focus", "unfullscreen":
             ?? attribute(element, kAXMainWindowAttribute)
         elsewhere = shown && !AskLabel.belongs(current, to: window)
     }
-    let sheet = args.contains("--activate") && AskLabel.hasSheet(window)  // which the user must answer first
+    let sheet = activate && AskLabel.hasSheet(window)  // which the user must answer first
     print("\"\(title(window))\" main=\(main) fullscreen=\(flag(window, "AXFullScreen")) frame=\(frame(window))"
           + (sheet ? " under=sheet" : "") + (elsewhere ? " user=elsewhere" : ""))
     exit(command == "focus" && !main && !shown ? 4 : 0)

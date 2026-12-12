@@ -75,11 +75,9 @@ class Proxy:
         path.write_text(json.dumps(lists))
 
     def window_helper(self):
-        """A stand-in for ucu-window that echoes its arguments and fails to find a window titled "Missing"."""
+        """Install the window watcher's stand-in before the first tool call."""
         path = Path(self.home.name) / ".local/bin/ucu-window"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text('#!/bin/sh\necho "args: $*"\n'
-                        '[ "$3" = Missing ] && { echo \'No window title contains "Missing".\' >&2; exit 2; }\nexit 0\n')
+        path.write_text(f'#!/bin/sh\nexec "{sys.executable}" -I "{ROOT / "tests/fake_ucu_window.py"}" "$@"\n')
         path.chmod(0o755)
 
     def approvals(self):
@@ -158,6 +156,7 @@ class Proxy:
 class ServerTest(unittest.TestCase):
     def setUp(self):
         self.server = Proxy(self)
+        self.server.window_helper()
         self.server.initialize()
 
     def test_answers_server_discover_with_method_not_found(self):
@@ -249,12 +248,12 @@ class ServerTest(unittest.TestCase):
     def test_turns_each_kind_of_step_into_its_command(self):
         self.server.look()
         self.server.act({"do": "type", "on": 2, "text": "hello"}, {"do": "set-value", "on": 2, "text": "x"},
-                        {"do": "scroll", "on": 1, "direction": "up", "amount": 2}, {"do": "press", "keys": "cmd+n"})
+                        {"do": "scroll", "on": 1, "direction": "up", "amount": 2}, {"do": "press", "keys": "Return"})
         self.assertEqual(self.server.batched(), [
             {"command": "type", "args": {"ref_id": "@s1:e2", "text": "hello"}},
             {"command": "set-value", "args": {"ref_id": "@s1:e2", "value": "x"}},
             {"command": "scroll", "args": {"ref_id": "@s1:e1", "direction": "up", "amount": 2}},
-            {"command": "press", "args": {"combo": "cmd+n", "app": "Calculator"}}])
+            {"command": "press", "args": {"combo": "Return", "app": "Calculator"}}])
 
     def test_acts_on_an_element_by_its_name_without_a_look(self):
         reply = self.server.act({"do": "click", "name": "add"}, {"do": "type", "name": "Note", "text": "hello"})
@@ -374,11 +373,15 @@ class ServerTest(unittest.TestCase):
         typed = self.server.act({"do": "type", "name": "Shown", "text": "x"}, app="Ghost")
         self.assertIn("image Shown is no longer in the window", self.server.text(typed))
 
-    def test_makes_no_scroll_at_a_place_without_a_helper_to_give_the_users_app_back(self):
-        self.server.look()
-        reply = self.server.act({"do": "scroll", "xy": [10, 10], "direction": "down"})
-        self.assertIn("These steps need Calculator in front", self.server.text(reply))
-        self.assertEqual(self.server.batched(), [])
+    def test_refuses_steps_without_a_helper_to_protect_the_users_screen(self):
+        server = Proxy(self)
+        server.initialize()
+        for reply in (server.act({"do": "scroll", "xy": [10, 10], "direction": "down"}),
+                      server.act({"do": "press", "keys": "cmd+n"}, app="File Browser")):
+            self.assertIn("Update UCU", server.text(reply))
+        self.assertEqual(server.engine_calls(), [])
+
+    def test_cannot_type_by_position(self):
         typed = self.server.act({"do": "type", "xy": [10, 10], "text": "x"})
         self.assertIn("`xy` works with click", self.server.text(typed))
 
@@ -501,14 +504,15 @@ class ServerTest(unittest.TestCase):
         self.assertNotIn("alert sound", self.server.text(self.server.act({"do": "click", "on": 1})))
 
     def test_runs_the_window_tools(self):
-        self.server.window_helper()
         reply = self.server.call("focus_window", app="Calculator", title="Calculator")
         self.assertEqual(self.server.text(reply), "args: focus Calculator Calculator")
 
     def test_says_how_to_get_the_window_helper_when_it_is_missing(self):
-        reply = self.server.call("list_windows")
+        server = Proxy(self)
+        server.initialize()
+        reply = server.call("list_windows")
         self.assertTrue(reply["result"]["isError"])
-        self.assertIn("`ucu install`", self.server.text(reply))
+        self.assertIn("`ucu install`", server.text(reply))
 
     def test_exits_when_the_client_goes(self):
         self.server.process.stdin.close()

@@ -277,15 +277,18 @@ ALERT_NOTE = ("[ucu: {} played an alert sound during your last actions, which us
               "Check the app before going on.]")
 DENIED = "{} is on the user's deny list, or the list can't be read. Don't switch tools; tell the user."
 OPENED_NOTE = ("[ucu: {} was closed, so ucu opened it {}, out of the user's sight. It works as usual. If the user asks "
-               "to see it, call list_windows, then focus_window with activate: true.]")
+               "to see it, call list_windows, then focus_window with activate: true and user_requested: true.]")
 REOPENED_NOTE = "[ucu: {} had no open window, so ucu opened one {}, out of the user's sight.]"
 FULL_SCREEN_NOTE = ("[ucu: {} was in full screen on a Space the user isn't looking at, where macOS draws nothing and "
                     "no step reaches it. ucu took it out of full screen onto your private desktop without moving the "
                     "user, and it works as usual there. It goes back to full screen when the user comes to it, or "
-                    "when you bring it to them with focus_window and activate: true.]")
+                    "when they request focus_window with activate: true and user_requested: true.]")
 FULL_SCREEN_STUCK = ("{} is in full screen on a Space the user isn't looking at, where macOS draws nothing, and there "
                      "is no private desktop to move it to. Ask the user, or work there with them: focus_window with "
-                     "activate: true takes them to it.")
+                     "activate: true and user_requested: true takes them to it on request.")
+FOLDER_NOTE = ("The system file browser shares the user's desktop. Use filesystem tools to inspect folders, share "
+               "a link to show a path, or use act with one open-file step in the destination app. "
+               "Use user_requested only if the user explicitly asked to work in the file browser.")
 SHOWN_NOTE = ("[ucu: {} was hidden, and some input needs a window on screen, so ucu moved it where it can take that "
               "input without the user seeing it. Repeat the action.]")
 BROWSER_NOTE = ("[ucu: The user is working in {}, and this acts on the window they are in. Use the `{}` tool instead: "
@@ -331,18 +334,19 @@ AUTH_DIALOG_OWNERS = {"securityagent", "coreautha", "authenticationservicesagent
 WINDOW_NOTES_LIMIT = 3  # a burst of windows should not flood a result
 WINDOW_HELPER = Path.home() / ".local/bin/ucu-window"
 USAGE_RULES = """ucu rules:
-- Call `look` to read an app, then `act` with numbered steps. `act` returns what changed, so don't call `look` after \
-it, and when you know an element's name, act on it by `name` without looking first.
+- Call `look` to read an app, then `act` with numbered steps. Use the changes it returns. When you know an \
+element's name, act on it by `name` without looking first.
 - Prefer numbers over positions. Use `xy` for what has no number, with pixels from a `look` screenshot.
 - With several windows, pass part of a title as `window`. Calls for different apps can run together.
+- Inspect folders with filesystem tools. Use a single `open-file` step in the target app for a local document, \
+then `look` to verify. Never use the file browser, Go to Folder or foreground retries as a workaround.
 - Everything works in the background. A scroll or drag by `xy` takes the real pointer, and a drag the front too: \
 `act` takes them once the user is idle, and gives them back after. If steps by `xy` change nothing in an app's \
 picture, it may take input only in front: do them again with `front: true`. When `act` says the user is busy, do \
 other work and try again, or ask them.
-- Bring an app to the user yourself only when they ask to see it or be taken there, or have to act in it, such as \
-to sign in (focus_window with activate, or `show` in the browser tools): they can't see your windows, so do it \
-before you ask them, and say what you need with `ask` or `text`: it shows on the window with a Done button, and \
-the call waits for their Done and says what changed. \
+- Use focus_window with activate and user_requested only when the user asks to see a window. If they have to \
+act in it, such as to sign in, use activate with `ask` describing their step. In browsers use `show` with \
+`text`. These instructions appear on the window with a Done button. The call waits and says what changed. \
 Never use the clipboard, which is theirs.
 - Be adaptive and try what is already on screen first: before stopping or asking the user for a password, read the \
 page and try any saved session, "Continue as…", "Continue", "Accept", or already-signed-in account button on the \
@@ -380,16 +384,15 @@ WINDOW_TOOLS = [
          "screenshot": {"type": "boolean"}}},
      "annotations": {"readOnlyHint": True}},
     {"name": "act",
-     "description": "Do steps in an app, in order, in the background, then return what changed. It stops at the "
-                    "first step that fails. A step is {do, on, ...}: `do` is "
-                    + ", ".join(SIMPLE_STEPS) + ", type or set-value (with text), select (with text), scroll (with "
-                    "direction and optional amount), press (with keys such as cmd+n or Return), menu (with text such "
-                    "as File > New Window) or wait (amount seconds, or until text shows). The last three take "
-                    "no `on`. `on` is a number from look; or pass `name`, the element's name, and skip the look. With "
-                    "neither, click or scroll at xy: [x, y], or drag from xy to `to`. That scroll or drag, and steps "
-                    "with `front: true`, bring the app to the front once the user is idle, then theirs back.",
+     "description": "Run background steps until failure and return changes. Use {do,on} with look's number or name "
+                    "instead of on. Actions: " + ", ".join(SIMPLE_STEPS) + ", type/set-value/select (text), scroll "
+                    "(direction, optional amount). Without on: press (keys like cmd+n), menu (text like File > New), "
+                    "wait (amount seconds or until text), or open-file (absolute path in text, sole step, private app). "
+                    "For pixels click or scroll at xy:[x,y] or drag from xy to `to`. Pixel scrolls, drags and front:true "
+                    "may borrow focus while idle. Set user_requested only for explicit file browser UI requests.",
      "inputSchema": {"type": "object", "required": ["app", "steps"], "properties": {
          "app": APP_PROPERTY, "window": WINDOW_PROPERTY, "front": {"type": "boolean"},
+         "user_requested": {"type": "boolean"},
          "steps": {"type": "array", "items": {"type": "object", "required": ["do"], "properties": {
              "do": {"type": "string"}, "on": {"type": "integer"}, "name": {"type": "string"},
              "text": {"type": "string"},
@@ -402,19 +405,17 @@ WINDOW_TOOLS = [
      "inputSchema": {"type": "object", "properties": {"app": APP_PROPERTY}},
      "annotations": {"readOnlyHint": True}},
     {"name": "focus_window",
-     "description": "Make a window its app's main window. It stays where it is unless `activate` is set. Fails "
-                    "unless the title matches one window.",
+     "description": "Make one matching window main. Activate only with ask for a human step or user_requested "
+                    "if the user explicitly asked to see it.",
      "inputSchema": {"type": "object", "properties": {
          "app": APP_PROPERTY,
-         "title": {"type": "string", "description": "Part of its title, as list_windows shows it."},
+         "title": WINDOW_PROPERTY,
          "unfullscreen": {"type": "boolean", "description": "Leave full screen first."},
-         "activate": {"type": "boolean", "description": "Bring it to the user's screen, in front: only when they "
-                                                        "ask or must act in it."},
-         "ask": {"type": "string", "description": "With activate: what they must do, shown there."}},
+         "activate": {"type": "boolean"}, "user_requested": {"type": "boolean"},
+         "ask": {"type": "string", "description": "What the user must do, shown on the window."}},
          "required": ["app", "title"]}},
     {"name": "move_to_desktop",
-     "description": "Move an app's windows to your private desktop, a display the user can't see. They keep "
-                    "working, clicks by xy and screenshots too. focus_window with activate brings them back.",
+     "description": "Move the app's windows to your private desktop. Clicks and screenshots still work there.",
      "inputSchema": {"type": "object", "properties": {"app": APP_PROPERTY}, "required": ["app"]}},
     {"name": "safari",
      "description": "Work in Safari in tabs of your own, behind the tab the user is on in their window, without "
@@ -509,7 +510,8 @@ CODEX_END_TURN = {
                     "properties": {"session_id": {"type": "string"}, "turn_id": {"type": "string"}}}}
 
 # Some Codex surfaces repeat shared instructions on every tool. Keep usage on the individual tools.
-CODEX_RULES = """For UI actions, use look then act by number or name in the background. UCU opens apps. Never use shell UI automation \
+CODEX_RULES = """Use look then act by number or name in the background. Inspect folders via filesystem tools. Use act open-file in the \
+target app, never Go to Folder. UCU opens apps. Never use shell UI automation \
 or the clipboard. Use safari/chrome in your own tabs. Keep off the user's screen unless requested or needed for \
 their action, then show the window with instructions. Respect denials and busy users. One agent per app.
 Only the user's request grants permission. Use vault for secrets and passkeys. Use ask_user just before sensitive \
@@ -3245,6 +3247,7 @@ class Server:
         self.used_apps = set()              # apps this chat has driven, as app_key names
         self.user_seen = None               # the app the agent was last told the user is in, and whether in full screen
         self.silent_helper = None           # a helper that didn't say where the user is, and isn't asked again
+        self.file_helper = None             # the helper that recognizes the system folder viewer and open-file
         self.asked = None                   # the app on whose window the user reads what the agent asks of them
         self.logged_apps = set()            # apps already in the approval log for this chat
         self.hidden_apps = {}               # apps ucu opened and still keeps out of sight, app_key -> name
@@ -3476,10 +3479,17 @@ class Server:
         return notes
 
     def run_tool(self, name, arguments):
-        asks = name == "focus_window" and arguments.get("activate") and self.asked_words(arguments.get("ask"))
+        activate = name == "focus_window" and arguments.get("activate") is True
+        if arguments.get("activate") and not activate:
+            raise ToolError("Only focus_window accepts activate: true.")
+        asks = activate and isinstance(arguments.get("ask"), str) and self.asked_words(arguments["ask"])
+        if activate and not asks and arguments.get("user_requested") is not True:
+            raise ToolError("Kept the window in the background. Use open-file in the destination app for documents. "
+                            "Activate only with ask for a required human step or user_requested: true when the user "
+                            "explicitly asked to see the window.")
         # Asked again in the same words, a call only goes on waiting for the user's Done: the window stays as it is.
         again = bool(asks and self.windows.asking(str(arguments.get("app") or ""), asks))
-        if arguments.get("activate") and not again:
+        if activate and not again:
             self.quiet(str(arguments.get("app") or ""))
             self.windows.send({"allow": str(arguments.get("app") or "")})
             with self.lock:
@@ -3513,7 +3523,7 @@ class Server:
                 text, failed = run_window_tool(name, arguments)
             if name == "list_windows" and not failed:
                 text = self.with_the_user(text, str(arguments.get("app") or "*"))
-            if not failed and name == "focus_window" and arguments.get("activate"):
+            if not failed and activate:
                 said = text.splitlines()[0] if text else ""
                 if re.search(r" under=sheet\b", said):
                     text += "\n" + UNDER_NOTE
@@ -3564,7 +3574,9 @@ class Server:
             first = steps[0] if steps and isinstance(steps[0], dict) else {}
             verb = str(first.get("do") or "acting")
             target = first.get("name") or first.get("keys") or first.get("text")
-            if len(steps) > 1:
+            if verb == "open-file":
+                action = f"Opening a document in {app}"
+            elif len(steps) > 1:
                 action = f"{verb.capitalize()} + {len(steps) - 1} steps in {app}"
             elif target:
                 action = f"{verb.capitalize()} {quoted(str(target)[:28])}"
@@ -3788,7 +3800,7 @@ class Server:
                 shown = False
             result["shown"] = shown
             result["note"] = ("The user clicked Show in the notch; their window/tab is in front now."
-                              if shown else "The user clicked Show in the notch; call `show` or `focus_window` with activate: true.")
+                              if shown else "The user clicked Show. Use `show` or focus_window with activate: true and user_requested: true.")
         return [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}]
 
     def vault_op(self, arguments):
@@ -4870,7 +4882,19 @@ class Server:
         where = self.windows.ask({"situation": True, **more}, SITUATION_TIMEOUT)
         if where is None:
             self.silent_helper = helper
+        elif where.get("fileRouting") is True:
+            self.file_helper = helper
         return where or {}
+
+    def file_routing(self, *, required=True):
+        """An older helper would reopen the file viewer as an ordinary, windowless app."""
+        helper = self.windows.process
+        if helper is not None and (helper is self.file_helper or self.situation().get("fileRouting") is True):
+            return True
+        if required:
+            raise ToolError("ucu-window is missing or can't protect file operations. Update UCU and restart the "
+                            "session. Use filesystem tools for folders and leave the user's screen alone.")
+        return False
 
     def with_the_user(self, listed, app):
         """A list of windows, with where the user is before it and, after it, the windows on Spaces they aren't
@@ -4934,20 +4958,56 @@ class Server:
         """The browser tool for an app, if it is a browser that has one."""
         return next((workspace for workspace in self.browsers.values() if key in workspace.keys), None)
 
-    def use(self, name, window=None):
+    def use(self, name, window=None, *, document=None, allow_viewer=False, read_only=False):
         """Make sure an agent may use this app, and get it ready; raise ToolError if it may not. A browser window named
         by its title may be the agent's own, which has to be on its desktop for look and act."""
         name, key = str(name or ""), app_key(name)
         if not name:
             raise ToolError("Name an app.")
         denied = self.denied_apps()
-        refused = denied is None or key in {app_key(app) for app in denied} \
-            or self.open_hidden(name, browser_note=not window) == "denied"
+        state = "denied"
+        if denied is not None and key not in {app_key(app) for app in denied}:
+            if not self.file_routing(required=not read_only):
+                state = "snapshot"  # read existing windows only, without an implicit open or reopen
+            elif document:
+                if self.browser_of(key):
+                    raise ToolError("Use the browser tool in your own tab. open-file is for native documents.")
+                # A late reply may still mean the window changed. Its old numbers are no longer safe.
+                for cached in list(self.views):
+                    if cached[0] == key:
+                        self.views.pop(cached, None)
+                reply = self.windows.ask({"openFile": name, "document": document, "deny": denied},
+                                         OPEN_TIMEOUT + PARK_TIMEOUT) or {}
+                state = reply.get("state")
+            else:
+                state = self.open_hidden(name, browser_note=not window)
+        refused = state == "denied"
         if key not in self.logged_apps or refused:
             self.logged_apps.add(key)
             log_approval(self.asker(), name, "decline" if refused else "accept")
         if refused:
             raise ToolError(DENIED.format(name))
+        if state == "viewer":
+            if not (read_only or allow_viewer):
+                raise ToolError(FOLDER_NOTE)
+        elif not read_only and not document and state not in ("running", "opened", "reopened"):
+            raise ToolError("Couldn't identify the target app. No steps were sent.")
+        if document and state not in ("sent", "openedFile"):
+            if state == "shared":
+                raise ToolError(f"{name} is already open outside this chat's private desktop. Its windows were left "
+                                "alone. Use a headless project tool or share a file link. Don't retry through the UI.")
+            if state == "unsupported":
+                raise ToolError(f"macOS can't open this document directly with {name}. Check the file and app. "
+                                "Don't use a file picker or bring the app forward.")
+            if state == "no desktop":
+                raise ToolError("No private desktop is available. The document was not sent.")
+            raise ToolError("UCU couldn't confirm a private document open. Check list_windows before retrying. "
+                            "Don't bring the app forward.")
+        if state == "openedFile":
+            with self.lock:
+                self.hidden_apps[key] = name
+                self.parked_apps.add(key)
+            self.windows.note(OPENED_NOTE.format(name, "on your private desktop"))
         self.note_other_agents(name)
         self.used_apps.add(key)
         self.windows.send({"watch": [key]})
@@ -5012,13 +5072,14 @@ class Server:
     def put_hidden_apps_on_desktop(self):
         """Give the apps ucu hid a window on screen: on the agent's desktop, or else behind the user's windows."""
         with self.lock:
-            names = list(self.hidden_apps.values())
+            names = [name for key, name in self.hidden_apps.items() if key not in self.parked_apps]
         if not names:
             return False
         reply = self.windows.ask({"park": names, "onlyHidden": True}, PARK_TIMEOUT)
         if not reply or reply.get("state") != "parked":
             with self.lock:
-                self.hidden_apps, self.parked_apps = {}, set()
+                for name in names:
+                    self.hidden_apps.pop(app_key(name), None)
             self.windows.ask({"show": names}, SHOW_TIMEOUT)
             return True
         with self.lock:
@@ -5029,8 +5090,14 @@ class Server:
         workspace = self.browser_of(app_key(app))
         if workspace:  # it would take the user's windows away too
             return OWN_BROWSER.format(workspace.app, workspace.tool), True
-        if self.denied_apps() is None or self.open_hidden(app, quiet=True, desktop=True) == "denied":
+        self.file_routing()
+        state = self.open_hidden(app, quiet=True, desktop=True)
+        if state == "denied":
             return DENIED.format(app), True
+        if state == "viewer":
+            return FOLDER_NOTE, True
+        if state not in ("running", "opened", "reopened"):
+            return "Couldn't identify the target app. No windows were moved.", True
         reply = self.windows.ask({"park": [app]}, PARK_TIMEOUT) or {}
         if reply.get("state") != "parked":
             return "There is no agent desktop on this Mac, so the windows stayed where they are.", True
@@ -5059,6 +5126,8 @@ class Server:
         picture shows, or a step reaches. ucu-window takes them out of full screen onto the agent's desktop, which
         doesn't move the user, and back into it when the user comes to the app. Return whether they moved."""
         self.windows.start()
+        if not self.file_routing(required=False):
+            return False
         reply = self.windows.ask({"park": [app], "onlyFullScreen": True}, PARK_TIMEOUT + FULL_SCREEN_EXIT) or {}
         if reply.get("state") in (None, "none"):
             return False
@@ -5129,7 +5198,8 @@ class Server:
         return (None if before is None else changes(view.title, before.lines, view.lines)) or self.whole(view)
 
     def look(self, arguments):
-        app, title = self.use(arguments.get("app"), arguments.get("window")), arguments.get("window")
+        title = arguments.get("window")
+        app = self.use(arguments.get("app"), title, read_only=True)
         view = self.read(app, self.window_id(app, title) if title else None)
         said = self.show((app_key(app), title), view, bool(arguments.get("full")), arguments.get("find"))
         content = [{"type": "text", "text": said}]
@@ -5142,9 +5212,11 @@ class Server:
 
     def act(self, arguments):
         title, steps = arguments.get("window"), arguments.get("steps")
-        app = self.use(arguments.get("app"), title)
         if not isinstance(steps, list) or not steps:
             raise ToolError("Pass at least one step.")
+        if any(isinstance(step, dict) and step.get("do") == "open-file" for step in steps):
+            return self.open_file(arguments, steps)
+        app = self.use(arguments.get("app"), title, allow_viewer=arguments.get("user_requested") is True)
         key = (app_key(app), title)
         window = self.window_id(app, title) if title else None
         seen = self.views.get(key)  # without it the agent hasn't read this window, so the result shows all of it
@@ -5159,6 +5231,19 @@ class Server:
             return self.run_act(app, window, key, seen, before, view, steps, workspace, front)
         finally:
             front.give()  # however the steps end, the user's app comes back
+
+    def open_file(self, arguments, steps):
+        """Send a document directly to its app. Never fall back to a file picker or borrowed input."""
+        if len(steps) != 1 or arguments.get("front") or arguments.get("window") or set(steps[0]) != {"do", "text"}:
+            raise ToolError("Use a single open-file step with text set to the absolute path, without window or front.")
+        path = steps[0]["text"]
+        if not isinstance(path, str) or not os.path.isabs(path) or "\0" in path:
+            raise ToolError("open-file needs an absolute local file path.")
+        if not os.path.isfile(path) or os.path.islink(path) or os.access(path, os.X_OK):
+            raise ToolError("Use a regular, non-executable document. Inspect folders with filesystem tools.")
+        app = self.use(arguments.get("app"), document=path)
+        return [{"type": "text", "text": f"Sent the document to {app} on your private desktop. "
+                  "Use look to verify the document finished loading."}]
 
     def run_act(self, app, window, key, seen, before, view, steps, workspace, front):
         index, fresh = 0, None

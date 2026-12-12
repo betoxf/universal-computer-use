@@ -162,10 +162,10 @@ The first use of each app by a chat, and every refusal, goes to `~/Library/Logs/
 | Tool | What it does |
 | --- | --- |
 | `look` | Reads an app's window as short numbered text, then only what changed. `find` returns only the lines with a text, and `screenshot` adds a picture. |
-| `act` | Makes steps in order and returns what changed: click, type, press keys, choose from a menu, scroll, drag, wait and more. A step names its element by number, by name or by position. |
+| `act` | Runs steps in order and returns what changed. Target an element by number, name or position. Use [`open-file`](ucu/README.md#open-a-local-document) alone to send a document to a private app. |
 | `list_windows` | Lists the windows of one app or of every app, and says where each is: on your screen, on an agent's desktop or on another Space. |
-| `focus_window` | Makes a window its app's main window. With `activate`, it brings the window to you when you ask to see it. |
-| `move_to_desktop` | Moves an app's windows to the agent's private desktop. |
+| `focus_window` | Makes a window its app's main window. Bringing it forward requires an explicit request from you (`user_requested`) or a step you need to take (`ask`). |
+| `move_to_desktop` | Moves an app's windows to the agent's private desktop. The system file browser stays on yours. |
 | `safari`, `chrome` | Work in the agent's own tabs: open, read, click, type, wait, upload and take a screenshot. |
 | `ask_user` | Asks you at the notch before a sensitive step, without taking focus or stopping the agent's turn. |
 | `vault` | Fills saved logins and captures or pastes API keys. The secret never enters the chat. |

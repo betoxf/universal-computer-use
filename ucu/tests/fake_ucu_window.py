@@ -176,10 +176,31 @@ def watch_account_sheet(command):
 
 
 def answer(command):
-    if "open" in command:
-        name = command["open"]
+    if "open" in command or "openFile" in command:
+        name = command.get("open") or command["openFile"]
         if name in command["deny"]:
             state = "denied"
+        elif name in ("File Browser", "com.example.file-browser"):
+            state = "viewer"
+        elif "openFile" in command:
+            if name.startswith("Rejected"):
+                state = "unsupported"
+            elif name.startswith("Denied Alias"):
+                state = "denied"
+            elif name.startswith("Unavailable"):
+                state = "no desktop"
+            elif name.startswith("Taken"):
+                state = "shared"
+            elif name.startswith("Unconfirmed"):
+                state = "unconfirmed"
+            elif name in parked:
+                state = "sent"
+            elif name.startswith("Closed") and name not in opened:
+                opened.add(name)
+                parked.add(name)
+                state = "openedFile"
+            else:
+                state = "shared"
         elif name.startswith("Closed") and name not in opened:  # once open, it is running
             time.sleep(OPEN_DELAY)
             opened.add(name)
@@ -213,7 +234,8 @@ def answer(command):
         known = json.load(open(said)) if os.path.exists(said) else {}
         if "detail" not in command:  # the line and the windows elsewhere go with a list only
             known = {key: value for key, value in known.items() if key not in ("line", "elsewhere")}
-        send({"id": command["id"], **known})
+        send({"id": command["id"], "fileRouting": not os.path.exists(os.path.join(os.environ["HOME"], "old-files")),
+              **known})
     elif "borrow" in command:
         name = command["borrow"]
         state = "busy" if name.startswith("Busy") else "front" if name.startswith("Front") else "borrowed"

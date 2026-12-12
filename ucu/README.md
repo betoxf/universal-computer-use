@@ -176,21 +176,22 @@ The first use of each app by a chat, and every refusal, goes to `~/Library/Logs/
 
 - `look {app, window?, find?, full?, screenshot?}`: an app's window as numbered text, then only what changed, up to 300
   lines. `find` shows only the lines with a text, under what they are inside of, and `full` the whole tree.
-- `act {app, window?, steps, front?}`: steps in order, then what changed. It stops at the first step that fails.
+- `act {app, window?, steps, front?, user_requested?}` runs steps in order and stops at the first failure. Use
+  [`open-file`](#open-a-local-document) alone to send a document directly to its app.
 - An app in full screen on a Space you aren't looking at can't be read there: macOS draws nothing on that Space, and
   its window is missing from the app's own list. `look` and `act` take it out of full screen onto the agent's desktop,
   which leaves you where you are, and work on it there. It goes back to full screen when you come to the app, which
-  takes you to it, or when the agent brings it to you with `focus_window` and `activate: true`. When the chat ends
+  takes you to it, or when you ask the agent to bring it to you with `focus_window`. When the chat ends
   first, it comes back to your desktop as an ordinary window, so that nothing moves you.
 - `list_windows {app?}`: the windows of an app, or of every app, and which is the main window. It begins with a line
   about you (see "What an agent is told about you"), and says of each window whether it is on your screen
   (`user-screen`), on an agent's desktop (`private-desktop`) or on no screen (`off-screen`). Windows on a Space you
   aren't looking at, such as an app in full screen, follow the list as `other-space`: the app's own list leaves those
   out.
-- `focus_window {app, title, unfullscreen?, activate?, ask?}`: makes a window the main window. With `activate: true`,
-  the window comes to your screen and the front, when you ask to see it or have to do something in it. `ask` says on
-  the window what that is.
-- `move_to_desktop {app}`: moves an app's windows to the agent's private desktop.
+- `focus_window {app, title, unfullscreen?, activate?, user_requested?, ask?}` makes a window the main window.
+  To bring it forward, pair `activate: true` with `user_requested: true` when you explicitly ask to see it, or
+  with `ask` describing a step you need to take. The instructions appear on the window.
+- `move_to_desktop {app}` moves an app's windows to the agent's private desktop. The system file browser stays on yours.
 - `safari {op, ...}` and `chrome {op, ...}`: work in Safari and Google Chrome in the agent's own tabs.
 - `ask_user {title, detail?, kind?, browser?, app?, window?, domain?, touch_id?, remember_key?}`: drops a non-activating
   black pill out of the MacBook notch so you can approve sensitive clicks (like "Continue with Google" or creating an API
@@ -204,6 +205,25 @@ The first use of each app by a chat, and every refusal, goes to `~/Library/Logs/
   created API key from a page element (or intercepts a Copy button's clipboard write without touching your clipboard) or a
   native app and returns only its id and masked preview; `paste` injects a vault id into a browser field, native app field
   (via `--stdin`), or local `.env` file. Known vault secrets are also scrubbed from `look` and browser `read` output.
+
+### Open a local document
+
+Use filesystem tools to inspect folders and share a link when the user wants a path. To open a document in a
+native app, pass its absolute path as the only step in `act`. Omit `window` and `front`.
+
+```json
+{"app": "Blender", "steps": [{"do": "open-file", "text": "/Users/me/Projects/Scene.blend"}]}
+```
+
+The app must handle that file type on this Mac. UCU accepts local, regular documents and rejects executables,
+aliases and symbolic links. It starts a closed app hidden on a private desktop or sends the document to an app
+already there. A successful call confirms dispatch. Use `look` to check that the document loaded.
+
+If the app is open outside this chat's private desktop, UCU leaves it alone. Use a headless tool or share a file
+link. Never retry through a file picker, Go to Folder or a foreground shortcut. Use `act` on the system file
+browser with `user_requested: true` only when the user explicitly asks to work in that interface.
+
+### Act on a window
 
 A step is `{do, on, ...}`, where `on` is a number from `look`, or `{do, name, ...}` with the element's name, which needs
 no `look` first:
@@ -292,9 +312,10 @@ app opens joins it there at once. Agents read it, take screenshots and act on it
 private desktop, the app stays hidden instead, and goes back into hiding whenever it comes forward. A denied app stays
 closed.
 
-Agents never need the front: every action works in the background, and a shortcut such as Command-N runs through the
-app's menu, which works even on a hidden app. The usage rules tell agents to bring an app forward only when you ask to
-see it or be taken there, never to make an action work, and to leave your clipboard alone.
+UCU runs shortcuts such as Command-N through the app's menu, even on a hidden app. Opening a document with
+`open-file` uses macOS to send it directly to the app, without borrowing your keyboard, pointer or clipboard.
+If the window helper is missing or outdated, `look` can still read an existing window. Update UCU and restart
+the session before using `act` or `move_to_desktop`.
 
 Apps still come forward by themselves, such as Chrome when it opens a window or an extension's popup. UCU puts your app
 back, a tenth or two of a second later when the app came forward as it opened, and tells the agent: for an app it
@@ -319,14 +340,14 @@ link you clicked a few seconds ago, the Dock, a launcher or a script.
 While you are in an app a chat drives, one of the agent's windows out of sight can get the keyboard, such as its Chrome
 window when it is made or shown. Your window gets it back at once, so your typing lands where you can see it.
 
-When you ask to see what the agent is doing, or to be taken there, `focus_window` with `activate: true` brings that
+When you ask to see the agent's work, `focus_window` with `activate: true` and `user_requested: true` brings that
 window from the private desktop to your screen and to the front, and the browser tools' `show` brings you the agent's
 window, which you both use from then on. Besides the steps that need an app in front (see `act` above), that is the
 only way UCU brings anything forward. A window comes with the keyboard, so neither happens while you type: UCU waits
 for 4 seconds without a key, for up to 8 seconds, and then tells the agent you are typing.
 
 When the agent needs you to do something in a window, such as to sign in or type a password, it brings the window to
-you the same way and says what it needs: `focus_window` with `ask`, or the browser tools' `show` with `text`. The window
+you with `focus_window` and both `activate: true` and `ask`, or the browser tools' `show` with `text`. The window
 then carries a label in the chat's color, "Waiting for you: Sign in", with a Done button:
 
 - The label shows while you are in that window, also after the agent's turn has ended to wait for you. With a sheet

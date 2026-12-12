@@ -30,9 +30,7 @@ def load_proxy():
 class WatchingProxy(Proxy):
     def __init__(self, test, turn_idle=120):
         super().__init__(test, turn_idle=turn_idle)
-        path = Path(self.home.name) / ".local/bin/ucu-window"
-        path.write_text(f'#!/bin/sh\nexec "{sys.executable}" -I "{ROOT / "tests/fake_ucu_window.py"}" "$@"\n')
-        path.chmod(0o755)
+        self.window_helper()
         (self.tools / "osascript").write_text(f'#!/bin/sh\nexec "{sys.executable}" -I "{ROOT / "tests/fake_osascript.py"}" "$@"\n')
         (self.tools / "osascript").chmod(0o755)
         self.initialize()
@@ -159,6 +157,95 @@ class WatchTest(unittest.TestCase):
     def test_keeps_an_app_it_opens_hidden_without_a_desktop(self):
         proxy = WatchingProxy(self)
         self.assertIn("Closed Stuck was closed, so ucu opened it hidden", proxy.notes(proxy.look("Closed Stuck"))[0])
+
+    def test_inspecting_folders_never_drives_or_moves_the_system_file_browser(self):
+        proxy = WatchingProxy(self)
+        steps = [{"do": "press", "keys": "cmd+n"}, {"do": "press", "keys": "cmd+shift+g"},
+                 {"do": "type", "text": "/some/project"}, {"do": "press", "keys": "Return"}]
+        for name in ("File Browser", "com.example.file-browser"):
+            for args in ({"steps": steps}, {"steps": steps, "front": True},
+                         {"steps": [{"do": "menu", "text": "Go > Go to Folder…"}]}):
+                reply = proxy.call("act", app=name, **args)
+                self.assertTrue(reply["result"]["isError"])
+                self.assertIn("filesystem tools", proxy.text(reply))
+            self.assertTrue(proxy.call("move_to_desktop", app=name)["result"]["isError"])
+        for key in ("allow", "borrow", "show", "park", "args"):
+            self.assertEqual(proxy.commands(key), [])
+        self.assertFalse(proxy.engine_log.exists())
+        reply = proxy.call("act", app="File Browser", user_requested=True, steps=steps[:1])
+        self.assertFalse(reply["result"]["isError"], proxy.text(reply))
+        self.assertEqual(proxy.commands("args")[0]["args"], ["press", "File Browser", "cmd+n"])
+
+    def test_document_goes_directly_to_the_private_app_without_keys_or_focus(self):
+        proxy = WatchingProxy(self)
+        document = Path(proxy.home.name) / "A project ü.blend"
+        document.touch()
+        proxy.policy(deny=["Secrets"])
+        (Path(proxy.home.name) / "user-typing").touch()
+        step = {"do": "open-file", "text": str(document)}
+        for _ in range(2):
+            reply = proxy.act(step, app="Closed Editor")
+            self.assertFalse(reply["result"]["isError"], proxy.text(reply))
+            self.assertIn("Use look to verify", proxy.text(reply))
+            self.assertNotIn(str(document), proxy.text(reply))
+        self.assertEqual(len(proxy.commands("openFile")), 2)
+        for request in proxy.commands("openFile"):
+            self.assertEqual(request["document"], str(document))
+            self.assertEqual(request["deny"], ["Secrets"])
+        for key in ("open", "park", "borrow", "allow", "show", "quiet", "args"):
+            self.assertEqual(proxy.commands(key), [])
+        self.assertFalse(proxy.engine_log.exists())
+        proxy.look("Closed Editor")
+        proxy.act(step, app="Closed Editor")
+        self.assertIn("Window:", proxy.text(proxy.look("Closed Editor")))  # numbers from the old document are gone
+        proxy.look("Closed Stuck")
+        proxy.act({"do": "click", "xy": [10, 10]}, app="Closed Stuck")
+        self.assertEqual(proxy.commands("show")[0]["show"], ["Closed Stuck"])  # leave the editor private
+
+    def test_document_errors_never_fall_back_to_finder_or_a_picker(self):
+        proxy = WatchingProxy(self)
+        file = Path(proxy.home.name) / "My Document.txt"
+        file.touch()
+        alias = file.with_suffix(".link")
+        alias.symlink_to(file)
+        program = file.with_suffix(".command")
+        program.touch(mode=0o700)
+        step = {"do": "open-file", "text": str(file)}
+        for path in ("relative", "https://example.com", str(file.parent), str(alias), str(program), "/missing", None):
+            reply = proxy.act({"do": "open-file", "text": path}, app="Closed Editor")
+            self.assertTrue(reply["result"]["isError"], path)
+        for args in ({"steps": [step], "front": True}, {"steps": [step], "window": "Project"},
+                     {"steps": [{"do": "press", "keys": "cmd+n"}, step]}):
+            self.assertTrue(proxy.call("act", app="Closed Editor", **args)["result"]["isError"])
+        proxy.policy(deny=["Secrets"])
+        self.assertIn("deny list", proxy.text(proxy.act(step, app="Secrets")))
+        for app in ("Safari", "com.google.Chrome"):
+            self.assertIn("browser tool", proxy.text(proxy.act(step, app=app)))
+        self.assertEqual(proxy.commands("open") + proxy.commands("openFile"), [])
+        for app, note in (("Shared Editor", "left alone"), ("Unavailable Desktop", "No private desktop"),
+                          ("File Browser", "filesystem tools"), ("Denied Alias", "deny list"),
+                          ("Rejected Type", "can't open"), ("Unconfirmed Editor", "couldn't confirm")):
+            reply = proxy.act(step, app=app)
+            self.assertTrue(reply["result"]["isError"])
+            self.assertIn(note, proxy.text(reply))
+        self.assertFalse(proxy.engine_log.exists())
+        for key in ("borrow", "allow", "show", "args", "park"):
+            self.assertEqual(proxy.commands(key), [])
+        proxy.call("move_to_desktop", app="Taken Editor")
+        self.assertIn("left alone", proxy.text(proxy.act(step, app="Taken Editor")))
+
+    def test_old_helper_cannot_reopen_a_folder_or_start_an_app_for_a_document(self):
+        proxy = WatchingProxy(self)
+        file = Path(proxy.home.name) / "old-files"
+        file.touch()
+        self.assertFalse(proxy.look("File Browser")["result"]["isError"])
+        for reply in (proxy.act({"do": "open-file", "text": str(file)}, app="Closed Editor"),
+                      proxy.act({"do": "press", "keys": "cmd+shift+g"}, app="File Browser"),
+                      proxy.call("move_to_desktop", app="File Browser")):
+            self.assertTrue(reply["result"]["isError"])
+            self.assertIn("Update UCU", proxy.text(reply))
+        for key in ("open", "openFile", "borrow", "allow", "park", "args"):
+            self.assertEqual(proxy.commands(key), [])
 
     def test_runs_a_shortcut_through_the_menu(self):
         proxy = WatchingProxy(self)
@@ -556,10 +643,23 @@ class WatchTest(unittest.TestCase):
         proxy = WatchingProxy(self)
         self.assertIn("had no open window", proxy.notes(proxy.look("Empty App"))[0])
 
+    def test_refuses_foreground_workarounds_before_allowing_or_unparking_an_app(self):
+        proxy = WatchingProxy(self)
+        proxy.look("Closed App")
+        for extra in ({}, {"ask": "   "}, {"ask": True}, {"user_requested": "false"}):
+            reply = proxy.call("focus_window", app="Closed App", title="x", activate=True, **extra)
+            self.assertTrue(reply["result"]["isError"])
+            self.assertIn("user_requested", proxy.text(reply))
+        reply = proxy.call("act", app="Closed App", activate=True, steps=[{"do": "press", "keys": "cmd+n"}])
+        self.assertTrue(reply["result"]["isError"])
+        for key in ("allow", "borrow", "quiet", "args"):
+            self.assertEqual(proxy.commands(key), [])
+        self.assertEqual(proxy.engine_calls("batch"), [])
+
     def test_leaves_the_app_alone_after_the_agent_showed_it(self):
         proxy = WatchingProxy(self)
         proxy.look("Closed App")
-        proxy.call("focus_window", app="Closed App", title="x", activate=True)
+        proxy.call("focus_window", app="Closed App", title="x", activate=True, user_requested=True)
         self.assertEqual(proxy.commands("allow")[0]["allow"], "Closed App")
 
     def test_tells_the_agent_about_a_new_window_once(self):
