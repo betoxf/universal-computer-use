@@ -5791,6 +5791,8 @@ class Server:
 def check_for_update():
     """Let `ucu update --auto` bring ucu up to date in the background, out of this chat's way."""
     try:
+        if (POLICY.parent / "no-auto-update").exists():
+            return  # a short-lived session can remove its temporary home before a child checks the flag
         process = subprocess.Popen([sys.executable, "-I", str(REPO / "ucu"), "update", "--auto"],
                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                    start_new_session=True)
