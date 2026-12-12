@@ -61,7 +61,9 @@ class CliTest(unittest.TestCase):
             path = bin_dir / name
             path.write_text(f"#!{sys.executable}\nimport json, sys\nfrom pathlib import Path\n" + body)
             path.chmod(0o755)
+        self.codex = self.home / "Separate Codex"
         self.env = {**os.environ, "HOME": str(self.home), "PATH": f"{bin_dir}:/usr/bin:/bin",
+                    "CODEX_HOME": str(self.codex),
                     "CARGO_TARGET_DIR": str(self.home / "target"), "GIT_AUTHOR_NAME": "Test",
                     "GIT_AUTHOR_EMAIL": "test@example.com", "GIT_COMMITTER_NAME": "Test",
                     "GIT_COMMITTER_EMAIL": "test@example.com"}
@@ -137,8 +139,8 @@ class CliTest(unittest.TestCase):
         log.write_text(f"{old} a:b {put_back}\n{now} a:b {put_back}\n"
                        f"{now} a:b Blender came forward over Mail: left in front, as the user clicked\n")
         code, output = self.ucu("doctor")
-        self.assertIn("apps came forward 2 times during agent work, and ucu gave the user's app back once; it left "
-                      "them in front once", output)
+        self.assertIn("apps came forward 2 times during agent work, ucu asked to restore focus once, "
+                      "apps left in front once", output)
 
         code, output = self.ucu("uninstall")
         self.assertEqual(code, 0, output)
@@ -161,6 +163,223 @@ class CliTest(unittest.TestCase):
         self.assertEqual(len(self.stop_hooks()), 1)
         self.assertFalse((self.home / ".config/opencode").exists())
         self.assertFalse((self.home / "Library/Application Support/Google").exists())  # nor Chrome
+
+    def test_move_claude_and_opencode_keeps_server_options_and_symlinks(self):
+        self.opencode()
+        old = "/old checkout/scripts/ucu-proxy.py"
+        env = {"UCU_AGENT": "private label"}
+        entries = {
+            ".claude.json": ("mcpServers", {"type": "stdio", "command": "python3", "args": ["-I", old],
+                                          "env": env, "alwaysLoad": False, "timeout": 120000}),
+            ".config/opencode/opencode.json": ("mcp", {"type": "local", "command": ["python3", "-I", old],
+                                                       "environment": env, "enabled": True, "timeout": 120000}),
+        }
+        expected = {}
+        for filename, (key, entry) in entries.items():
+            path = self.home / filename
+            data = self.read_json(filename)
+            data[key]["ucu"] = entry
+            path.write_text(json.dumps(data))
+            path.rename(path.with_suffix(".shared"))
+            path.symlink_to(path.with_suffix(".shared"))
+            if key == "mcpServers":
+                entry.update(command=sys.executable, args=["-I", PROXY])
+            else:
+                entry.update(command=[sys.executable, "-I", PROXY])
+            expected[filename] = data
+        code, output = self.ucu("doctor")
+        self.assertEqual(code, 1, output)
+        self.assertIn(old, output)
+        self.assertNotIn("private label", output)
+        for _ in range(2):
+            code, output = self.ucu("install", "--python", sys.executable)
+            self.assertEqual(code, 0, output)
+            self.assertNotIn("private label", output)
+            for filename, data in expected.items():
+                self.assertTrue((self.home / filename).is_symlink())
+                self.assertEqual(self.read_json(filename), data)
+        self.assertEqual(self.ucu("doctor")[0], 0)
+
+    def test_refuses_conflicts_across_clients_before_installing_anything(self):
+        self.opencode()
+        for filename, key, entry in (
+                (".claude.json", "mcpServers", {"command": "another-server"}),
+                (".config/opencode/opencode.json", "mcp", {"type": "remote", "url": "https://example.com"}),
+                (".config/opencode/opencode.json", "mcp",
+                 {"type": "local", "command": ["python3", "-I", PROXY], "enabled": False}),
+                (".claude/settings.json", "hooks", None)):
+            path = self.home / filename
+            original = path.read_bytes()
+            path.write_text(json.dumps({key: {"ucu": entry}}) if entry else "{")
+            before = {p: (self.home / p).read_bytes() for p in
+                      (".claude.json", ".claude/settings.json", ".config/opencode/opencode.json")}
+            code, output = self.ucu("install", "--all")
+            self.assertEqual(code, 1, output)
+            self.assertIn(filename, output)
+            self.assertFalse((self.home / ".local/bin/ucu-engine").exists())
+            self.assertFalse((self.codex / "config.toml").exists())
+            for name, contents in before.items():
+                self.assertEqual((self.home / name).read_bytes(), contents)
+            path.write_bytes(original)
+
+    @unittest.skipUnless(shutil.which("codex"), "needs the Codex CLI")
+    def test_codex_without_claude_preserves_other_settings_and_hook_groups(self):
+        self.codex.mkdir()
+        config, hooks = self.codex / "config.toml", self.codex / "hooks.json"
+        text = '# retained\n[mcp_servers.other]\ncommand = "other"\nargs = []\nstartup_timeout_sec = 120\n'
+        config.write_text(text)
+        config.chmod(0o600)
+        config.rename(self.codex / "shared.toml")
+        config.symlink_to("shared.toml")
+        other = {"hooks": {"Stop": [OTHER_HOOK], "PreToolUse": [OTHER_HOOK]}}
+        hooks.write_text(json.dumps(other))
+        (self.home / ".claude.json").unlink()
+        (self.home / ".local/bin/claude").unlink()
+        self.opencode()
+        for _ in range(2):
+            code, output = self.ucu("install", "--client", "codex")
+            self.assertEqual(code, 0, output)
+            self.assertIn("review", output.lower())
+            self.assertTrue(config.is_symlink())
+            self.assertEqual(config.stat().st_mode & 0o777, 0o600)
+            self.assertTrue(config.read_text().startswith(text))
+            self.assertEqual(config.read_text().count("[mcp_servers.ucu]"), 1)
+            self.assertIn(PROXY, config.read_text())
+            self.assertIn("tool_timeout_sec = 300", config.read_text())
+            events = json.loads(hooks.read_text())["hooks"]
+            self.assertEqual(events["Stop"][0], OTHER_HOOK)
+            self.assertEqual(len(events["Stop"]), 2)
+            self.assertEqual(events["Interrupt"], events["Stop"][1:])
+            self.assertEqual(events["Interrupt"][0]["hooks"][0]["input"]["turn_id"], "${turn_id}")
+        code, output = self.ucu("doctor", "--client", "codex")
+        self.assertEqual(code, 0, output)
+        self.assertIn("/hooks", output)
+        self.assertFalse((self.home / ".claude.json").exists())
+        self.assertEqual(self.stop_hooks(), [OTHER_HOOK])
+        self.assertEqual(self.read_json(".config/opencode/opencode.json"), OPENCODE)
+        self.assertEqual(self.ucu("uninstall", "--client", "codex")[0], 0)
+        self.assertEqual(config.read_text(), text)
+        self.assertEqual(json.loads(hooks.read_text()), other)
+
+    @unittest.skipUnless(shutil.which("codex"), "needs the Codex CLI")
+    def test_bad_claude_hooks_stop_uninstall_before_removing_any_client(self):
+        self.opencode()
+        code, output = self.ucu("install", "--all")
+        self.assertEqual(code, 0, output)
+        settings = self.home / ".claude/settings.json"
+        settings.write_text('{"hooks":{"Stop":[{"hooks":false}]}}')
+        files = [settings, self.home / ".claude.json", self.home / ".config/opencode/opencode.json",
+                 self.codex / "config.toml", self.codex / "hooks.json"]
+        before = [path.read_bytes() for path in files]
+        code, output = self.ucu("uninstall", "--all")
+        self.assertEqual(code, 1, output)
+        self.assertIn(str(settings), output)
+        self.assertEqual([path.read_bytes() for path in files], before)
+        self.assertTrue((self.home / ".local/bin/ucu-engine").exists())
+
+    @unittest.skipUnless(shutil.which("codex"), "needs the Codex CLI")
+    def test_install_all_and_remove_just_codex(self):
+        self.opencode()
+        mixed = {"hooks": [*OTHER_HOOK["hooks"], {"type": "command", "command": "old ucu-proxy.py"}]}
+        (self.home / ".claude/settings.json").write_text(json.dumps({"hooks": {"Stop": [mixed]}}))
+        code, output = self.ucu("install", "--all")
+        self.assertEqual(code, 0, output)
+        self.assertIn(PROXY, (self.codex / "config.toml").read_text())
+        self.assertEqual(self.ucu("doctor", "--all")[0], 0)
+        self.assertEqual(self.ucu("uninstall", "--client", "codex")[0], 0)
+        self.assertTrue((self.home / ".local/bin/ucu-engine").exists())
+        self.assertEqual(self.stop_hooks()[0], OTHER_HOOK)
+        self.assertIn("ucu", self.read_json(".claude.json")["mcpServers"])
+        self.assertIn("ucu", self.read_json(".config/opencode/opencode.json")["mcp"])
+        self.assertEqual(len(self.stop_hooks()), 2)
+        self.assertEqual(self.ucu("doctor", "--client", "codex")[0], 1)
+
+    @unittest.skipUnless(shutil.which("codex"), "needs the Codex CLI")
+    def test_move_codex_to_this_checkout_keeps_its_settings(self):
+        self.codex.mkdir()
+        config = self.codex / "config.toml"
+        config.write_text('[mcp_servers.ucu]\ncommand = "python3"\nargs = ["-I", "/old/scripts/ucu-proxy.py"]\n'
+                          'tool_timeout_sec = 454\n[mcp_servers.ucu.env]\nUCU_AGENT = "my project"\n')
+        code, output = self.ucu("update", "--client", "codex")
+        self.assertEqual(code, 1, output)
+        self.assertIn("doesn't use this checkout", output)
+        code, output = self.ucu("install", "--client", "codex")
+        self.assertEqual(code, 0, output)
+        self.assertIn(PROXY, config.read_text())
+        self.assertNotIn("/old/", config.read_text())
+        self.assertIn('UCU_AGENT = "my project"', config.read_text())
+        self.assertIn("tool_timeout_sec = 454", config.read_text())
+
+    @unittest.skipUnless(shutil.which("codex"), "needs the Codex CLI")
+    def test_refuses_disabled_or_unrelated_codex_entries_before_build(self):
+        self.codex.mkdir()
+        config = self.codex / "config.toml"
+        for entry in ('args = ["-I", "/other.py"]', f'args = ["-I", "{PROXY}"]\nenabled = false'):
+            original = '[mcp_servers.ucu]\ncommand = "python3"\n' + entry + '\n'
+            config.write_text(original)
+            code, output = self.ucu("install", "--client", "codex")
+            self.assertEqual(code, 1, output)
+            self.assertEqual(config.read_text(), original)
+            self.assertFalse((self.home / ".local/bin/ucu-engine").exists())
+            self.assertFalse((self.codex / "hooks.json").exists())
+
+    def test_invalid_codex_hooks_are_never_overwritten(self):
+        self.codex.mkdir()
+        hooks = self.codex / "hooks.json"
+        hooks.write_text("{")
+        self.assertNotEqual(self.ucu("install", "--client", "codex")[0], 0)
+        self.assertEqual(hooks.read_text(), "{")
+        self.assertFalse((self.codex / "config.toml").exists())
+
+    def test_stats_counts_deliberate_focus_even_without_an_unexpected_activation(self):
+        logs = self.home / "Library/Logs/ucu"
+        logs.mkdir(parents=True, exist_ok=True)
+        now = time.strftime("%Y-%m-%d %H:%M:%S")
+        lent = " a:b Private App was in front for the agent's steps for "
+        (logs / "focus.log").write_text(f"2020-01-01 00:00:00{lent}4.0 s: back\n"
+                                        f"{now}{lent}1.5 s: back\n{now}{lent}0.7 s: taken over\n"
+                                        f"{now} a:b Private App came to the user at the agent's request\n")
+        code, output = self.ucu("stats")
+        self.assertEqual(code, 0, output)
+        self.assertIn("foreground borrowed 2 times for 2.2 s total", output)
+        self.assertIn("window handoff requested once", output)
+        self.assertNotIn("Private App", output)
+
+    def test_an_app_hidden_during_focus_recovery_is_not_left_in_front(self):
+        logs = self.home / "Library/Logs/ucu"
+        logs.mkdir(parents=True, exist_ok=True)
+        now = time.strftime("%Y-%m-%d %H:%M:%S")
+        (logs / "focus.log").write_text(f"{now} a:b Private App came forward over Mail: hid the private app, "
+                                        "no visible window could take focus\n")
+        code, output = self.ucu("stats")
+        self.assertEqual(code, 0, output)
+        self.assertIn("private apps hidden once", output)
+        self.assertNotIn("left in front", output)
+
+    def test_stats_summarizes_tools_and_focus_without_window_or_app_names(self):
+        self.assertIn("No UCU calls", self.ucu("stats")[1])
+        logs = self.home / "Library/Logs/ucu"
+        logs.mkdir(parents=True, exist_ok=True)
+        (logs / "stats.json").write_text(json.dumps({"day": time.strftime("%Y-%m-%d"), "tools": {
+            "act": {"calls": 4, "errors": 1, "ms": 400, "retries": 2}}}))
+        (logs / "focus.log").write_text(time.strftime("%Y-%m-%d %H:%M:%S") +
+                                        " a:b Notes came forward over Mail: put back\n")
+        code, output = self.ucu("stats")
+        self.assertEqual(code, 0, output)
+        self.assertEqual(output.splitlines()[1].split(), ["act", "4", "75.0%", "100", "2"])
+        self.assertIn("asked to restore focus once", output)
+        self.assertNotIn("Notes", output)
+        code, output = self.ucu("stats", "--client", "codex")
+        self.assertEqual(code, 0, output)
+        self.assertIn("No UCU calls", output)
+        self.assertIn("Across all clients", output)
+        data = json.loads((logs / "stats.json").read_text())
+        data["clients"] = {"codex": {"act": {"calls": 2, "errors": 1, "ms": 110, "retries": 1}}}
+        (logs / "stats.json").write_text(json.dumps(data))
+        code, output = self.ucu("stats", "--client", "codex")
+        self.assertEqual(code, 0, output)
+        self.assertEqual(output.splitlines()[2].split(), ["act", "2", "50.0%", "55", "1"])
+
 
     def test_deny_allow_and_denied(self):
         self.assertEqual(self.ucu("denied")[1].strip(), "No apps are denied: every app is approved.")
@@ -204,6 +423,18 @@ class CliTest(unittest.TestCase):
 
     def same(self, origin, clone):
         return self.git(origin, "rev-parse", "HEAD") == self.git(clone, "rev-parse", "HEAD")
+
+    @unittest.skipUnless(shutil.which("codex"), "needs the Codex CLI")
+    def test_codex_update_checks_the_registration_and_follows_its_checkout(self):
+        origin, clone = self.clone()
+        self.codex.mkdir()
+        config = self.codex / "config.toml"
+        args = ["-I", str(clone / "ucu/scripts/ucu-proxy.py")]
+        config.write_text(f'[mcp_servers.ucu]\ncommand = "python3"\nargs = {json.dumps(args)}\n')
+        self.commit(origin, "ucu/README.md", "new words\n")
+        code, output = self.update(clone, "--client", "codex")
+        self.assertEqual(code, 0, output)
+        self.assertTrue(self.same(origin, clone))
 
     def test_update_fast_forwards_and_rebuilds_only_what_changed(self):
         origin, clone = self.clone()

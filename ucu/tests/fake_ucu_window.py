@@ -7,8 +7,7 @@ and "Google Chrome" are active, as if the user were in them. On `rest` it exits,
 "Stuck" in its name can't move to the agent's desktop. An app comes to the front for an agent's steps unless its name
 starts with "Busy" (the user is working), "Front" (it is in front already) or "Left" (the user leaves it meanwhile).
 In an app whose name starts with "Typing" the user is typing whenever it is asked, and one whose name starts with
-"Covered" has another window over every place in its own. An app whose name starts with "Parked" is on the agent's
-desktop, where the pointer alone is enough for a scroll, and the user's app stays in front.
+"Covered" has another window over every place in its own. "Interrupted" means the user moved the pointer.
 An app whose name starts with "Under" has a sheet over its window, which can't be the app's main window. One whose
 name starts with "Elsewhere" comes to the front with the user in another of its windows.
 In an app whose name starts with "Keys" the user presses a key once its first step is made. While $HOME/user-typing
@@ -45,7 +44,6 @@ REPORTS = os.environ["FAKE_WINDOW_REPORTS"]
 OPEN_DELAY = 0.2  # opening an app takes a while, and the engine must not get the call before it is done
 parked = set()
 lent = []  # the app that is in front for an agent's steps
-modes = {}  # how each app was last lent: "borrowed", "front" or "pointer"
 fronts = []  # each time the server asked who is in front since an app was lent
 opened = set()  # apps it opened, which keep it running after `rest`
 watched = []  # each time the server waited at a passkey sheet
@@ -176,10 +174,36 @@ def watch_account_sheet(command):
 
 
 def answer(command):
-    if "open" in command:
-        name = command["open"]
+    if "open" in command or "openFile" in command:
+        name = command.get("open") or command["openFile"]
         if name in command["deny"]:
             state = "denied"
+        elif name in ("File Browser", "com.example.file-browser"):
+            state = "viewer"
+        elif "openFile" in command:
+            if name.startswith("Rejected"):
+                state = "unsupported"
+            elif name.startswith("Denied Alias"):
+                state = "denied"
+            elif name.startswith("Unavailable"):
+                state = "no desktop"
+            elif name.startswith("Taken"):
+                state = "shared"
+            elif name.startswith("Unconfirmed"):
+                state = "unconfirmed"
+            elif name in parked and name in opened:
+                state = "sent"
+            elif name.startswith("Closed") and name not in opened:
+                opened.add(name)
+                parked.add(name)
+                state = "openedFile"
+            else:
+                state = "shared"
+        elif command.get("existingOnly"):
+            state = "unknown" if name.startswith("Closed") and name not in opened else "running"
+        elif (command.get("desktopFirst") and name.startswith(("Closed", "Empty")) and name not in opened
+              and os.path.exists(os.path.join(os.environ["HOME"], "no-desktop"))):
+            state = "no desktop"
         elif name.startswith("Closed") and name not in opened:  # once open, it is running
             time.sleep(OPEN_DELAY)
             opened.add(name)
@@ -188,20 +212,32 @@ def answer(command):
             state = "reopened"
         else:
             state = "running"
-        send({"id": command["id"], "state": state, "active": name in ("Safari", "Google Chrome")})
+        send({"id": command["id"], "state": state, "active": name in ("Safari", "Google Chrome"),
+              "otherFullScreen": name == "Listed Remote" and name not in parked})
+    elif os.path.exists(os.path.join(os.environ["HOME"], "no-input-state")) and ("quiet" in command or "atWork" in command):
+        send({"id": command["id"]})
     elif "show" in command and "id" in command:
         send({"id": command["id"]})
     elif "park" in command and "id" in command and command.get("onlyFullScreen"):
-        full = [name for name in command["park"] if name.startswith("Full")]
+        full = [name for name in command["park"] if name.startswith("Full") or name == "Listed Remote" and name not in parked]
         if not full:
             send({"id": command["id"], "state": "none"})
         elif any("Stuck" in name for name in full):
             send({"id": command["id"], "state": "no desktop"})
+        elif "Listed Remote" in full and command.get("target") != "One":
+            send({"id": command["id"], "state": "ambiguous"})
+        elif "Full Changing" in full:
+            send({"id": command["id"], "state": "unconfirmed"})
         else:
             for name in full:
                 open(os.path.join(os.environ["HOME"], f"full-left-{name}"), "w").close()
+            parked.update(full)
             send({"id": command["id"], "state": "parked", "moved": True})
     elif "park" in command and "id" in command:
+        if "Active App" in command["park"]:
+            return send({"id": command["id"], "state": "active"})
+        if "Foreign Window" in command["park"]:
+            return send({"id": command["id"], "state": "shared"})
         stuck = any("Stuck" in name for name in command["park"])
         fresh = not set(command["park"]) <= parked
         parked.update(command["park"])
@@ -213,15 +249,14 @@ def answer(command):
         known = json.load(open(said)) if os.path.exists(said) else {}
         if "detail" not in command:  # the line and the windows elsewhere go with a list only
             known = {key: value for key, value in known.items() if key not in ("line", "elsewhere")}
-        send({"id": command["id"], **known})
+        send({"id": command["id"], "fileRouting": not os.path.exists(os.path.join(os.environ["HOME"], "old-files")),
+              "isolation": not os.path.exists(os.path.join(os.environ["HOME"], "old-windows")),
+              **known})
+    elif "gesture" in command:
+        send({"id": command["id"], "sent": command["window"] == 1 and command["gesture"] != "Lost Window"})
     elif "borrow" in command:
         name = command["borrow"]
         state = "busy" if name.startswith("Busy") else "front" if name.startswith("Front") else "borrowed"
-        # On the agent's desktop the pointer is enough for a scroll. In "Stacked…" another window of the app is over
-        # the one asked for until the app comes to the front, which raises it.
-        if name.startswith(("Parked", "Stacked")) and command.get("pointerOnly"):
-            state = "pointer"
-        modes[name] = state
         if name.startswith("Own"):  # a browser with the user's windows and the chat's own
             state = "own"
         if state not in ("busy", "own"):
@@ -234,12 +269,11 @@ def answer(command):
         lent.clear()
     elif "front" in command:  # an app called "Left…" is one the user leaves while the agent works in it
         name = lent[-1] if lent else ""
-        under = name.startswith("Covered") or (name.startswith("Stacked") and modes.get(name) == "pointer")
-        covered = {"top": 0} if under and "at" in command else {}  # another window is there
-        elsewhere = name.startswith(("Left", "Parked")) or modes.get(name) == "pointer"  # the user's app is in front
+        top = {"top": 0 if name.startswith("Covered") else 1} if "at" in command and name != "No Top" else {}
         fronts.append(command)  # a click at a place asks twice: for the step, then for the place
-        typed = {"typed": True} if name.startswith("Keys") and len(fronts) > 2 else {}
-        send({"id": command["id"], "front": "Mail" if elsewhere else name, **covered, **typed})
+        send({"id": command["id"], "front": "Mail" if name.startswith("Left") else name,
+              "typed": name.startswith("Keys") and len(fronts) > 2, "held": name != "No Loan",
+              "interrupted": name.startswith("Interrupted") and len(fronts) > 1, **top})
     elif "fields" in command:
         if touch_plan() == "old":  # a helper from before it could read a page's fields says nothing
             return
@@ -315,8 +349,14 @@ def answer(command):
     elif "quiet" in command:
         send({"id": command["id"], "quiet": not os.path.exists(os.path.join(os.environ["HOME"], "user-typing"))})
     elif "atWork" in command:
-        send({"id": command["id"], "atWork": command["atWork"].startswith("Typing")})
+        if "backgroundWindow" in command and (command["atWork"] == "Foreign Window"
+                or command["atWork"] == "Shared App" and command.get("appWide")):
+            return send({"id": command["id"], "wrongWindow": True})
+        send({"id": command["id"], "atWork": command["atWork"].startswith("Typing"),
+              "interrupted": command["atWork"] == "Distracting App"})
     elif "desktop" in command:
+        if os.path.exists(os.path.join(os.environ["HOME"], "no-desktop")):
+            return send({"id": command["id"], "bounds": None})
         moved = os.path.exists(os.path.join(os.environ["HOME"], "desktop-moved"))  # another chat's desktop left
         send({"id": command["id"], "bounds": [-3840 if moved else -1920, -2400 if moved else -1200, 1920, 1200]})
 

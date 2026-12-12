@@ -13,6 +13,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import Mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tests"))
@@ -27,11 +28,9 @@ def load_proxy():
 
 
 class WatchingProxy(Proxy):
-    def __init__(self, test):
-        super().__init__(test)
-        path = Path(self.home.name) / ".local/bin/ucu-window"
-        path.write_text(f'#!/bin/sh\nexec "{sys.executable}" -I "{ROOT / "tests/fake_ucu_window.py"}" "$@"\n')
-        path.chmod(0o755)
+    def __init__(self, test, turn_idle=120):
+        super().__init__(test, turn_idle=turn_idle)
+        self.window_helper()
         (self.tools / "osascript").write_text(f'#!/bin/sh\nexec "{sys.executable}" -I "{ROOT / "tests/fake_osascript.py"}" "$@"\n')
         (self.tools / "osascript").chmod(0o755)
         self.initialize()
@@ -80,6 +79,60 @@ class WatchingProxy(Proxy):
 
 
 class WatchTest(unittest.TestCase):
+    def test_exited_helper_closes_its_input_before_waking_a_waiting_tool(self):
+        watcher = load_proxy().WindowWatcher(None, None, None)
+        process = watcher.process = Mock(stdout=[])
+        process.wait.return_value = 0
+        process.stdin.close.side_effect = BrokenPipeError
+        wakeups = []
+        watcher.ask_ended = lambda state: wakeups.append((state, watcher.process, process.stdin.close.called))
+        watcher.read(process)
+        self.assertEqual(wakeups, [("lost", None, True)])
+
+    def test_codex_stop_matches_both_session_and_turn_and_runs_once(self):
+        proxy = WatchingProxy(self)
+        proxy.initialize("codex-mcp-client")
+        turn = {"session_id": "s", "turn_id": "new"}
+        request = {"name": "look", "arguments": {"app": "Calculator"},
+                   "_meta": {"x-codex-turn-metadata": turn}}
+        proxy.request("tools/call", request)
+        for wrong in ({"session_id": "other", "turn_id": "new"}, {"session_id": "s", "turn_id": "old"}, {}):
+            self.assertEqual(proxy.text(proxy.call("end_turn", **wrong)), "{}")
+        request["_meta"]["x-codex-turn-metadata"] = json.dumps(turn)
+        proxy.request("tools/call", request)
+        self.assertFalse(proxy.commands("turnEnded"))
+        proxy.call("end_turn", **turn)
+        proxy.wait_until(lambda: proxy.commands("exited"))
+        proxy.call("end_turn", **turn)
+        self.assertEqual(len(proxy.commands("turnEnded")), 1)
+        self.assertEqual(len(proxy.commands("cursor")), 1)
+
+    def test_codex_interrupt_during_a_call_waits_for_the_last_step(self):
+        proxy = WatchingProxy(self)
+        proxy.initialize("codex-mcp-client")
+        turn = {"session_id": "s", "turn_id": "new"}
+        proxy.send({"id": 101, "method": "tools/call", "params": {
+            "name": "act", "arguments": {"app": "Calculator", "steps": [{"do": "wait", "amount": 0.4}]},
+            "_meta": {"x-codex-turn-metadata": turn}}})
+        proxy.wait_until(lambda: proxy.commands("busy"))
+        proxy.send({"id": 102, "method": "tools/call", "params": {"name": "end_turn", "arguments": turn}})
+        replies = {}
+        while len(replies) < 2:
+            response = proxy.receive()
+            if "id" in response:
+                replies[response["id"]] = response["result"]
+        self.assertFalse(replies[101]["isError"])
+        proxy.wait_until(lambda: proxy.commands("exited"))
+        self.assertFalse(proxy.commands("busy")[-1]["busy"])
+        self.assertLessEqual(proxy.commands("busy")[-1]["at"], proxy.commands("turnEnded")[0]["at"])
+
+    def test_idle_cleanup_also_rests_the_cursor_when_hooks_are_unavailable(self):
+        proxy = WatchingProxy(self, turn_idle=0.1)
+        proxy.initialize("codex-mcp-client")
+        proxy.look()
+        proxy.wait_until(lambda: proxy.commands("exited"))
+        self.assertEqual(len(proxy.commands("turnEnded")), 1)
+
     def test_opens_a_closed_app_hidden_before_reading_it(self):
         proxy = WatchingProxy(self)
         proxy.policy(deny=["Terminal"])
@@ -101,9 +154,112 @@ class WatchTest(unittest.TestCase):
         for command in proxy.commands("open"):
             self.assertEqual(set(command) - {"at", "id", "open", "deny", "desktopFirst"}, set())
 
-    def test_keeps_an_app_it_opens_hidden_without_a_desktop(self):
+    def test_a_missing_desktop_stops_before_opening_or_reopening_an_app(self):
+        proxy = WatchingProxy(self)
+        (Path(proxy.home.name) / "no-desktop").touch()
+        for reply in (proxy.look("Closed App"), proxy.act({"do": "press", "keys": "cmd+n"}, app="Empty App"),
+                      proxy.call("move_to_desktop", app="Closed Other")):
+            self.assertTrue(reply["result"]["isError"])
+            self.assertIn("No private desktop", proxy.text(reply))
+        self.assertEqual(proxy.commands("park") + proxy.commands("show") + proxy.commands("args"), [])
+        self.assertFalse(proxy.engine_log.exists())
+
+    def test_keeps_an_app_hidden_if_placement_fails_after_launch(self):
         proxy = WatchingProxy(self)
         self.assertIn("Closed Stuck was closed, so ucu opened it hidden", proxy.notes(proxy.look("Closed Stuck"))[0])
+
+    def test_inspecting_folders_never_drives_or_moves_the_system_file_browser(self):
+        proxy = WatchingProxy(self)
+        steps = [{"do": "press", "keys": "cmd+n"}, {"do": "press", "keys": "cmd+shift+g"},
+                 {"do": "type", "text": "/some/project"}, {"do": "press", "keys": "Return"}]
+        for name in ("File Browser", "com.example.file-browser"):
+            for args in ({"steps": steps}, {"steps": steps, "front": True},
+                         {"steps": [{"do": "menu", "text": "Go > Go to Folder…"}]}):
+                reply = proxy.call("act", app=name, **args)
+                self.assertTrue(reply["result"]["isError"])
+                self.assertIn("Keep working in the background" if args.get("front") else "filesystem tools",
+                              proxy.text(reply))
+            self.assertTrue(proxy.call("move_to_desktop", app=name)["result"]["isError"])
+        for key in ("allow", "borrow", "show", "park", "args"):
+            self.assertEqual(proxy.commands(key), [])
+        self.assertFalse(proxy.engine_log.exists())
+        reply = proxy.call("act", app="File Browser", user_requested=True, steps=steps[:1])
+        self.assertFalse(reply["result"]["isError"], proxy.text(reply))
+        self.assertEqual(proxy.commands("args")[0]["args"], ["press", "File Browser", "cmd+n"])
+
+    def test_document_goes_directly_to_the_private_app_without_keys_or_focus(self):
+        proxy = WatchingProxy(self)
+        document = Path(proxy.home.name) / "A project ü.blend"
+        document.touch()
+        proxy.policy(deny=["Secrets"])
+        (Path(proxy.home.name) / "user-typing").touch()
+        step = {"do": "open-file", "text": str(document)}
+        for _ in range(2):
+            reply = proxy.act(step, app="Closed Editor")
+            self.assertFalse(reply["result"]["isError"], proxy.text(reply))
+            self.assertIn("Use look to verify", proxy.text(reply))
+            self.assertNotIn(str(document), proxy.text(reply))
+        self.assertEqual(len(proxy.commands("openFile")), 2)
+        for request in proxy.commands("openFile"):
+            self.assertEqual(request["document"], str(document))
+            self.assertEqual(request["deny"], ["Secrets"])
+        for key in ("open", "park", "borrow", "allow", "show", "quiet", "args"):
+            self.assertEqual(proxy.commands(key), [])
+        self.assertFalse(proxy.engine_log.exists())
+        proxy.look("Closed Editor")
+        proxy.act(step, app="Closed Editor")
+        self.assertIn("Window:", proxy.text(proxy.look("Closed Editor")))  # numbers from the old document are gone
+        proxy.look("Closed Stuck")
+        proxy.act({"do": "click", "xy": [10, 10]}, app="Closed Stuck")
+        self.assertEqual(proxy.commands("show"), [])
+        self.assertTrue(all(c["park"] == ["Closed Stuck"] for c in proxy.commands("park") if not c.get("onlyFullScreen")))
+
+    def test_document_errors_never_fall_back_to_finder_or_a_picker(self):
+        proxy = WatchingProxy(self)
+        file = Path(proxy.home.name) / "My Document.txt"
+        file.touch()
+        alias = file.with_suffix(".link")
+        alias.symlink_to(file)
+        program = file.with_suffix(".command")
+        program.touch(mode=0o700)
+        step = {"do": "open-file", "text": str(file)}
+        for path in ("relative", "https://example.com", str(file.parent), str(alias), str(program), "/missing", None):
+            reply = proxy.act({"do": "open-file", "text": path}, app="Closed Editor")
+            self.assertTrue(reply["result"]["isError"], path)
+        for args in ({"steps": [step], "front": True}, {"steps": [step], "window": "Project"},
+                     {"steps": [{"do": "press", "keys": "cmd+n"}, step]}):
+            self.assertTrue(proxy.call("act", app="Closed Editor", **args)["result"]["isError"])
+        proxy.policy(deny=["Secrets"])
+        self.assertIn("deny list", proxy.text(proxy.act(step, app="Secrets")))
+        for app in ("Safari", "com.google.Chrome"):
+            self.assertIn("browser tool", proxy.text(proxy.act(step, app=app)))
+        self.assertEqual(proxy.commands("open") + proxy.commands("openFile"), [])
+        for app, note in (("Shared Editor", "left alone"), ("Unavailable Desktop", "No private desktop"),
+                          ("File Browser", "filesystem tools"), ("Denied Alias", "deny list"),
+                          ("Rejected Type", "can't open"), ("Unconfirmed Editor", "couldn't confirm")):
+            reply = proxy.act(step, app=app)
+            self.assertTrue(reply["result"]["isError"])
+            self.assertIn(note, proxy.text(reply))
+        self.assertFalse(proxy.engine_log.exists())
+        for key in ("borrow", "allow", "show", "args", "park"):
+            self.assertEqual(proxy.commands(key), [])
+        proxy.call("move_to_desktop", app="Taken Editor")
+        self.assertIn("left alone", proxy.text(proxy.act(step, app="Taken Editor")))
+        proxy.call("move_to_desktop", app="Running Editor")
+        self.assertIn("left alone", proxy.text(proxy.act(step, app="Running Editor")))
+
+    def test_old_helper_cannot_reopen_a_folder_or_start_an_app_for_a_document(self):
+        proxy = WatchingProxy(self)
+        file = Path(proxy.home.name) / "old-files"
+        file.touch()
+        self.assertFalse(proxy.look("File Browser")["result"]["isError"])
+        for reply in (proxy.act({"do": "open-file", "text": str(file)}, app="Closed Editor"),
+                      proxy.act({"do": "press", "keys": "cmd+shift+g"}, app="File Browser"),
+                      proxy.call("move_to_desktop", app="File Browser")):
+            self.assertTrue(reply["result"]["isError"])
+            self.assertIn("Update UCU", proxy.text(reply))
+        for key in ("open", "openFile", "borrow", "allow", "park", "args"):
+            self.assertEqual(proxy.commands(key), [])
 
     def test_runs_a_shortcut_through_the_menu(self):
         proxy = WatchingProxy(self)
@@ -167,24 +323,35 @@ class WatchTest(unittest.TestCase):
         self.assertTrue(proxy.commands("park")[0]["onlyHidden"])
         self.assertEqual(proxy.batched()[0]["command"], "mouse-click")
 
-    def test_brings_an_app_to_the_front_for_a_scroll_at_a_place_and_gives_the_users_app_back(self):
+    def test_scroll_does_not_take_the_pointer_or_make_the_following_click_global(self):
         proxy = WatchingProxy(self)
         proxy.look("Canvas")
-        reply = proxy.act({"do": "scroll", "xy": [10, 20], "direction": "up", "amount": 2}, app="Canvas")
+        reply = proxy.act({"do": "scroll", "xy": [10, 20], "direction": "up", "amount": 2},
+                          {"do": "click", "xy": [5, 5]}, app="Canvas")
         self.assertFalse(reply["result"]["isError"], proxy.text(reply))
-        self.assertEqual(proxy.commands("borrow")[0]["borrow"], "Canvas")
-        self.assertEqual(len(proxy.commands("giveBack")), 1)
-        wheel = {"command": "mouse-wheel", "args": {"x": 110, "y": 220, "dx": 0, "dy": 2.0}}
-        self.assertEqual(proxy.batched(), [wheel])
-        self.assertIn("--headed", proxy.engine_calls("batch")[0])
-        self.assertIn("Canvas was in front for the steps that can't be made behind", proxy.text(reply))
+        wheel = proxy.commands("gesture")[0]
+        self.assertEqual((wheel["gesture"], wheel["window"], wheel["at"], wheel["wheel"]), ("Canvas", 1, [10, 20], [0, 2]))
+        self.assertEqual(proxy.commands("borrow") + proxy.commands("giveBack"), [])
+        self.assertEqual(proxy.batched(), [{"command": "mouse-click",
+                                           "args": {"xy": "105,205", "app": "Canvas", "window_id": "w-1"}}])
+        self.assertNotIn("--headed", proxy.engine_calls("batch")[0])
+        self.assertNotIn("front: true", proxy.text(reply))
 
-    def test_drags_and_clicks_with_the_real_pointer_when_the_agent_asks_for_the_front(self):
+    def test_only_explicit_requests_can_take_the_foreground_even_for_a_new_app(self):
+        proxy = WatchingProxy(self)
+        for front, requested in ((True, None), (True, "false"), ("true", True)):
+            reply = proxy.call("act", app="Closed Canvas", front=front, user_requested=requested,
+                               steps=[{"do": "drag", "xy": [10, 20], "to": [30, 40]}])
+            self.assertTrue(reply["result"]["isError"])
+        self.assertEqual(proxy.commands("open") + proxy.commands("borrow") + proxy.commands("gesture"), [])
+        self.assertFalse(proxy.engine_log.exists())
+
+    def test_drags_and_clicks_with_the_real_pointer_when_the_user_asks_for_the_front(self):
         proxy = WatchingProxy(self)
         proxy.look("Canvas")
         steps = [{"do": "drag", "xy": [10, 20], "to": [30, 40]}, {"do": "click", "xy": [5, 5]},
                  {"do": "click", "on": 1}]
-        reply = proxy.call("act", app="Canvas", front=True, steps=steps)
+        reply = proxy.call("act", app="Canvas", front=True, user_requested=True, steps=steps)
         self.assertFalse(reply["result"]["isError"], proxy.text(reply))
         self.assertEqual(proxy.batched(), [
             {"command": "drag", "args": {"from_xy": "110,220", "to_xy": "130,240"}},
@@ -194,7 +361,7 @@ class WatchTest(unittest.TestCase):
     def test_leaves_the_user_alone_while_they_work(self):
         proxy = WatchingProxy(self)
         proxy.look("Busy App")
-        reply = proxy.act({"do": "scroll", "xy": [10, 20]}, app="Busy App")
+        reply = proxy.call("act", app="Busy App", front=True, user_requested=True, steps=[{"do": "click", "on": 1}])
         self.assertIn("The user is working in Mail, and these steps take their pointer", proxy.text(reply))
         self.assertEqual(proxy.batched(), [])
         self.assertEqual(proxy.commands("giveBack"), [])
@@ -202,7 +369,7 @@ class WatchTest(unittest.TestCase):
     def test_stops_steps_in_front_once_the_user_has_gone_elsewhere(self):
         proxy = WatchingProxy(self)
         proxy.look("Left App")
-        reply = proxy.act({"do": "scroll", "xy": [10, 20]}, app="Left App")
+        reply = proxy.call("act", app="Left App", front=True, user_requested=True, steps=[{"do": "click", "on": 1}])
         self.assertIn("Mail is in front now", proxy.text(reply))
         self.assertEqual(proxy.batched(), [])
         self.assertTrue(proxy.commands("giveBack"))
@@ -211,11 +378,30 @@ class WatchTest(unittest.TestCase):
         proxy = WatchingProxy(self)
         proxy.look("Keys App")
         steps = [{"do": "click", "xy": [10, 20]}, {"do": "click", "xy": [30, 40]}]
-        reply = proxy.call("act", app="Keys App", front=True, steps=steps)
+        reply = proxy.call("act", app="Keys App", front=True, user_requested=True, steps=steps)
         self.assertIn("The user started typing while Keys App was in front for your steps", proxy.text(reply))
         self.assertEqual(proxy.batched(), [{"command": "mouse-click", "args": {"xy": "110,220"}}])  # the first only
         self.assertEqual(len(proxy.commands("giveBack")), 1)
-        self.assertEqual(set(proxy.commands("borrow")[0]), {"borrow", "window", "wait", "pointerOnly", "id", "at"})
+        self.assertEqual(proxy.commands("borrow")[0]["number"], 1)
+
+    def test_user_motion_stops_even_an_ordinary_batch_in_front(self):
+        proxy = WatchingProxy(self)
+        reply = proxy.call("act", app="Interrupted App", front=True, user_requested=True,
+                           steps=[{"do": "click", "on": 1}, {"do": "click", "on": 1}])
+        self.assertIn("user resumed working", proxy.text(reply))
+        self.assertEqual(len(proxy.batched()), 1)
+        self.assertEqual(len(proxy.commands("giveBack")), 1)
+
+    def test_missing_window_or_input_confirmation_never_allows_a_global_step(self):
+        proxy = WatchingProxy(self)
+        for name in ("No Top", "No Loan"):
+            reply = proxy.call("act", app=name, front=True, user_requested=True, steps=[{"do": "click", "xy": [5, 5]}])
+            self.assertIn("Couldn't verify", proxy.text(reply))
+        self.assertEqual(proxy.batched(), [])
+        (Path(proxy.home.name) / "no-input-state").touch()
+        reply = proxy.call("focus_window", app="Canvas", title="Window", activate=True, user_requested=True)
+        self.assertIn("Couldn't verify", proxy.text(reply))
+        self.assertEqual(proxy.commands("allow") + proxy.commands("args"), [])
 
     def test_brings_no_window_to_a_user_who_is_typing(self):
         proxy = WatchingProxy(self)
@@ -234,6 +420,33 @@ class WatchTest(unittest.TestCase):
         self.assertLess(asked[-1]["at"], proxy.commands("allow")[0]["at"])  # asked before anything comes forward
         self.assertEqual(proxy.asks(), [("Type the code", "Calculator")])
 
+    def test_leaves_the_users_active_app_alone_even_without_a_pending_question(self):
+        proxy = WatchingProxy(self)
+        reply = proxy.act({"do": "type", "on": 2, "text": "test"}, app="Typing App")
+        self.assertIn("user is working", proxy.text(reply))
+        reply = proxy.act({"do": "press", "keys": "cmd+n"}, app="Distracting App")
+        self.assertIn("recently took focus", proxy.text(reply))
+        self.assertEqual(proxy.commands("args"), [])
+        self.assertEqual(proxy.batched(), [])
+
+    def test_the_browser_needs_an_explicit_show_request_or_a_human_step(self):
+        for browser, show in (("safari", "show_tab"), ("chrome", "show_to_user")):
+            proxy = WatchingProxy(self)
+            call = getattr(proxy, browser)
+            call(op="open", url="https://a.test/")
+            for args in ({"op": "show"}, {"op": "show", "user_requested": "false", "text": "  "},
+                         {"steps": [{"op": "show"}], "text": "an unrelated step"}):
+                reply = call(**args)
+                self.assertTrue(reply["isError"])
+                self.assertIn("user_requested", reply["content"][0]["text"])
+            self.assertEqual(proxy.commands("allow") + proxy.browser_calls(browser, show), [])
+            call(op="show", text="Sign in", timeout_seconds=0)
+            (Path(proxy.home.name) / "no-input-state").touch()
+            reply = call(op="eval", script="return 'text'")
+            self.assertTrue(reply["isError"])
+            self.assertIn("Couldn't verify", reply["content"][0]["text"])
+            self.assertEqual(len(proxy.asks()), 1)
+
     def test_shows_no_page_to_a_user_who_is_typing(self):
         for browser, shown in (("safari", "show_tab"), ("chrome", "show_to_user")):
             proxy = WatchingProxy(self)
@@ -248,39 +461,38 @@ class WatchTest(unittest.TestCase):
             self.assertFalse(call(op="show", text="Sign in", timeout_seconds=0).get("isError"), browser)
             self.assertEqual(len(proxy.browser_calls(browser, shown)), 1, browser)
 
-    def test_takes_only_the_pointer_for_a_scroll_in_a_window_on_the_agents_desktop(self):
+    def test_private_drag_and_scroll_go_to_the_window_while_the_user_types_elsewhere(self):
         proxy = WatchingProxy(self)
+        (Path(proxy.home.name) / "user-typing").touch()
         proxy.look("Parked App")
-        reply = proxy.act({"do": "scroll", "xy": [10, 20]}, app="Parked App")
-        self.assertFalse(reply["result"]["isError"], proxy.text(reply))  # though the user's app is in front
-        self.assertTrue(proxy.commands("borrow")[0]["pointerOnly"])
-        self.assertEqual([entry["command"] for entry in proxy.batched()], ["mouse-wheel"])
-        self.assertNotIn("was in front for the steps", proxy.text(reply))
-        dragged = proxy.act({"do": "drag", "xy": [10, 20], "to": [30, 40]}, app="Parked App")
-        self.assertFalse(proxy.commands("borrow")[1]["pointerOnly"])  # a drag presses, which takes the front
-        self.assertIn("Mail is in front now", proxy.text(dragged))
+        reply = proxy.act({"do": "scroll", "xy": [10, 20], "direction": "left"},
+                          {"do": "drag", "xy": [10, 20], "to": [30, 40]}, app="Parked App")
+        self.assertFalse(reply["result"]["isError"], proxy.text(reply))
+        wheel, drag = proxy.commands("gesture")
+        self.assertEqual(wheel["wheel"], [-3, 0])
+        self.assertEqual((drag["window"], drag["at"], drag["to"]), (1, [10, 20], [30, 40]))
+        self.assertEqual(proxy.commands("borrow") + proxy.batched(), [])
 
     def test_brings_no_browser_with_the_users_windows_to_the_front(self):
         proxy = WatchingProxy(self)
         proxy.look("Own Browser")
-        reply = proxy.call("act", app="Own Browser", front=True, steps=[{"do": "click", "xy": [10, 20]}])
+        reply = proxy.call("act", app="Own Browser", front=True, user_requested=True, steps=[{"do": "click", "xy": [10, 20]}])
         self.assertIn("Own Browser has the user's own windows too", proxy.text(reply))
         self.assertEqual(proxy.batched(), [])
         self.assertEqual(proxy.commands("giveBack"), [])
 
-    def test_brings_the_app_forward_after_all_when_another_of_its_windows_is_over_the_one_to_scroll(self):
+    def test_a_failed_gesture_never_retries_in_front(self):
         proxy = WatchingProxy(self)
-        proxy.look("Stacked App")
-        reply = proxy.act({"do": "scroll", "xy": [10, 20]}, app="Stacked App")
-        self.assertFalse(reply["result"]["isError"], proxy.text(reply))
-        self.assertEqual([command["pointerOnly"] for command in proxy.commands("borrow")], [True, False])
-        self.assertEqual([entry["command"] for entry in proxy.batched()], ["mouse-wheel"])
-        self.assertIn("Stacked App was in front for the steps", proxy.text(reply))
+        reply = proxy.act({"do": "scroll", "xy": [10, 20]}, {"do": "click", "on": 1}, app="Lost Window")
+        self.assertIn("Don't retry in front", proxy.text(reply))
+        self.assertEqual(len(proxy.commands("gesture")), 1)
+        self.assertEqual(proxy.commands("borrow") + proxy.batched(), [])
 
     def test_makes_no_step_with_the_real_pointer_where_another_window_is_in_front(self):
         proxy = WatchingProxy(self)
         proxy.look("Covered App")
-        reply = proxy.act({"do": "scroll", "xy": [10, 20]}, app="Covered App")
+        reply = proxy.call("act", app="Covered App", front=True, user_requested=True,
+                           steps=[{"do": "scroll", "xy": [10, 20]}])
         self.assertIn("Another window is over that place in Covered App", proxy.text(reply))
         self.assertEqual(proxy.batched(), [])
         self.assertTrue(proxy.commands("giveBack"))
@@ -288,7 +500,8 @@ class WatchTest(unittest.TestCase):
     def test_works_with_the_user_in_a_window_they_are_in_already(self):
         proxy = WatchingProxy(self)
         proxy.look("Front App")
-        reply = proxy.act({"do": "scroll", "xy": [10, 20]}, app="Front App")
+        reply = proxy.call("act", app="Front App", front=True, user_requested=True,
+                           steps=[{"do": "scroll", "xy": [10, 20]}])
         self.assertFalse(reply["result"]["isError"], proxy.text(reply))
         self.assertEqual(len(proxy.commands("giveBack")), 1)  # the pointer goes back where the user had it
         self.assertNotIn("was in front for the steps", proxy.text(reply))
@@ -297,7 +510,7 @@ class WatchTest(unittest.TestCase):
         proxy = WatchingProxy(self)
         proxy.look("Canvas")
         steps = [{"do": "click", "xy": [5, 5]}, {"do": "wait", "amount": 0.1}, {"do": "click", "xy": [6, 6]}]
-        reply = proxy.call("act", app="Canvas", front=True, steps=steps)
+        reply = proxy.call("act", app="Canvas", front=True, user_requested=True, steps=steps)
         self.assertFalse(reply["result"]["isError"], proxy.text(reply))
         kinds = [kind for command in proxy.commands("id") for kind in ("borrow", "giveBack") if kind in command]
         self.assertEqual(kinds, ["borrow", "giveBack", "borrow", "giveBack"])
@@ -310,7 +523,7 @@ class WatchTest(unittest.TestCase):
         lock.parent.mkdir(parents=True, exist_ok=True)
         with lock.open("w") as held:
             fcntl.flock(held, fcntl.LOCK_EX)
-            reply = proxy.act({"do": "scroll", "xy": [10, 20]}, app="Canvas")
+            reply = proxy.call("act", app="Canvas", front=True, user_requested=True, steps=[{"do": "click", "on": 1}])
         self.assertIn("Another agent's steps have the front", proxy.text(reply))
         self.assertEqual(proxy.commands("borrow"), [])
 
@@ -387,15 +600,18 @@ class WatchTest(unittest.TestCase):
     def test_tells_the_agent_when_the_user_took_the_app_over_during_its_steps(self):
         proxy = WatchingProxy(self)
         proxy.look("Took App")
-        reply = proxy.call("act", app="Took App", front=True, steps=[{"do": "click", "xy": [10, 20]}])
+        reply = proxy.call("act", app="Took App", front=True, user_requested=True, steps=[{"do": "click", "xy": [10, 20]}])
         self.assertIn("The user took over Took App during your steps, so it stays where they have it.",
                       proxy.texts(reply))
 
-    def test_shows_a_hidden_app_behind_the_user_without_a_desktop(self):
+    def test_keeps_an_unplaceable_window_hidden_and_leaves_the_active_app_alone(self):
         proxy = WatchingProxy(self)
         proxy.look("Closed Stuck")
-        proxy.act({"do": "click", "xy": [10, 10]}, app="Closed Stuck")
-        self.assertEqual(proxy.commands("show")[0]["show"], ["Closed Stuck"])
+        reply = proxy.act({"do": "click", "xy": [10, 10]}, app="Closed Stuck")
+        self.assertIn("stays hidden", proxy.text(reply))
+        reply = proxy.call("move_to_desktop", app="Active App")
+        self.assertIn("active app", proxy.text(reply))
+        self.assertEqual(proxy.commands("show") + proxy.batched(), [])
 
     def test_leaves_alone_an_app_the_agent_never_hid(self):
         proxy = WatchingProxy(self)
@@ -415,12 +631,61 @@ class WatchTest(unittest.TestCase):
         proxy = WatchingProxy(self)
         said = proxy.text(proxy.look("Full Stuck"))
         self.assertIn("in full screen on a Space the user isn't looking at", said)
-        self.assertIn("focus_window with activate: true", said)
+        self.assertNotIn("activate: true", said)
+        self.assertIn("Don't switch Spaces", said)
 
     def test_looks_for_a_named_window_in_full_screen_elsewhere(self):
         proxy = WatchingProxy(self)
         reply = proxy.look("Full Named", window="Full Named")
         self.assertIn("in full screen on a Space the user isn't looking at", proxy.notes(reply)[0])
+        self.assertEqual(proxy.commands("park")[0]["target"], "Full Named")
+
+    def test_a_listed_off_space_window_is_isolated_by_title_before_the_snapshot(self):
+        proxy = WatchingProxy(self)
+        self.assertTrue(proxy.look("Listed Remote")["result"]["isError"])
+        reply = proxy.look("Listed Remote", window="One")
+        self.assertFalse(reply["result"]["isError"], proxy.text(reply))
+        self.assertTrue(proxy.commands("park")[-1]["onlyFullScreen"])
+        self.assertEqual(proxy.commands("park")[-1]["target"], "One")
+        self.assertEqual(proxy.commands("borrow") + proxy.commands("allow") + proxy.commands("args"), [])
+
+    def test_exit_full_screen_is_private_and_never_falls_back_to_the_focus_command(self):
+        proxy = WatchingProxy(self)
+        for app in ("Full Changing", "Full Stuck", "Full Remote"):
+            reply = proxy.call("focus_window", app=app, title="Desktop", unfullscreen=True)
+            self.assertEqual(reply["result"]["isError"], app != "Full Remote", proxy.text(reply))
+        self.assertTrue(all(c.get("onlyFullScreen") and c["target"] == "Desktop" for c in proxy.commands("park")))
+        self.assertEqual(proxy.commands("borrow") + proxy.commands("allow") + proxy.commands("args"), [])
+
+    def test_showing_an_isolated_window_respects_an_explicit_request_to_stay_windowed(self):
+        proxy = WatchingProxy(self)
+        reply = proxy.call("focus_window", app="Full Remote", title="Desktop", unfullscreen=True,
+                           activate=True, user_requested=True)
+        self.assertFalse(reply["result"]["isError"], proxy.text(reply))
+        self.assertTrue(proxy.commands("allow")[0]["windowed"])
+        self.assertIn("--unfullscreen", proxy.commands("args")[0]["args"])
+
+    def test_isolation_leaves_other_windows_and_other_chats_alone(self):
+        proxy = WatchingProxy(self)
+        for app, window in (("Shared App", "  "), ("Foreign Window", "One"), ("Closed App", "One"),
+                            ("Active App", "One")):
+            self.assertTrue(proxy.call("move_to_desktop", app=app, window=window)["result"]["isError"])
+        reply = proxy.call("move_to_desktop", app="Shared App", window="One")
+        self.assertFalse(reply["result"]["isError"], proxy.text(reply))
+        self.assertTrue(all(c.get("existingOnly") for c in proxy.commands("open")))
+        self.assertTrue(all(c["target"] == "One" for c in proxy.commands("park")))
+        for app, step in (("Foreign Window", {"do": "click", "on": 1}), ("Shared App", {"do": "press", "keys": "cmd+n"})):
+            reply = proxy.act(step, app=app)
+            self.assertIn("Leave other windows alone", proxy.text(reply))
+        self.assertEqual(proxy.commands("args") + proxy.batched() + proxy.commands("borrow"), [])
+        self.assertEqual(len(proxy.commands("backgroundWindow")), 2)
+
+    def test_an_old_helper_never_gets_a_request_to_park_the_entire_app_by_mistake(self):
+        proxy = WatchingProxy(self)
+        (Path(proxy.home.name) / "old-windows").touch()
+        reply = proxy.call("move_to_desktop", app="Shared App", window="One")
+        self.assertIn("Update UCU", proxy.text(reply))
+        self.assertEqual(proxy.commands("open") + proxy.commands("park"), [])
 
     def test_moves_a_window_the_user_put_back_in_full_screen_before_acting_on_it(self):
         proxy = WatchingProxy(self)
@@ -465,6 +730,17 @@ class WatchTest(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 0.9)  # each question would have waited a second
         self.assertEqual(len(proxy.commands("situation")), 1)
 
+    def test_required_isolation_checks_can_recover_after_a_slow_helper_start(self):
+        proxy = WatchingProxy(self)
+        delay = Path(proxy.home.name) / "old-helper"
+        delay.touch()
+        proxy.look("Calculator")
+        self.assertEqual(proxy.commands("open"), [])
+        delay.unlink()
+        reply = proxy.call("move_to_desktop", app="Calculator", window="One")
+        self.assertFalse(reply["result"]["isError"], proxy.text(reply))
+        self.assertEqual(proxy.commands("park")[0]["target"], "One")
+
     def test_lists_windows_with_where_the_user_is_and_what_is_on_other_spaces(self):
         proxy = WatchingProxy(self)
         proxy.policy(deny=["Notes", "Mail"])
@@ -501,10 +777,23 @@ class WatchTest(unittest.TestCase):
         proxy = WatchingProxy(self)
         self.assertIn("had no open window", proxy.notes(proxy.look("Empty App"))[0])
 
+    def test_refuses_foreground_workarounds_before_allowing_or_unparking_an_app(self):
+        proxy = WatchingProxy(self)
+        proxy.look("Closed App")
+        for extra in ({}, {"ask": "   "}, {"ask": True}, {"user_requested": "false"}):
+            reply = proxy.call("focus_window", app="Closed App", title="x", activate=True, **extra)
+            self.assertTrue(reply["result"]["isError"])
+            self.assertIn("user_requested", proxy.text(reply))
+        reply = proxy.call("act", app="Closed App", activate=True, steps=[{"do": "press", "keys": "cmd+n"}])
+        self.assertTrue(reply["result"]["isError"])
+        for key in ("allow", "borrow", "quiet", "args"):
+            self.assertEqual(proxy.commands(key), [])
+        self.assertEqual(proxy.engine_calls("batch"), [])
+
     def test_leaves_the_app_alone_after_the_agent_showed_it(self):
         proxy = WatchingProxy(self)
         proxy.look("Closed App")
-        proxy.call("focus_window", app="Closed App", title="x", activate=True)
+        proxy.call("focus_window", app="Closed App", title="x", activate=True, user_requested=True)
         self.assertEqual(proxy.commands("allow")[0]["allow"], "Closed App")
 
     def test_tells_the_agent_about_a_new_window_once(self):
@@ -908,7 +1197,8 @@ class SafariTest(unittest.TestCase):
         pressed = json.loads(proxy.safari(op="click", selector="button", real=True)["content"][0]["text"])
         self.assertEqual((pressed["real"], "point" in pressed), (True, False))
         self.assertEqual(proxy.safari_calls("click")[-1]["real"], True)  # the page only finds the element
-        self.assertEqual(proxy.batched()[-1], {"command": "mouse-click", "args": {"xy": "640,480", "app": "Safari"}})
+        self.assertEqual(proxy.batched()[-1]["args"], {"xy": "640,480", "app": "Safari", "window_id": "w-900"})
+        self.assertNotIn("--headed", proxy.engine_calls("batch")[-1])
         self.assertEqual(proxy.commands("ours")[-1]["ours"], "Safari")  # the press may bring Safari forward
 
     def test_presses_for_real_in_chromes_window_too(self):
@@ -916,7 +1206,8 @@ class SafariTest(unittest.TestCase):
         proxy.chrome(op="open", url="https://a.test")
         (Path(proxy.home.name) / "page-in-sight").touch()
         self.assertFalse(proxy.chrome(op="click", selector="button", real=True)["isError"])
-        self.assertEqual(proxy.batched()[-1]["args"], {"xy": "640,480", "app": "Google Chrome"})
+        self.assertEqual(proxy.batched()[-1]["args"], {"xy": "640,480", "app": "Google Chrome", "window_id": "w-6"})
+        self.assertNotIn("--headed", proxy.engine_calls("batch")[-1])
         self.assertTrue(proxy.chrome(op="click", window_id=61, tab_index=1, selector="a", real=True,
                                      allow_user_tab=True, allow_current_tab=True)["isError"])  # not in the user's
 
@@ -934,11 +1225,11 @@ class SafariTest(unittest.TestCase):
     def test_brings_its_tab_to_the_front_when_the_user_asks(self):
         proxy = WatchingProxy(self)
         proxy.safari(op="open", url="https://a.test")
-        self.assertIn("in front of the user", proxy.safari(op="show")["content"][0]["text"])
+        self.assertIn("in front of the user", proxy.safari(op="show", user_requested=True)["content"][0]["text"])
         self.assertEqual(proxy.safari_calls("show_tab")[0]["own"]["tab_index"], 3)
         self.assertIn("Safari", [command["allow"] for command in proxy.commands("allow")])
         self.assertIn("nothing to take back", proxy.safari(op="hide")["content"][0]["text"])
-        self.assertTrue(proxy.safari(op="show", window_id=51, tab_index=1)["isError"])  # the user's stay put
+        self.assertTrue(proxy.safari(op="show", user_requested=True, window_id=51, tab_index=1)["isError"])  # the user's stay put
 
     def test_says_how_to_turn_on_what_safari_needs(self):
         proxy = WatchingProxy(self)
@@ -982,6 +1273,14 @@ class SafariTest(unittest.TestCase):
 
 
 class ChromeTest(unittest.TestCase):
+    def test_a_missing_private_display_never_creates_a_window_on_the_users_screen(self):
+        proxy = WatchingProxy(self)
+        (Path(proxy.home.name) / "no-desktop").touch()
+        reply = proxy.chrome(op="open", url="https://a.test")
+        self.assertTrue(reply["isError"])
+        self.assertIn("No private desktop", reply["content"][0]["text"])
+        self.assertEqual(proxy.chrome_calls("create_window") + proxy.commands("open"), [])
+
     def test_works_in_a_window_of_its_own_on_the_agents_desktop(self):
         proxy = WatchingProxy(self)
         opened = json.loads(proxy.chrome(op="open", url="https://a.test")["content"][0]["text"])
@@ -1098,7 +1397,7 @@ class ChromeTest(unittest.TestCase):
     def test_shows_its_window_to_the_user_and_keeps_working_in_it(self):
         proxy = WatchingProxy(self)
         proxy.chrome(op="open", url="https://a.test")
-        shown = proxy.chrome(op="show")
+        shown = proxy.chrome(op="show", user_requested=True)
         self.assertIn("keep working in it", shown["content"][0]["text"])
         self.assertEqual(proxy.chrome_calls("show_to_user")[0]["window_id"], 901)
         self.assertIn("Google Chrome", [command["allow"] for command in proxy.commands("allow")])
@@ -1115,7 +1414,7 @@ class ChromeTest(unittest.TestCase):
         proxy = WatchingProxy(self)
         proxy.chrome(op="open", url="https://a.test")
         self.assertIn("false", proxy.chrome(op="hide")["content"][0]["text"])  # it isn't with them
-        proxy.chrome(op="show")
+        proxy.chrome(op="show", user_requested=True)
         self.assertIn("true", proxy.chrome(op="hide")["content"][0]["text"])
         self.assertNotIn("only_at", proxy.chrome_calls("hide_window")[0])
         proxy.process.stdin.close()
@@ -1127,7 +1426,7 @@ class ChromeTest(unittest.TestCase):
             proxy = WatchingProxy(self)
             use = getattr(proxy, browser)
             use(op="open", url="https://a.test")
-            use(op="show")
+            use(op="show", user_requested=True)
             (Path(proxy.home.name) / "user-opened-tab").touch()
             texts = [item["text"] for item in use(op="read")["content"]]
             self.assertEqual(getattr(proxy, calls)("read")[-1]["tab_index"], 2)
@@ -1142,14 +1441,14 @@ class ChromeTest(unittest.TestCase):
     def test_tells_the_agent_when_the_user_closed_its_window(self):
         proxy = WatchingProxy(self)
         proxy.chrome(op="open", url="https://a.test")
-        proxy.chrome(op="show")
+        proxy.chrome(op="show", user_requested=True)
         (Path(proxy.home.name) / "user-closed-window").touch()
         closed = proxy.chrome(op="read")
         self.assertTrue(closed["isError"])
         self.assertIn("closed the window", closed["content"][0]["text"])
         self.assertFalse(proxy.chrome(op="open", url="https://b.test")["isError"])
         self.assertEqual(len(proxy.chrome_calls("create_window")), 2)
-        proxy.chrome(op="show")
+        proxy.chrome(op="show", user_requested=True)
         (Path(proxy.home.name) / "user-closed-window").touch()
         opened = proxy.chrome(op="open", url="https://c.test")  # the step that needs no window says so and goes on
         self.assertIn("closed the window", opened["content"][-1]["text"])
@@ -1157,7 +1456,7 @@ class ChromeTest(unittest.TestCase):
 
     def test_shows_only_its_own_tab(self):
         proxy = WatchingProxy(self)
-        self.assertTrue(proxy.chrome(op="show", window_id=61, tab_index=1)["isError"])
+        self.assertTrue(proxy.chrome(op="show", user_requested=True, window_id=61, tab_index=1)["isError"])
         self.assertEqual(proxy.chrome_calls("show_to_user"), [])
 
     def test_leaves_its_window_with_the_user_once_it_left_the_desktop(self):

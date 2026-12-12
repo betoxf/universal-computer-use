@@ -27,7 +27,7 @@ exec tail -n 0 -f "$FAKE_ALERTS"
 class Proxy:
     """A running server around the fake engine. --stop-grace 0 stops the helpers as soon as a turn ends."""
 
-    def __init__(self, test, policy=True):
+    def __init__(self, test, policy=True, turn_idle=120):
         self.home = tempfile.TemporaryDirectory()
         self.engine_log = Path(self.home.name) / "engine.log"
         self.alert_file = Path(self.home.name) / "alerts.txt"
@@ -49,6 +49,7 @@ class Proxy:
         engine.write_text(f'#!/bin/sh\nexec "{sys.executable}" -I "{FAKE}" "$@"\n')
         engine.chmod(0o755)
         env = {**os.environ, "HOME": self.home.name, "FAKE_ENGINE_LOG": str(self.engine_log),
+               "CODEX_HOME": str(Path(self.home.name) / ".codex"), "UCU_AGENT": "", "AGENT_DESKTOP_AGENT_ID": "",
                "FAKE_ALERTS": str(self.alert_file), "FAKE_WINDOW_LOG": str(self.window_log),
                "FAKE_WINDOW_REPORTS": str(self.window_reports),
                "FAKE_SAFARI_STATE": str(Path(self.home.name) / "safari.json"), "PATH": f"{tools}:{os.environ['PATH']}"}
@@ -57,7 +58,8 @@ class Proxy:
         updates_off = Path(self.home.name) / "Library/Application Support/ucu/no-auto-update"
         updates_off.parent.mkdir(parents=True)
         updates_off.touch()  # or the server would update the clone these tests run from
-        self.process = subprocess.Popen([sys.executable, "-I", str(PROXY), "--stop-grace", "0"],
+        self.process = subprocess.Popen([sys.executable, "-I", str(PROXY), "--stop-grace", "0",
+                                         "--turn-idle", str(turn_idle)],
                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env, cwd=folder)
         self.messages = queue.Queue()
         self.ids = itertools.count(1)
@@ -73,11 +75,9 @@ class Proxy:
         path.write_text(json.dumps(lists))
 
     def window_helper(self):
-        """A stand-in for ucu-window that echoes its arguments and fails to find a window titled "Missing"."""
+        """Install the window watcher's stand-in before the first tool call."""
         path = Path(self.home.name) / ".local/bin/ucu-window"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text('#!/bin/sh\necho "args: $*"\n'
-                        '[ "$3" = Missing ] && { echo \'No window title contains "Missing".\' >&2; exit 2; }\nexit 0\n')
+        path.write_text(f'#!/bin/sh\nexec "{sys.executable}" -I "{ROOT / "tests/fake_ucu_window.py"}" "$@"\n')
         path.chmod(0o755)
 
     def approvals(self):
@@ -105,9 +105,9 @@ class Proxy:
         assert reply.get("id") == request_id, reply
         return reply
 
-    def initialize(self):
+    def initialize(self, client="test client"):
         reply = self.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {"elicitation": {}},
-                                            "clientInfo": {"name": "test client", "version": "1"}})
+                                            "clientInfo": {"name": client, "version": "1"}})
         self.send({"method": "notifications/initialized"})
         return reply
 
@@ -156,6 +156,7 @@ class Proxy:
 class ServerTest(unittest.TestCase):
     def setUp(self):
         self.server = Proxy(self)
+        self.server.window_helper()
         self.server.initialize()
 
     def test_answers_server_discover_with_method_not_found(self):
@@ -177,12 +178,49 @@ class ServerTest(unittest.TestCase):
         tools = json.dumps(self.server.request("tools/list")["result"]["tools"])
         self.assertLess(len(tools), 10600)  # two browser tools, notch approvals, blind vault and a page's dialogs
 
+    def test_codex_budget_includes_the_rules_it_adds_to_each_tool(self):
+        server = Proxy(self)
+        rules = server.initialize("codex-mcp-client")["result"]["instructions"]
+        tools = server.request("tools/list")["result"]["tools"]
+        self.assertEqual(tools[-1]["name"], "end_turn")
+        self.assertLess(len(rules) * len(tools), 12000)
+        for instruction in ("ask_user", "vault", "clipboard", "paywalls", "CAPTCHAs", "permissions"):
+            self.assertIn(instruction, rules)
+        self.assertIn("error", self.server.call("end_turn", session_id="s", turn_id="t"))
+
     def test_shows_a_window_as_numbered_text(self):
         text = self.server.text(self.server.look())
         self.assertIn('Window: "Calculator".', text)
         self.assertIn("\t1 button Add", text)
         self.assertIn("2 textfield (focused) Note, Value: hi, Actions: SetValue", text)
         self.assertIn("statictext 0, Description: Display", text)
+
+    def test_daily_stats_only_store_counts_and_timings(self):
+        self.server.act({"do": "click", "name": "Fresh"}, app="Rebuilt")
+        self.server.act({"do": "type", "name": "never recorded", "text": "private example"}, app="Nowhere")
+        path = Path(self.server.home.name) / "Library/Logs/ucu/stats.json"
+        data = json.loads(path.read_text())
+        self.assertEqual(set(data), {"day", "tools"})
+        row = data["tools"]["act"]
+        self.assertGreater(row.pop("ms"), 0)
+        self.assertEqual(data["tools"], {"act": {"calls": 2, "errors": 1, "retries": 1}})
+        data["day"] = "1999-01-01"
+        path.write_text(json.dumps(data))
+        self.server.look()
+        self.assertEqual(list(json.loads(path.read_text())["tools"]), ["look"])
+
+    def test_stats_group_known_clients_without_recording_their_raw_names_or_threads(self):
+        path = Path(self.server.home.name) / "Library/Logs/ucu/stats.json"
+        self.server.look()
+        for client in ("codex-mcp-client", "claude-code", "opencode"):
+            self.server.initialize(client + "-private")
+            self.server.request("tools/call", {"name": "look", "arguments": {"app": "Calculator"},
+                                               "_meta": {"threadId": "private-thread"}})
+        self.assertNotIn("private", path.read_text())
+        data = json.loads(path.read_text())
+        self.assertEqual(data["tools"]["look"]["calls"], 4)
+        self.assertEqual({client: rows["look"]["calls"] for client, rows in data["clients"].items()},
+                         {"codex": 1, "claude": 1, "opencode": 1})
 
     def test_says_when_nothing_changed_and_shows_all_when_asked(self):
         self.server.look()
@@ -210,12 +248,12 @@ class ServerTest(unittest.TestCase):
     def test_turns_each_kind_of_step_into_its_command(self):
         self.server.look()
         self.server.act({"do": "type", "on": 2, "text": "hello"}, {"do": "set-value", "on": 2, "text": "x"},
-                        {"do": "scroll", "on": 1, "direction": "up", "amount": 2}, {"do": "press", "keys": "cmd+n"})
+                        {"do": "scroll", "on": 1, "direction": "up", "amount": 2}, {"do": "press", "keys": "Return"})
         self.assertEqual(self.server.batched(), [
             {"command": "type", "args": {"ref_id": "@s1:e2", "text": "hello"}},
             {"command": "set-value", "args": {"ref_id": "@s1:e2", "value": "x"}},
             {"command": "scroll", "args": {"ref_id": "@s1:e1", "direction": "up", "amount": 2}},
-            {"command": "press", "args": {"combo": "cmd+n", "app": "Calculator"}}])
+            {"command": "press", "args": {"combo": "Return", "app": "Calculator"}}])
 
     def test_acts_on_an_element_by_its_name_without_a_look(self):
         reply = self.server.act({"do": "click", "name": "add"}, {"do": "type", "name": "Note", "text": "hello"})
@@ -335,11 +373,15 @@ class ServerTest(unittest.TestCase):
         typed = self.server.act({"do": "type", "name": "Shown", "text": "x"}, app="Ghost")
         self.assertIn("image Shown is no longer in the window", self.server.text(typed))
 
-    def test_makes_no_scroll_at_a_place_without_a_helper_to_give_the_users_app_back(self):
-        self.server.look()
-        reply = self.server.act({"do": "scroll", "xy": [10, 10], "direction": "down"})
-        self.assertIn("These steps need Calculator in front", self.server.text(reply))
-        self.assertEqual(self.server.batched(), [])
+    def test_refuses_steps_without_a_helper_to_protect_the_users_screen(self):
+        server = Proxy(self)
+        server.initialize()
+        for reply in (server.act({"do": "scroll", "xy": [10, 10], "direction": "down"}),
+                      server.act({"do": "press", "keys": "cmd+n"}, app="File Browser")):
+            self.assertIn("Update UCU", server.text(reply))
+        self.assertEqual(server.engine_calls(), [])
+
+    def test_cannot_type_by_position(self):
         typed = self.server.act({"do": "type", "xy": [10, 10], "text": "x"})
         self.assertIn("`xy` works with click", self.server.text(typed))
 
@@ -462,14 +504,15 @@ class ServerTest(unittest.TestCase):
         self.assertNotIn("alert sound", self.server.text(self.server.act({"do": "click", "on": 1})))
 
     def test_runs_the_window_tools(self):
-        self.server.window_helper()
         reply = self.server.call("focus_window", app="Calculator", title="Calculator")
         self.assertEqual(self.server.text(reply), "args: focus Calculator Calculator")
 
     def test_says_how_to_get_the_window_helper_when_it_is_missing(self):
-        reply = self.server.call("list_windows")
+        server = Proxy(self)
+        server.initialize()
+        reply = server.call("list_windows")
         self.assertTrue(reply["result"]["isError"])
-        self.assertIn("`ucu install`", self.server.text(reply))
+        self.assertIn("`ucu install`", server.text(reply))
 
     def test_exits_when_the_client_goes(self):
         self.server.process.stdin.close()

@@ -8,7 +8,7 @@
 
   <h3>Universal Computer Use</h3>
   <p><strong>Let your AI agents use your Mac's apps in the background, without touching your mouse or getting in your way.</strong></p>
-  <p>Fast, light on tokens, and ready for Claude Code, opencode and any MCP client. Built on <a href="https://github.com/vercel-labs/agent-desktop">agent-desktop</a> from Vercel Labs.</p>
+  <p>Fast, light on tokens, and ready for Claude Code, Codex, opencode and any MCP client. Built on <a href="https://github.com/vercel-labs/agent-desktop">agent-desktop</a> from Vercel Labs.</p>
 </div>
 
 ## Why UCU
@@ -16,7 +16,7 @@
 | Capability | What it gives you |
 | --- | --- |
 | Works in the background | Agents click, type and read other apps without moving your pointer or taking focus. |
-| Stays out of your way | A closed app opens on a private desktop you never see, and apps agents drive can't take your focus. |
+| Stays out of your way | UCU opens apps on a private desktop and tries to restore focus if one comes forward. |
 | Has its own desktop | Apps that need clicks by position run on a private desktop you never see. |
 | Clicks anything | A click by position presses the element at that point, or sends raw input to the window, even a canvas with no accessibility tree. It goes to the window the agent read, also under another window of the same app. |
 | Shares your browsers | The `safari` and `chrome` tools work in the agent's own window, so you keep your tabs and your keyboard. |
@@ -66,7 +66,7 @@ that changes nothing on that page takes 1.1 s, and a screenshot of its 1280 x 90
 - macOS, with the Xcode Command Line Tools (`xcode-select --install`)
 - Rust, through [rustup](https://rustup.rs)
 - Python 3.9 or newer
-- [Claude Code](https://claude.com/claude-code), with the `claude` command on your `PATH`
+- The `codex` or `claude` CLI on your `PATH`, or an existing opencode configuration
 
 ## Install
 
@@ -77,9 +77,9 @@ cd universal-computer-use/ucu
 ./ucu doctor
 ```
 
-UCU runs from this folder, so keep it, and it updates itself from there (see [Update](#update)). Start a new Claude Code
-session to pick it up; open sessions need a restart. If `doctor` reports a problem, it says what to do next. The app that
-runs Claude Code, such as Terminal, needs Accessibility permission in **System Settings > Privacy & Security >
+UCU runs from this folder, so keep it, and it updates itself from there (see [Update](#update)). Start a new session
+to pick it up. If `doctor` reports a problem, it says what to do next. The app that
+runs your agent, such as Terminal, needs Accessibility permission in **System Settings > Privacy & Security >
 Accessibility**, and Screen Recording for screenshots.
 
 `./ucu permissions` lists what ucu's tools need from macOS and the browsers, what each is for, and whether it is
@@ -110,15 +110,44 @@ when something else is missing, or for another app that runs an agent. What was 
 
 - builds the engine to `~/.local/bin/ucu-engine` and the helper to `~/.local/bin/ucu-window`
 - writes the approval policy, unless you already have one
-- registers the `ucu` server in `~/.claude.json`
-- adds a `Stop` hook to `~/.claude/settings.json`, so UCU knows when Claude's turn ends
-- registers `ucu` in `~/.config/opencode/opencode.json`, if opencode is set up
+- registers the server for the clients you select
+- for Codex, updates the UCU entry in `$CODEX_HOME/config.toml` and adds turn hooks to `$CODEX_HOME/hooks.json`
+- for Claude Code, registers UCU in `~/.claude.json` and adds a `Stop` hook to `~/.claude/settings.json`
+- for opencode, updates `~/.config/opencode/opencode.json`
 - lets UCU's Chrome extension start its host, if Chrome is set up (see [Safari and Chrome](#safari-and-chrome))
 
-To make Claude Code prefer UCU over its built-in computer use, add this to your `~/.claude/CLAUDE.md`:
+By default, `./ucu install` selects Claude Code if available, otherwise Codex, plus opencode if configured.
+Choose one client with `--client codex`, `--client claude` or `--client opencode`. To use this checkout for every
+detected client, run `./ucu install --all`. Moving an existing registration keeps its environment and timeouts.
+If a selected client has disabled UCU or uses the name `ucu` for another server, installation stops before the
+build. Run `./ucu doctor` to find clients that still point to another copy. Restart open sessions to use the new path.
+
+### Codex setup and diagnostics
+
+Run these commands from `ucu/`. Codex setup works without Claude Code.
+
+```bash
+./ucu install --client codex
+./ucu doctor --client codex
+```
+
+The installer uses the Codex CLI to edit a private copy of the UCU server entry. It verifies the entry before
+applying it and keeps existing timeout settings. New entries allow 300 seconds per call. `CODEX_HOME` defaults to
+`~/.codex`. Other client registrations stay in place.
+
+In Codex, use `/hooks` to review UCU's [MCP tool hooks](https://learn.chatgpt.com/docs/hooks#mcp-tool-hooks).
+`Stop`, `SubagentStop` and `Interrupt` call `end_turn` on the current connection with only the session and turn IDs.
+UCU checks both IDs and waits for any running action to finish before hiding the cursor and returning browser tabs.
+The installer leaves hook trust to you. Missing metadata or untrusted hooks leave the 2-minute idle fallback active.
+
+Run `./ucu doctor` to check all registered clients. It reports a client using a different checkout, missing tools or
+hooks, and hooks awaiting review. For Codex, use a CLI version with MCP tool hooks and the app server configuration
+API. These commands were tested with Codex CLI 0.172.0.
+
+To make UCU the default for Mac apps, add this instruction to `~/.codex/AGENTS.md` or `~/.claude/CLAUDE.md`.
 
 ```markdown
-To operate native Mac apps, use the `ucu` MCP server instead of the built-in computer-use tools.
+For native Mac apps, use the `ucu` MCP server. Start with `look`, then use `act`. Respect denied apps.
 ```
 
 ## Choosing which apps agents can use
@@ -147,21 +176,24 @@ The first use of each app by a chat, and every refusal, goes to `~/Library/Logs/
 
 - `look {app, window?, find?, full?, screenshot?}`: an app's window as numbered text, then only what changed, up to 300
   lines. `find` shows only the lines with a text, under what they are inside of, and `full` the whole tree.
-- `act {app, window?, steps, front?}`: steps in order, then what changed. It stops at the first step that fails.
-- An app in full screen on a Space you aren't looking at can't be read there: macOS draws nothing on that Space, and
-  its window is missing from the app's own list. `look` and `act` take it out of full screen onto the agent's desktop,
-  which leaves you where you are, and work on it there. It goes back to full screen when you come to the app, which
-  takes you to it, or when the agent brings it to you with `focus_window` and `activate: true`. When the chat ends
-  first, it comes back to your desktop as an ordinary window, so that nothing moves you.
+- `act {app, window?, steps, front?, user_requested?}` runs steps in order and stops at the first failure. Use
+  [`open-file`](#open-a-local-document) alone to send a document directly to its app.
+- For a full-screen window on another Space, use `look` with its title. If UCU can verify the window and the
+  Space, it exits full screen there and moves just that window to the private desktop. UCU checks the new
+  window before sending input. It leaves the active app and any full-screen Space in view alone. If you take
+  the window back, it can return to full screen. If the chat ends first, it returns as a regular window.
 - `list_windows {app?}`: the windows of an app, or of every app, and which is the main window. It begins with a line
   about you (see "What an agent is told about you"), and says of each window whether it is on your screen
   (`user-screen`), on an agent's desktop (`private-desktop`) or on no screen (`off-screen`). Windows on a Space you
   aren't looking at, such as an app in full screen, follow the list as `other-space`: the app's own list leaves those
   out.
-- `focus_window {app, title, unfullscreen?, activate?, ask?}`: makes a window the main window. With `activate: true`,
-  the window comes to your screen and the front, when you ask to see it or have to do something in it. `ask` says on
-  the window what that is.
-- `move_to_desktop {app}`: moves an app's windows to the agent's private desktop.
+- `focus_window {app, title, unfullscreen?, activate?, user_requested?, ask?}` can make a private window main.
+  Without activation, `unfullscreen: true` uses the same private route as `look`.
+  To bring it forward, pair `activate: true` with `user_requested: true` when you explicitly ask to see it, or
+  with `ask` describing a step you need to take. The instructions appear on the window.
+- `move_to_desktop {app, window?}` moves an inactive app to the agent's desktop. To isolate one window, pass
+  a unique part of its title as `window`. UCU leaves its siblings in place. Keep using that title with `look`
+  and `act`. Use numbered controls when app-wide shortcuts could affect another window.
 - `safari {op, ...}` and `chrome {op, ...}`: work in Safari and Google Chrome in the agent's own tabs.
 - `ask_user {title, detail?, kind?, browser?, app?, window?, domain?, touch_id?, remember_key?}`: drops a non-activating
   black pill out of the MacBook notch so you can approve sensitive clicks (like "Continue with Google" or creating an API
@@ -175,6 +207,26 @@ The first use of each app by a chat, and every refusal, goes to `~/Library/Logs/
   created API key from a page element (or intercepts a Copy button's clipboard write without touching your clipboard) or a
   native app and returns only its id and masked preview; `paste` injects a vault id into a browser field, native app field
   (via `--stdin`), or local `.env` file. Known vault secrets are also scrubbed from `look` and browser `read` output.
+
+### Open a local document
+
+Use filesystem tools to inspect folders and share a link when the user wants a path. To open a document in a
+native app, pass its absolute path as the only step in `act`. Omit `window` and `front`.
+
+```json
+{"app": "Blender", "steps": [{"do": "open-file", "text": "/Users/me/Projects/Scene.blend"}]}
+```
+
+The app must handle that file type on this Mac. UCU accepts local, regular documents and rejects executables,
+aliases and symbolic links. It starts a closed app hidden on a private desktop or sends the document to an app
+this chat opened and still controls there. Moving an existing window doesn't grant that access. Use `look`
+to check that the document loaded.
+
+If the app was already open, UCU leaves it alone. Use a headless tool or share a file
+link. Never retry through a file picker, Go to Folder or a foreground shortcut. Use `act` on the system file
+browser with `user_requested: true` only when the user explicitly asks to work in that interface.
+
+### Act on a window
 
 A step is `{do, on, ...}`, where `on` is a number from `look`, or `{do, name, ...}` with the element's name, which needs
 no `look` first:
@@ -190,32 +242,24 @@ the window, for up to `amount` seconds; without `text` it pauses for `amount` se
 neither number nor name, pass `xy` with pixels from a `look` screenshot: `click` and its kin, `scroll`, or `drag` with
 `to`, the place it ends.
 
-A scroll or a drag at a place takes the real pointer, and some apps take input only while they are in front. `act`
-makes those steps with the pointer, and brings the app to the front where it must. For an app that ignores steps made
-behind, the agent passes `front: true`:
+UCU sends scrolls and drags by `xy` to the window in the last reading. Both ends of a drag must fit in that
+window. The real pointer stays where it is. Some controls ignore a mouse-down in an inactive window, so check
+the result with `look`. If the gesture fails, try a numbered control. UCU never retries in the foreground.
 
-- None of this happens while you work. It waits until you have done nothing for a moment (1.5 seconds without a key,
-  a click or a scroll), for up to 8 seconds, and then tells the agent you are busy. An app that takes the keyboard
-  waits for a longer pause in your typing, 4 seconds without a key, because you type in bursts.
-- If you press a key while the app is in front for the agent's steps, the steps stop at the next one and your app
-  comes back. The agent's own keys go to its app alone, and don't count as yours.
-- A window stays where it is. One on the agent's desktop takes the pointer there, where you see none of it. For a
-  scroll that is all, and your app keeps the keyboard. For a drag, or with `front: true`, its app is also the active
-  one for the steps.
-- A window on your screen is raised over the others for the steps. Then your app, or the window of that app you were
-  in, is in front again.
-- The pointer is back where you had it afterwards, unless you moved it.
-- The front is taken only for the steps that need it, and given back before a `wait` step.
-- A step with the real pointer is made only if the window it is for is the one in front at that place.
-- A browser that holds your windows and the agent's own is never brought to the front for steps. A scroll works in
-  the agent's window where it is, and the browser tools do the rest.
-- If you click the app's window meanwhile, you have taken it over, and it stays as you have it. If you go to another
-  app, you stay there. Either way the remaining steps aren't made.
-- A window you are in already is worked in where it is.
-- One agent at a time has the front, across chats. A second one waits up to 8 seconds, then is told to try again.
-- If the server stops mid-step, `ucu-window` gives your app back by itself, 20 seconds after it last heard from it.
+UCU pauses native actions when it detects you working in the same app. If an app unexpectedly takes focus,
+UCU also holds off on further background actions in that app while you work during the next 10 seconds.
 
-A drag stays within one window: both of its places are in that window's picture.
+For an app that requires focus, use `front: true` with `user_requested: true` only if the user explicitly
+asks to lend the foreground and pointer. UCU checks the window number before it brings anything forward.
+
+- UCU waits up to 8 seconds for a pause of 4 seconds after a key and 1.5 seconds after pointer activity.
+  Holding a mouse button or a shortcut modifier also counts as activity.
+- Only one chat can borrow the foreground at a time. UCU checks the focused window between steps and the
+  window under each target point before sending real pointer input.
+- If you resume typing, moving the pointer, clicking or scrolling, UCU gives up the foreground and stops
+  before the next step. An event already sent can still take effect. If you switch apps, UCU leaves you there.
+- UCU returns control before a `wait` and at the end of the call. If the server stops responding, the window
+  helper returns control after 20 seconds without a check.
 
 A model's round trip costs far more than the action it asks for, so these are made to save them. A named element is
 looked up in the window as it is now, waited for briefly if a step before brings it, and found again if the window
@@ -259,29 +303,23 @@ hidden. Its windows go to that desktop, and its Dock icon shows it is running. M
 meanwhile. Some show a window in spite of being opened hidden, where they last had one: on the private desktop if an
 agent used the app there last, and otherwise on your screen for a moment. A hidden app shows itself wherever its
 windows are as soon as it comes forward, so UCU's apps live where showing shows you nothing, and a new window such an
-app opens joins it there at once. Agents read it, take screenshots and act on it as usual, clicks by position too. If your Mac can't make the
-private desktop, the app stays hidden instead, and goes back into hiding whenever it comes forward. A denied app stays
-closed.
+app opens joins it there at once. Agents read it, take screenshots and act on it as usual, clicks by position too.
+If UCU can't create a private desktop, it stops before launching or reopening the app. If placement fails after
+launch, UCU keeps the app hidden. A denied app stays closed.
 
-Agents never need the front: every action works in the background, and a shortcut such as Command-N runs through the
-app's menu, which works even on a hidden app. The usage rules tell agents to bring an app forward only when you ask to
-see it or be taken there, never to make an action work, and to leave your clipboard alone.
+UCU runs shortcuts such as Command-N through the app's menu, even on a hidden app. Opening a document with
+`open-file` uses macOS to send it directly to the app, without borrowing your keyboard, pointer or clipboard.
+If the window helper is missing or outdated, `look` can still read an existing window. Update UCU and restart
+the session before using `act` or `move_to_desktop`.
 
-Apps still come forward by themselves, such as Chrome when it opens a window or an extension's popup. UCU puts your app
-back, a tenth or two of a second later when the app came forward as it opened, and tells the agent: for an app it
-opened, whenever that happens while the chat runs; for an app you use too, while the chat works on it and for 10
-seconds after. When the agent's own step is what brings it forward, such as making its Chrome window, that always
-happens, unless you clicked a window of that app just then. Otherwise UCU leaves the app in front if you clicked,
-pressed a modifier key, or hold Return just before, or if your app is no longer in sight, because you may have switched
-apps or Spaces yourself. Typing in your app doesn't count, since that is when a stolen focus hurts most. An app UCU
-itself is opening is held back whatever you are doing, unless you click its Dock icon. Any other new app that starts
-during a call is held back too, unless you did anything since just before it started.
+Some apps bring themselves forward. UCU watches native actions and the following 10 seconds. It continues
+to guard private apps between turns while the chat keeps them open. A click on the app's Dock icon or its
+preview at the notch brings it to you. A click elsewhere or a modifier key alone doesn't release a private app.
 
-An app whose windows the agent keeps on its private desktop is put back whenever it comes forward by itself with none
-of them in your sight, and not only for those 10 seconds: in front, it would have your keyboard in a window you can't
-see. A click or a modifier key just before still counts as you coming to it, and its windows come back to your screen.
-When the app it came forward over can't have the front back, because it has quit or the agent is moving it to its
-desktop, the front goes to the app whose window you see on top.
+If an agent's action brings an app forward, UCU asks macOS to restore focus. When your previous window briefly
+disappears, UCU checks again before looking for another visible window on your desktop. It stops if you choose
+a window yourself. If no suitable window is visible, UCU can hide a private app. macOS may decline a focus
+request. UCU pauses further input to an app that just interrupted you while you work.
 
 Safari and Chrome are yours while an agent works in them, because it works in tabs or a window of its own. When no step of the
 agent's is bringing the browser forward, you are the one coming to it, so UCU leaves you there however you came: by a
@@ -290,14 +328,12 @@ link you clicked a few seconds ago, the Dock, a launcher or a script.
 While you are in an app a chat drives, one of the agent's windows out of sight can get the keyboard, such as its Chrome
 window when it is made or shown. Your window gets it back at once, so your typing lands where you can see it.
 
-When you ask to see what the agent is doing, or to be taken there, `focus_window` with `activate: true` brings that
-window from the private desktop to your screen and to the front, and the browser tools' `show` brings you the agent's
-window, which you both use from then on. Besides the steps that need an app in front (see `act` above), that is the
-only way UCU brings anything forward. A window comes with the keyboard, so neither happens while you type: UCU waits
-for 4 seconds without a key, for up to 8 seconds, and then tells the agent you are typing.
+When you ask to see the agent's work, the agent sets `user_requested: true` on `focus_window` with `activate: true`
+or on the browser's `show` step. Both wait for a pause in your typing and pointer activity. If UCU can't
+confirm a pause, it leaves your window in front.
 
 When the agent needs you to do something in a window, such as to sign in or type a password, it brings the window to
-you the same way and says what it needs: `focus_window` with `ask`, or the browser tools' `show` with `text`. The window
+you with `focus_window` and both `activate: true` and `ask`, or the browser tools' `show` with `text`. The window
 then carries a label in the chat's color, "Waiting for you: Sign in", with a Done button:
 
 - The label shows while you are in that window, also after the agent's turn has ended to wait for you. With a sheet
@@ -318,7 +354,7 @@ then carries a label in the chat's color, "Waiting for you: Sign in", with a Don
 - While the label is there, a step of the agent's in that app waits while you type, click or scroll in it, and is
   refused if you don't pause within 8 seconds.
 
-"Doing nothing" means no key, click or scroll: reading or watching counts as idle.
+Reading or watching without touching the keyboard or pointer counts as idle.
 
 Every time an app comes forward during agent work, `~/Library/Logs/ucu/focus.log` says what UCU did, naming the apps but
 no window titles, and `ucu doctor` sums up the last day.
@@ -354,9 +390,8 @@ its windows come back to your screen, where you can watch the agent work in it, 
 goes by the icon you clicked and not by how long ago you clicked: a busy app comes forward more than a second after the
 click, and an agent's step in between changes nothing. The agent is told the app is on your screen and to leave it
 there. The same click brings the windows back when the app is in front already with its windows out of your sight,
-where nothing comes forward for it, and so does a click on the agent's preview of the app at the notch. If virtual displays are not available, apps are
-shown behind your windows instead. A window of an agent's own left there when the desktop goes, such as its browser
-window after a crash, goes to the Dock rather than onto your screen.
+where nothing comes forward for it, and so does a click on the agent's preview of the app at the notch.
+If a crash leaves an agent's browser window on a disappearing desktop, UCU sends that window to the Dock.
 
 Your windows come first. An app you had open that an agent moves to its desktop is back where it was when the chat's
 turn ends, as it is when you click it in the Dock. macOS moves windows about when a display comes or goes, so a window
@@ -506,7 +541,7 @@ it, remove it at `chrome://extensions`.
 
 Safari needs **Safari > Settings > Advanced > Show features for web developers**, then **Develop > Allow JavaScript from
 Apple Events**. Chrome needs **View > Developer > Allow JavaScript from Apple Events** for everything that runs in a page.
-Both need permission for the app running Claude Code to control the browser, which macOS asks for the first time, and
+Both need permission for the app running your agent to control the browser, which macOS asks for the first time, and
 `shot` needs Screen Recording for that app. Clicks and typing are synthetic, so some logins ignore them.
 
 A native Open dialog, such as Chrome's Load unpacked, opens in the background and its sidebar works, but choosing a file
@@ -622,6 +657,25 @@ Each chat has its own engine, so chats on different apps work at the same time. 
 gets a note saying who. Two agents on the same window still undo each other's work, so the note asks it to wait or ask you.
 Each chat's browser window is its own, on its own desktop, and a chat that ends leaves the others' windows alone.
 
+Hover over a Codex cursor to see the chat title above the current action. UCU looks up the thread ID in the
+last 512 KiB of `$CODEX_HOME/session_index.jsonl` without opening transcripts. Only the active preview receives
+the title. When the title is unavailable, the short thread code and project folder still distinguish chats.
+Set `UCU_AGENT` in the server environment to show your own label and skip the title lookup.
+
+### Local statistics
+
+Run `./ucu stats` for today's call counts, success rates, mean elapsed milliseconds and retries per tool.
+Use `./ucu stats --client codex` to see just Codex calls. The other filters are `claude` and `opencode`.
+Success means the tool returned without an MCP error. Retries count automatic attempts to find a changed element
+again or click it by position. Timing includes waits for the user. When the focus log is available, the report
+also summarizes the last 24 hours across all clients. It reports how often and for how long UCU borrowed the
+foreground, requests to show a window, and other apps coming forward. Restore requests count attempts, since
+macOS can refuse to switch back.
+
+`~/Library/Logs/ucu/stats.json` holds one local day's totals. The first call on a new day replaces them.
+The counters omit app names, arguments, results, chat titles and IDs. Concurrent calls share a lock. UCU skips
+a sample if the lock stays busy for 150 ms.
+
 ### Cursors
 
 Each chat has a cursor with a soft shadow, in a color no other chat is using. A chat in the same folder gets the same
@@ -643,7 +697,7 @@ Any client that speaks MCP over stdio can run the server directly, once `./ucu i
 }
 ```
 
-Without the `Stop` hook, a turn ends after 2 minutes without a call.
+Without a turn hook, UCU treats 2 minutes without a tool call as the end of the turn.
 
 ## Update
 
@@ -652,7 +706,10 @@ every 10 minutes and in the background. It fast-forwards the clone and rebuilds 
 code changed, and the next chat runs the new version. It leaves a clone with local changes or commits of its own alone,
 and undoes an update whose engine doesn't build. What it did is in `~/Library/Logs/ucu/update.log`.
 
-To update now, run `./ucu update`. To stop updating by itself:
+Run `./ucu update` to update now. With `./ucu update --client codex`, UCU first checks that Codex uses this
+checkout. All clients that use the checkout share the update.
+
+To turn off automatic updates, run the following command.
 
 ```bash
 touch ~/Library/Application\ Support/ucu/no-auto-update
@@ -664,14 +721,17 @@ touch ~/Library/Application\ Support/ucu/no-auto-update
 ./ucu uninstall
 ```
 
-This removes the server, hook, engine, `ucu-window`, `ucu-island` and the Chrome extension's host. Your policy,
-encrypted vault, logs and backups stay in `~/Library/Application Support/ucu/` and `~/Library/Logs/ucu/`.
+This removes UCU from registered clients and removes the shared engine, helpers and Chrome extension host.
+Your policy, encrypted vault, logs and backups stay in `~/Library/Application Support/ucu/` and `~/Library/Logs/ucu/`.
+
+Use `./ucu uninstall --client codex` to remove only the Codex registration and UCU hooks. This keeps the shared
+components. After removing clients individually, `./ucu uninstall --all` also removes the shared components.
 
 ## How it works
 
 | Path | What it does |
 | --- | --- |
-| `ucu` | The `install`, `uninstall`, `update`, `doctor`, `permissions`, `deny`, `allow`, `denied`, `vault` and `island` commands. |
+| `ucu` | The `install`, `uninstall`, `update`, `doctor`, `stats`, `permissions`, `deny`, `allow`, `denied`, `vault` and `island` commands. |
 | `scripts/ucu-proxy.py` | The MCP server. It runs the engine, keeps the deny list, renders windows as short text, scrubs secrets and adds notes. |
 | `native/ucu-window.swift` | `ucu-window list/focus` and `ucu-window watch`, which opens apps hidden, reports new windows and auth prompts, holds the private desktop and draws each chat's cursor. |
 | `native/ucu-island.swift` | Shared per-user daemon (`~/.local/bin/ucu-island`) over `island.sock` that renders the MacBook Notch Dynamic Island and owns the Keychain-backed AES-GCM secret vault. |
