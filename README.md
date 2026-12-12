@@ -49,7 +49,7 @@ it asks at the notch and your window keeps the focus. The few steps that can sti
 | Capability | What it gives you |
 | --- | --- |
 | Works in the background | Agents click, type and read other apps without moving your pointer or taking focus. |
-| Stays out of your way | A closed app opens on a private desktop you never see, and apps agents drive can't take your focus. |
+| Stays out of your way | UCU opens apps on a private desktop and tries to restore focus if one comes forward. |
 | Has its own desktop | Apps that need clicks by position run on a private desktop you never see. |
 | Clicks anything | A click by position presses the element at that point, or sends raw input to the window, even a canvas with no accessibility tree. It goes to the window the agent read, also under another window of the same app. |
 | Shares your browsers | The `safari` and `chrome` tools work in the agent's own window, so you keep your tabs and your keyboard. |
@@ -165,7 +165,7 @@ The first use of each app by a chat, and every refusal, goes to `~/Library/Logs/
 | `act` | Runs steps in order and returns what changed. Target an element by number, name or position. Use [`open-file`](ucu/README.md#open-a-local-document) alone to send a document to a private app. |
 | `list_windows` | Lists the windows of one app or of every app, and says where each is: on your screen, on an agent's desktop or on another Space. |
 | `focus_window` | Makes a window its app's main window. Bringing it forward requires an explicit request from you (`user_requested`) or a step you need to take (`ask`). |
-| `move_to_desktop` | Moves an app's windows to the agent's private desktop. The system file browser stays on yours. |
+| `move_to_desktop` | Isolates an inactive app or one named window on the agent's private desktop. |
 | `safari`, `chrome` | Work in the agent's own tabs: open, read, click, type, wait, upload and take a screenshot. |
 | `ask_user` | Asks you at the notch before a sensitive step, without taking focus or stopping the agent's turn. |
 | `vault` | Fills saved logins and captures or pastes API keys. The secret never enters the chat. |

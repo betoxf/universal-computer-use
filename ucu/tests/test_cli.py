@@ -345,6 +345,17 @@ class CliTest(unittest.TestCase):
         self.assertIn("window handoff requested once", output)
         self.assertNotIn("Private App", output)
 
+    def test_an_app_hidden_during_focus_recovery_is_not_left_in_front(self):
+        logs = self.home / "Library/Logs/ucu"
+        logs.mkdir(parents=True, exist_ok=True)
+        now = time.strftime("%Y-%m-%d %H:%M:%S")
+        (logs / "focus.log").write_text(f"{now} a:b Private App came forward over Mail: hid the private app, "
+                                        "no visible window could take focus\n")
+        code, output = self.ucu("stats")
+        self.assertEqual(code, 0, output)
+        self.assertIn("private apps hidden once", output)
+        self.assertNotIn("left in front", output)
+
     def test_stats_summarizes_tools_and_focus_without_window_or_app_names(self):
         self.assertIn("No UCU calls", self.ucu("stats")[1])
         logs = self.home / "Library/Logs/ucu"

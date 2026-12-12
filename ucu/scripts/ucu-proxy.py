@@ -286,9 +286,10 @@ FULL_SCREEN_NOTE = ("[ucu: {} was in full screen on a Space the user isn't looki
                     "no step reaches it. ucu took it out of full screen onto your private desktop without moving the "
                     "user, and it works as usual there. It goes back to full screen when the user comes to it, or "
                     "when they request focus_window with activate: true and user_requested: true.]")
-FULL_SCREEN_STUCK = ("{} is in full screen on a Space the user isn't looking at, where macOS draws nothing, and there "
-                     "is no private desktop to move it to. Ask the user, or work there with them: focus_window with "
-                     "activate: true and user_requested: true takes them to it on request.")
+FULL_SCREEN_STUCK = ("{} is in full screen on a Space the user isn't looking at. Couldn't verify the window on a "
+                     "private desktop. Check list_windows and retry by title. Don't switch Spaces or bring it forward.")
+WRONG_WINDOW = ("Couldn't verify the target window for this chat. Use list_windows and look with its title. "
+                "Leave other windows alone.")
 FOLDER_NOTE = ("The system file browser shares the user's desktop. Use filesystem tools to inspect folders, share "
                "a link to show a path, or use act with one open-file step in the destination app. "
                "Use user_requested only if the user explicitly asked to work in the file browser.")
@@ -301,8 +302,8 @@ OWN_BROWSER = "Your own {} window works out of the user's sight already: use the
 SHARED_NOTE = ("[ucu: Another agent ({}) is using {}. Two agents on one app undo each other's work: wait for it, or "
                "ask the user.]")
 USER_NOTE = "[ucu: The user is in {}{}, {}.]"
-FOCUS_NOTE = ("[ucu: {} came to the front during your actions, so ucu put {} back: the user keeps their focus. Check "
-              "that the app did what you meant.]")
+FOCUS_NOTE = ("[ucu: {} came to the front. UCU asked macOS to restore focus to {}. Check the result and "
+              "keep the next step in the background.]")
 WINDOW_FOCUS_NOTE = ("[ucu: {} gave one of your windows the user's keyboard, so ucu gave it back to their window. "
                      "Check that the app did what you meant.]")
 TAKEN_NOTE = ("[ucu: The user brought {} to their screen to see it. Keep working in it in the background, and "
@@ -342,6 +343,8 @@ USAGE_RULES = """ucu rules:
 element's name, act on it by `name` without looking first.
 - Prefer numbers over positions. Use `xy` for what has no number, with pixels from a `look` screenshot.
 - With several windows, pass part of a title as `window`. Calls for different apps can run together.
+- For a full-screen window on another Space, use look with its title. UCU isolates it automatically. Use \
+move_to_desktop with window to isolate one inactive window. Don't ask the user to exit full screen.
 - Inspect folders with filesystem tools. Use a single `open-file` step in the target app for a local document, \
 then `look` to verify. Never use the file browser, Go to Folder or foreground retries as a workaround.
 - Keep clicks, scrolls and drags in the background. Check the picture for changes. Never retry a missed step in \
@@ -378,9 +381,8 @@ SIMPLE_STEPS = ("click", "double-click", "right-click", "triple-click", "focus",
 TEXT_STEPS = {"type": "text", "set-value": "value", "select": "value"}
 WINDOW_TOOLS = [
     {"name": "look",
-     "description": "Read an app's window as numbered text: the tree the first time, then what changed, up to "
-                    f"{LOOK_LIMIT} lines. `find` shows only the lines with that text. `screenshot` adds a picture, "
-                    "for what the tree doesn't show.",
+     "description": f"Read a numbered window tree, then changes, up to {LOOK_LIMIT} lines. find filters text. "
+                    "screenshot adds a picture. Name a full-screen window on another Space to isolate it automatically.",
      "inputSchema": {"type": "object", "required": ["app"], "properties": {
          "app": APP_PROPERTY, "window": WINDOW_PROPERTY, "find": {"type": "string"},
          "full": {"type": "boolean", "description": "The whole tree, not what changed."},
@@ -418,8 +420,9 @@ WINDOW_TOOLS = [
          "ask": {"type": "string", "description": "What the user must do, shown on the window."}},
          "required": ["app", "title"]}},
     {"name": "move_to_desktop",
-     "description": "Move the app's windows to your private desktop. Clicks and screenshots still work there.",
-     "inputSchema": {"type": "object", "properties": {"app": APP_PROPERTY}, "required": ["app"]}},
+     "description": "Move an inactive app or a named window to your private desktop. For full screen use look first.",
+     "inputSchema": {"type": "object", "properties": {"app": APP_PROPERTY, "window": WINDOW_PROPERTY},
+                     "required": ["app"]}},
     {"name": "safari",
      "description": "Work in Safari in tabs of your own, behind the tab the user is on in their window, without "
                     "taking focus. `list` shows every window and tab, and whose. `open` "
@@ -1066,7 +1069,7 @@ def valid_place(xy):
     return isinstance(xy, list) and len(xy) == 2 and all(isinstance(at, (int, float)) for at in xy)
 
 
-def run_window_tool(name, arguments):
+def run_window_tool(name, arguments, display=None):
     """Run ucu-window for a list_windows or focus_window call; return (text, failed)."""
     command = ["list", *([str(arguments["app"])] if arguments.get("app") else [])]
     if name == "focus_window":
@@ -1075,6 +1078,8 @@ def run_window_tool(name, arguments):
             command.append("--unfullscreen")
         if arguments.get("activate"):
             command.append("--activate")
+        elif display:
+            command.append(f"--display={display}")
     try:
         result = subprocess.run([str(WINDOW_HELPER), *command], capture_output=True, text=True, timeout=30,
                                 stdin=subprocess.DEVNULL)
@@ -3484,7 +3489,10 @@ class Server:
         again = bool(asks and self.windows.asking(str(arguments.get("app") or ""), asks))
         if activate and not again:
             self.quiet(str(arguments.get("app") or ""))
-            self.windows.send({"allow": str(arguments.get("app") or "")})
+            allow = {"allow": str(arguments.get("app") or "")}
+            if arguments.get("unfullscreen") is True:
+                allow["windowed"] = True
+            self.windows.send(allow)
             with self.lock:
                 self.hidden_apps.pop(app_key(arguments.get("app") or ""), None)
                 self.parked_apps.discard(app_key(arguments.get("app") or ""))
@@ -3516,13 +3524,20 @@ class Server:
             finally:
                 self.report_page(name, arguments)
         if name == "move_to_desktop":
-            text, failed = self.move_to_desktop(str(arguments.get("app") or ""))
+            text, failed = self.move_to_desktop(str(arguments.get("app") or ""), arguments.get("window"))
+        elif name == "focus_window" and not activate and arguments.get("unfullscreen"):
+            # The ordinary focus helper can change Spaces and cannot see a window omitted from AXWindows.
+            title = arguments.get("title")
+            if not isinstance(title, str) or not title.strip():
+                raise ToolError(WRONG_WINDOW)
+            text, failed = self.move_to_desktop(str(arguments.get("app") or ""), title, full_only=True)
         else:
             app, title = str(arguments.get("app") or ""), str(arguments.get("title") or "")
             if again:
                 text, failed = "", False
             else:
-                text, failed = run_window_tool(name, arguments)
+                display = self.situation().get("privateDisplay") if name == "focus_window" and not activate else None
+                text, failed = run_window_tool(name, arguments, display)
             if name == "list_windows" and not failed:
                 text = self.with_the_user(text, str(arguments.get("app") or "*"))
             if not failed and activate:
@@ -4873,27 +4888,29 @@ class Server:
 
         raise ToolError("Pass `to`: 'safari', 'chrome', 'app', or 'env_file' for vault `paste`.")
 
-    def situation(self, **more):
-        """Ask the helper where the user is. One built before it knew the question never answers, such as the one a
-        chat gets that starts while an update is still building the new one. It is asked once, not after every call:
-        each time would cost the wait."""
+    def situation(self, *, verify=False, **more):
+        """Skip routine status polls after a timeout. A required capability check can retry a slow startup."""
         helper = self.windows.process
-        if helper is None or helper is self.silent_helper:
+        if helper is None or (helper is self.silent_helper and not verify):
             return {}
-        where = self.windows.ask({"situation": True, **more}, SITUATION_TIMEOUT)
+        where = self.windows.ask({"situation": True, **more}, 3 if verify else SITUATION_TIMEOUT)
         if where is None:
             self.silent_helper = helper
-        elif where.get("fileRouting") is True:
+        elif where.get("fileRouting") is True and where.get("isolation") is True:
+            self.silent_helper = None
             self.file_helper = helper
         return where or {}
 
     def file_routing(self, *, required=True):
         """An older helper would reopen the file viewer as an ordinary, windowless app."""
         helper = self.windows.process
-        if helper is not None and (helper is self.file_helper or self.situation().get("fileRouting") is True):
-            return True
+        if helper is not None:
+            if helper is not self.file_helper:
+                self.situation(verify=required)
+            if helper is self.file_helper:
+                return True
         if required:
-            raise ToolError("ucu-window is missing or can't protect file operations. Update UCU and restart the "
+            raise ToolError("ucu-window is missing or can't isolate windows. Update UCU and restart the "
                             "session. Use filesystem tools for folders and leave the user's screen alone.")
         return False
 
@@ -4974,14 +4991,12 @@ class Server:
                 if self.browser_of(key):
                     raise ToolError("Use the browser tool in your own tab. open-file is for native documents.")
                 # A late reply may still mean the window changed. Its old numbers are no longer safe.
-                for cached in list(self.views):
-                    if cached[0] == key:
-                        self.views.pop(cached, None)
+                self.forget_views(name)
                 reply = self.windows.ask({"openFile": name, "document": document, "deny": denied},
                                          OPEN_TIMEOUT + PARK_TIMEOUT) or {}
                 state = reply.get("state")
             else:
-                state = self.open_hidden(name, browser_note=not window)
+                state = self.open_hidden(name, browser_note=not window, window=window)
         refused = state == "denied"
         if key not in self.logged_apps or refused:
             self.logged_apps.add(key)
@@ -4995,7 +5010,7 @@ class Server:
             raise ToolError("Couldn't identify the target app. No steps were sent.")
         if document and state not in ("sent", "openedFile"):
             if state == "shared":
-                raise ToolError(f"{name} is already open outside this chat's private desktop. Its windows were left "
+                raise ToolError(f"{name} wasn't opened privately by this chat. Its windows were left "
                                 "alone. Use a headless project tool or share a file link. Don't retry through the UI.")
             if state == "unsupported":
                 raise ToolError(f"macOS can't open this document directly with {name}. Check the file and app. "
@@ -5028,7 +5043,7 @@ class Server:
             self.windows.note(SHARED_NOTE.format(" and ".join(sorted(set(others))), name))
         self.sessions.got(key, self.asker())
 
-    def open_hidden(self, name, browser_note=False, quiet=False, desktop=None):
+    def open_hidden(self, name, browser_note=False, quiet=False, desktop=None, window=None):
         """Open a closed app hidden, and return what became of it. `desktop` says its windows go to the agent's
         desktop next, as they do unless the caller is `quiet`: the desktop is then made before the app opens, since
         an app that shows a window in spite of the hidden launch shows it where it last had one."""
@@ -5037,11 +5052,15 @@ class Server:
             return "denied"
         self.windows.start()
         request = {"open": name, "deny": denied}
+        if quiet and window:
+            request["existingOnly"] = True
         if not quiet if desktop is None else desktop:
             request["desktopFirst"] = True
         reply = self.windows.ask(request, OPEN_TIMEOUT) or {}
         if reply.get("state") == "no desktop":
             raise ToolError("No private desktop is available. UCU didn't launch or reopen the app.")
+        if not quiet and reply.get("otherFullScreen") is True:
+            self.out_of_full_screen(name, window)
         if reply.get("state") in ("opened", "reopened") and not quiet:
             # A hidden app shows itself, wherever its windows are, whenever it comes forward, so ucu's apps live on the
             # agent's desktop, where showing shows the user nothing. Without one they stay hidden.
@@ -5071,6 +5090,7 @@ class Server:
             for name in names:
                 self.hidden_apps.pop(app_key(name), None)
                 self.parked_apps.discard(app_key(name))
+                self.forget_views(name)
 
     def put_hidden_app_on_desktop(self, app):
         """Only retry the requested app. Failure must never reveal it on the user's display."""
@@ -5085,12 +5105,14 @@ class Server:
             self.parked_apps.add(key)
         return bool(reply.get("moved"))
 
-    def move_to_desktop(self, app):
+    def move_to_desktop(self, app, window=None, *, full_only=False):
+        if not app.strip() or window is not None and (not isinstance(window, str) or not window.strip()):
+            raise ToolError(WRONG_WINDOW)
         workspace = self.browser_of(app_key(app))
         if workspace:  # it would take the user's windows away too
             return OWN_BROWSER.format(workspace.app, workspace.tool), True
         self.file_routing()
-        state = self.open_hidden(app, quiet=True, desktop=True)
+        state = self.open_hidden(app, quiet=True, desktop=True, window=window)
         if state == "denied":
             return DENIED.format(app), True
         if state == "viewer":
@@ -5099,21 +5121,35 @@ class Server:
             return f"{app} is the user's active app. Its windows stayed in place.", True
         if state not in ("running", "opened", "reopened"):
             return "Couldn't identify the target app. No windows were moved.", True
-        reply = self.windows.ask({"park": [app]}, PARK_TIMEOUT) or {}
+        request = {"park": [app]}
+        if window:
+            request["target"] = window
+        if full_only:
+            request["onlyFullScreen"] = True
+        reply = self.windows.ask(request, PARK_TIMEOUT + FULL_SCREEN_EXIT) or {}
         if reply.get("state") == "active":
             return f"{app} is the user's active app. Its windows stayed in place.", True
+        if reply.get("state") in ("ambiguous", "shared", "none"):
+            return WRONG_WINDOW, True
         if reply.get("state") != "parked":
             return "Couldn't verify the window on a private desktop. Check list_windows before retrying.", True
         with self.lock:
             self.hidden_apps[app_key(app)] = app
             self.parked_apps.add(app_key(app))
-        return f"{app} is on your private desktop.", False
+        self.forget_views(app)
+        target = f"The selected window of {app}" if window else app
+        return f"{target} is on your private desktop.", False
+
+    def forget_views(self, app):
+        for cached in list(self.views):
+            if cached[0] == app_key(app):
+                self.views.pop(cached, None)
 
     # --- look and act -----------------------------------------------------
     def window_id(self, app, title):
         windows = Engine.run("list-windows", "--app", app) or []  # the engine's data is the list itself
         named = title and not any(title.casefold() in str(window.get("title")).casefold() for window in windows)
-        if (not windows or named) and self.out_of_full_screen(app):
+        if (not windows or named) and self.out_of_full_screen(app, title):
             windows = Engine.run("list-windows", "--app", app) or []
         if not title:
             return windows[0]["id"] if windows else None
@@ -5124,20 +5160,28 @@ class Server:
             raise ToolError(f"{len(found)} windows match {quoted(title)}. {self.titles(windows)}")
         return found[0]["id"]
 
-    def out_of_full_screen(self, app):
+    def out_of_full_screen(self, app, title=None):
         """An app whose windows are all in full screen on a Space the user isn't looking at has none that AX lists, a
         picture shows, or a step reaches. ucu-window takes them out of full screen onto the agent's desktop, which
         doesn't move the user, and back into it when the user comes to the app. Return whether they moved."""
         self.windows.start()
         if not self.file_routing(required=False):
             return False
-        reply = self.windows.ask({"park": [app], "onlyFullScreen": True}, PARK_TIMEOUT + FULL_SCREEN_EXIT) or {}
-        if reply.get("state") in (None, "none"):
+        request = {"park": [app], "onlyFullScreen": True}
+        if title:
+            request["target"] = title
+        reply = self.windows.ask(request, PARK_TIMEOUT + FULL_SCREEN_EXIT) or {}
+        if reply.get("state") == "none":
             return False
+        if reply.get("state") in ("ambiguous", "shared"):
+            raise ToolError(WRONG_WINDOW)
         if reply.get("state") == "active":
             raise ToolError(f"{app} is the user's active app. Its windows stayed in place.")
+        if not reply.get("state"):
+            raise ToolError(WRONG_WINDOW)
         if reply.get("state") != "parked":
             raise ToolError(FULL_SCREEN_STUCK.format(app))
+        self.forget_views(app)
         with self.lock:
             self.hidden_apps[app_key(app)] = app
             self.parked_apps.add(app_key(app))
@@ -5227,7 +5271,10 @@ class Server:
         key = (app_key(app), title)
         window = self.window_id(app, title) if title else None
         seen = self.views.get(key)  # without it the agent hasn't read this window, so the result shows all of it
-        if seen and self.out_of_full_screen(app):  # the user took it back to full screen since: its places changed
+        if seen and self.out_of_full_screen(app, title):  # the user took it back to full screen since
+            seen = None
+            window = self.window_id(app, title) if title else None
+        if seen and window and seen.window != window:
             seen = None
         view = before = seen or self.read(app, window)
         workspace = self.browser_of(app_key(app))
@@ -5269,7 +5316,7 @@ class Server:
                 if front.state:
                     self.still_front(app)
                     ending = min(ending, index + 1)  # check for user input between foreground steps
-                elif step.get("do") != "wait" and self.at_work(app):
+                elif step.get("do") != "wait" and self.at_work(app, view.window, steps[index:max(index + 1, ending)]):
                     raise ToolError(f"The user is working in {app}. Leave their input alone and try again later.")
                 if ending > index:
                     view, index = self.run_steps(app, window, before, view, steps, index, ending)
@@ -5407,8 +5454,17 @@ class Server:
             return None if said.startswith("No change in ") else said
         return read, tell
 
-    def at_work(self, app):
-        reply = self.windows.ask({"atWork": app}, 5) or {}
+    def at_work(self, app, window=None, steps=None):
+        request = {"atWork": app}
+        if steps:
+            match = re.fullmatch(r"w-([1-9]\d*)", str(window))
+            if not match:
+                raise ToolError(WRONG_WINDOW)
+            request["backgroundWindow"] = int(match.group(1))
+            request["appWide"] = any(s.get("do") in ("press", "menu") for s in steps if isinstance(s, dict))
+        reply = self.windows.ask(request, 5) or {}
+        if reply.get("wrongWindow"):
+            raise ToolError(WRONG_WINDOW)
         if reply.get("interrupted"):
             raise ToolError(f"{app} recently took focus while the user was working. Wait for a pause before continuing.")
         active = reply.get("atWork")

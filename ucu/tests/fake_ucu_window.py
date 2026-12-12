@@ -191,7 +191,7 @@ def answer(command):
                 state = "shared"
             elif name.startswith("Unconfirmed"):
                 state = "unconfirmed"
-            elif name in parked:
+            elif name in parked and name in opened:
                 state = "sent"
             elif name.startswith("Closed") and name not in opened:
                 opened.add(name)
@@ -199,6 +199,8 @@ def answer(command):
                 state = "openedFile"
             else:
                 state = "shared"
+        elif command.get("existingOnly"):
+            state = "unknown" if name.startswith("Closed") and name not in opened else "running"
         elif (command.get("desktopFirst") and name.startswith(("Closed", "Empty")) and name not in opened
               and os.path.exists(os.path.join(os.environ["HOME"], "no-desktop"))):
             state = "no desktop"
@@ -210,24 +212,32 @@ def answer(command):
             state = "reopened"
         else:
             state = "running"
-        send({"id": command["id"], "state": state, "active": name in ("Safari", "Google Chrome")})
+        send({"id": command["id"], "state": state, "active": name in ("Safari", "Google Chrome"),
+              "otherFullScreen": name == "Listed Remote" and name not in parked})
     elif os.path.exists(os.path.join(os.environ["HOME"], "no-input-state")) and ("quiet" in command or "atWork" in command):
         send({"id": command["id"]})
     elif "show" in command and "id" in command:
         send({"id": command["id"]})
     elif "park" in command and "id" in command and command.get("onlyFullScreen"):
-        full = [name for name in command["park"] if name.startswith("Full")]
+        full = [name for name in command["park"] if name.startswith("Full") or name == "Listed Remote" and name not in parked]
         if not full:
             send({"id": command["id"], "state": "none"})
         elif any("Stuck" in name for name in full):
             send({"id": command["id"], "state": "no desktop"})
+        elif "Listed Remote" in full and command.get("target") != "One":
+            send({"id": command["id"], "state": "ambiguous"})
+        elif "Full Changing" in full:
+            send({"id": command["id"], "state": "unconfirmed"})
         else:
             for name in full:
                 open(os.path.join(os.environ["HOME"], f"full-left-{name}"), "w").close()
+            parked.update(full)
             send({"id": command["id"], "state": "parked", "moved": True})
     elif "park" in command and "id" in command:
         if "Active App" in command["park"]:
             return send({"id": command["id"], "state": "active"})
+        if "Foreign Window" in command["park"]:
+            return send({"id": command["id"], "state": "shared"})
         stuck = any("Stuck" in name for name in command["park"])
         fresh = not set(command["park"]) <= parked
         parked.update(command["park"])
@@ -240,6 +250,7 @@ def answer(command):
         if "detail" not in command:  # the line and the windows elsewhere go with a list only
             known = {key: value for key, value in known.items() if key not in ("line", "elsewhere")}
         send({"id": command["id"], "fileRouting": not os.path.exists(os.path.join(os.environ["HOME"], "old-files")),
+              "isolation": not os.path.exists(os.path.join(os.environ["HOME"], "old-windows")),
               **known})
     elif "gesture" in command:
         send({"id": command["id"], "sent": command["window"] == 1 and command["gesture"] != "Lost Window"})
@@ -338,6 +349,9 @@ def answer(command):
     elif "quiet" in command:
         send({"id": command["id"], "quiet": not os.path.exists(os.path.join(os.environ["HOME"], "user-typing"))})
     elif "atWork" in command:
+        if "backgroundWindow" in command and (command["atWork"] == "Foreign Window"
+                or command["atWork"] == "Shared App" and command.get("appWide")):
+            return send({"id": command["id"], "wrongWindow": True})
         send({"id": command["id"], "atWork": command["atWork"].startswith("Typing"),
               "interrupted": command["atWork"] == "Distracting App"})
     elif "desktop" in command:

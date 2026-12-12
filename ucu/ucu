@@ -781,6 +781,8 @@ def focus_report(hours=24):
                  if (match := re.search(r" was in front for the agent's steps for (\d+\.\d+) s:", line))]
     shows = sum(line.endswith(" came to the user at the agent's request") for line in recent)
     back = sum(line.endswith(": put back") for line in came)
+    hidden = sum(": hid the private app," in line for line in came)
+    left = len(came) - back - hidden
 
     def times(count):
         return "once" if count == 1 else f"{count} times"
@@ -794,11 +796,13 @@ def focus_report(hours=24):
         events.append(f"apps came forward {times(len(came))} during agent work")
         if back:
             events.append(f"ucu asked to restore focus {times(back)}")
-        if back < len(came):
-            events.append(f"apps left in front {times(len(came) - back)}")
+        if hidden:
+            events.append(f"private apps hidden {times(hidden)}")
+        if left:
+            events.append(f"apps left in front {times(left)}")
     if not events:
         return "✓", "no foreground activity logged in the last day"
-    return ("!" if back < len(came) else "✓"), "in the last day, " + ", ".join(events)
+    return ("!" if left else "✓"), "in the last day, " + ", ".join(events)
 
 
 def stats(client):

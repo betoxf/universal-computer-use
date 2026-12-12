@@ -245,6 +245,8 @@ class WatchTest(unittest.TestCase):
             self.assertEqual(proxy.commands(key), [])
         proxy.call("move_to_desktop", app="Taken Editor")
         self.assertIn("left alone", proxy.text(proxy.act(step, app="Taken Editor")))
+        proxy.call("move_to_desktop", app="Running Editor")
+        self.assertIn("left alone", proxy.text(proxy.act(step, app="Running Editor")))
 
     def test_old_helper_cannot_reopen_a_folder_or_start_an_app_for_a_document(self):
         proxy = WatchingProxy(self)
@@ -629,12 +631,61 @@ class WatchTest(unittest.TestCase):
         proxy = WatchingProxy(self)
         said = proxy.text(proxy.look("Full Stuck"))
         self.assertIn("in full screen on a Space the user isn't looking at", said)
-        self.assertIn("focus_window with activate: true", said)
+        self.assertNotIn("activate: true", said)
+        self.assertIn("Don't switch Spaces", said)
 
     def test_looks_for_a_named_window_in_full_screen_elsewhere(self):
         proxy = WatchingProxy(self)
         reply = proxy.look("Full Named", window="Full Named")
         self.assertIn("in full screen on a Space the user isn't looking at", proxy.notes(reply)[0])
+        self.assertEqual(proxy.commands("park")[0]["target"], "Full Named")
+
+    def test_a_listed_off_space_window_is_isolated_by_title_before_the_snapshot(self):
+        proxy = WatchingProxy(self)
+        self.assertTrue(proxy.look("Listed Remote")["result"]["isError"])
+        reply = proxy.look("Listed Remote", window="One")
+        self.assertFalse(reply["result"]["isError"], proxy.text(reply))
+        self.assertTrue(proxy.commands("park")[-1]["onlyFullScreen"])
+        self.assertEqual(proxy.commands("park")[-1]["target"], "One")
+        self.assertEqual(proxy.commands("borrow") + proxy.commands("allow") + proxy.commands("args"), [])
+
+    def test_exit_full_screen_is_private_and_never_falls_back_to_the_focus_command(self):
+        proxy = WatchingProxy(self)
+        for app in ("Full Changing", "Full Stuck", "Full Remote"):
+            reply = proxy.call("focus_window", app=app, title="Desktop", unfullscreen=True)
+            self.assertEqual(reply["result"]["isError"], app != "Full Remote", proxy.text(reply))
+        self.assertTrue(all(c.get("onlyFullScreen") and c["target"] == "Desktop" for c in proxy.commands("park")))
+        self.assertEqual(proxy.commands("borrow") + proxy.commands("allow") + proxy.commands("args"), [])
+
+    def test_showing_an_isolated_window_respects_an_explicit_request_to_stay_windowed(self):
+        proxy = WatchingProxy(self)
+        reply = proxy.call("focus_window", app="Full Remote", title="Desktop", unfullscreen=True,
+                           activate=True, user_requested=True)
+        self.assertFalse(reply["result"]["isError"], proxy.text(reply))
+        self.assertTrue(proxy.commands("allow")[0]["windowed"])
+        self.assertIn("--unfullscreen", proxy.commands("args")[0]["args"])
+
+    def test_isolation_leaves_other_windows_and_other_chats_alone(self):
+        proxy = WatchingProxy(self)
+        for app, window in (("Shared App", "  "), ("Foreign Window", "One"), ("Closed App", "One"),
+                            ("Active App", "One")):
+            self.assertTrue(proxy.call("move_to_desktop", app=app, window=window)["result"]["isError"])
+        reply = proxy.call("move_to_desktop", app="Shared App", window="One")
+        self.assertFalse(reply["result"]["isError"], proxy.text(reply))
+        self.assertTrue(all(c.get("existingOnly") for c in proxy.commands("open")))
+        self.assertTrue(all(c["target"] == "One" for c in proxy.commands("park")))
+        for app, step in (("Foreign Window", {"do": "click", "on": 1}), ("Shared App", {"do": "press", "keys": "cmd+n"})):
+            reply = proxy.act(step, app=app)
+            self.assertIn("Leave other windows alone", proxy.text(reply))
+        self.assertEqual(proxy.commands("args") + proxy.batched() + proxy.commands("borrow"), [])
+        self.assertEqual(len(proxy.commands("backgroundWindow")), 2)
+
+    def test_an_old_helper_never_gets_a_request_to_park_the_entire_app_by_mistake(self):
+        proxy = WatchingProxy(self)
+        (Path(proxy.home.name) / "old-windows").touch()
+        reply = proxy.call("move_to_desktop", app="Shared App", window="One")
+        self.assertIn("Update UCU", proxy.text(reply))
+        self.assertEqual(proxy.commands("open") + proxy.commands("park"), [])
 
     def test_moves_a_window_the_user_put_back_in_full_screen_before_acting_on_it(self):
         proxy = WatchingProxy(self)
@@ -678,6 +729,17 @@ class WatchTest(unittest.TestCase):
         proxy.call("list_windows", app="Calculator")
         self.assertLess(time.monotonic() - started, 0.9)  # each question would have waited a second
         self.assertEqual(len(proxy.commands("situation")), 1)
+
+    def test_required_isolation_checks_can_recover_after_a_slow_helper_start(self):
+        proxy = WatchingProxy(self)
+        delay = Path(proxy.home.name) / "old-helper"
+        delay.touch()
+        proxy.look("Calculator")
+        self.assertEqual(proxy.commands("open"), [])
+        delay.unlink()
+        reply = proxy.call("move_to_desktop", app="Calculator", window="One")
+        self.assertFalse(reply["result"]["isError"], proxy.text(reply))
+        self.assertEqual(proxy.commands("park")[0]["target"], "One")
 
     def test_lists_windows_with_where_the_user_is_and_what_is_on_other_spaces(self):
         proxy = WatchingProxy(self)

@@ -16,7 +16,7 @@
 | Capability | What it gives you |
 | --- | --- |
 | Works in the background | Agents click, type and read other apps without moving your pointer or taking focus. |
-| Stays out of your way | A closed app opens on a private desktop you never see, and apps agents drive can't take your focus. |
+| Stays out of your way | UCU opens apps on a private desktop and tries to restore focus if one comes forward. |
 | Has its own desktop | Apps that need clicks by position run on a private desktop you never see. |
 | Clicks anything | A click by position presses the element at that point, or sends raw input to the window, even a canvas with no accessibility tree. It goes to the window the agent read, also under another window of the same app. |
 | Shares your browsers | The `safari` and `chrome` tools work in the agent's own window, so you keep your tabs and your keyboard. |
@@ -178,21 +178,22 @@ The first use of each app by a chat, and every refusal, goes to `~/Library/Logs/
   lines. `find` shows only the lines with a text, under what they are inside of, and `full` the whole tree.
 - `act {app, window?, steps, front?, user_requested?}` runs steps in order and stops at the first failure. Use
   [`open-file`](#open-a-local-document) alone to send a document directly to its app.
-- An app in full screen on a Space you aren't looking at can't be read there: macOS draws nothing on that Space, and
-  its window is missing from the app's own list. `look` and `act` take it out of full screen onto the agent's desktop,
-  which leaves you where you are, and work on it there. It goes back to full screen when you come to the app, which
-  takes you to it, or when you ask the agent to bring it to you with `focus_window`. When the chat ends
-  first, it comes back to your desktop as an ordinary window, so that nothing moves you.
+- For a full-screen window on another Space, use `look` with its title. If UCU can verify the window and the
+  Space, it exits full screen there and moves just that window to the private desktop. UCU checks the new
+  window before sending input. It leaves the active app and any full-screen Space in view alone. If you take
+  the window back, it can return to full screen. If the chat ends first, it returns as a regular window.
 - `list_windows {app?}`: the windows of an app, or of every app, and which is the main window. It begins with a line
   about you (see "What an agent is told about you"), and says of each window whether it is on your screen
   (`user-screen`), on an agent's desktop (`private-desktop`) or on no screen (`off-screen`). Windows on a Space you
   aren't looking at, such as an app in full screen, follow the list as `other-space`: the app's own list leaves those
   out.
-- `focus_window {app, title, unfullscreen?, activate?, user_requested?, ask?}` makes a window the main window.
+- `focus_window {app, title, unfullscreen?, activate?, user_requested?, ask?}` can make a private window main.
+  Without activation, `unfullscreen: true` uses the same private route as `look`.
   To bring it forward, pair `activate: true` with `user_requested: true` when you explicitly ask to see it, or
   with `ask` describing a step you need to take. The instructions appear on the window.
-- `move_to_desktop {app}` moves an app's windows to the agent's private desktop. It leaves the active app and
-  the system file browser on your screen.
+- `move_to_desktop {app, window?}` moves an inactive app to the agent's desktop. To isolate one window, pass
+  a unique part of its title as `window`. UCU leaves its siblings in place. Keep using that title with `look`
+  and `act`. Use numbered controls when app-wide shortcuts could affect another window.
 - `safari {op, ...}` and `chrome {op, ...}`: work in Safari and Google Chrome in the agent's own tabs.
 - `ask_user {title, detail?, kind?, browser?, app?, window?, domain?, touch_id?, remember_key?}`: drops a non-activating
   black pill out of the MacBook notch so you can approve sensitive clicks (like "Continue with Google" or creating an API
@@ -218,9 +219,10 @@ native app, pass its absolute path as the only step in `act`. Omit `window` and 
 
 The app must handle that file type on this Mac. UCU accepts local, regular documents and rejects executables,
 aliases and symbolic links. It starts a closed app hidden on a private desktop or sends the document to an app
-already there. A successful call confirms dispatch. Use `look` to check that the document loaded.
+this chat opened and still controls there. Moving an existing window doesn't grant that access. Use `look`
+to check that the document loaded.
 
-If the app is open outside this chat's private desktop, UCU leaves it alone. Use a headless tool or share a file
+If the app was already open, UCU leaves it alone. Use a headless tool or share a file
 link. Never retry through a file picker, Go to Folder or a foreground shortcut. Use `act` on the system file
 browser with `user_requested: true` only when the user explicitly asks to work in that interface.
 
@@ -310,21 +312,14 @@ UCU runs shortcuts such as Command-N through the app's menu, even on a hidden ap
 If the window helper is missing or outdated, `look` can still read an existing window. Update UCU and restart
 the session before using `act` or `move_to_desktop`.
 
-Apps still come forward by themselves, such as Chrome when it opens a window or an extension's popup. UCU puts your app
-back, a tenth or two of a second later when the app came forward as it opened, and tells the agent: for an app it
-opened, whenever that happens while the chat runs; for an app you use too, while the chat works on it and for 10
-seconds after. When the agent's own step is what brings it forward, such as making its Chrome window, that always
-happens, unless you clicked a window of that app just then. Otherwise UCU leaves the app in front if you clicked,
-pressed a modifier key, or hold Return just before, or if your app is no longer in sight, because you may have switched
-apps or Spaces yourself. Typing in your app doesn't count, since that is when a stolen focus hurts most. An app UCU
-itself is opening is held back whatever you are doing, unless you click its Dock icon. Any other new app that starts
-during a call is held back too, unless you did anything since just before it started.
+Some apps bring themselves forward. UCU watches native actions and the following 10 seconds. It continues
+to guard private apps between turns while the chat keeps them open. A click on the app's Dock icon or its
+preview at the notch brings it to you. A click elsewhere or a modifier key alone doesn't release a private app.
 
-An app whose windows the agent keeps on its private desktop is put back whenever it comes forward by itself with none
-of them in your sight, and not only for those 10 seconds: in front, it would have your keyboard in a window you can't
-see. A click or a modifier key just before still counts as you coming to it, and its windows come back to your screen.
-When the app it came forward over can't have the front back, because it has quit or the agent is moving it to its
-desktop, the front goes to the app whose window you see on top.
+If an agent's action brings an app forward, UCU asks macOS to restore focus. When your previous window briefly
+disappears, UCU checks again before looking for another visible window on your desktop. It stops if you choose
+a window yourself. If no suitable window is visible, UCU can hide a private app. macOS may decline a focus
+request. UCU pauses further input to an app that just interrupted you while you work.
 
 Safari and Chrome are yours while an agent works in them, because it works in tabs or a window of its own. When no step of the
 agent's is bringing the browser forward, you are the one coming to it, so UCU leaves you there however you came: by a
