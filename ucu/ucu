@@ -5,7 +5,7 @@
   ucu uninstall                 remove them
   ucu update [--auto]           bring this clone up to date and rebuild what changed
   ucu doctor                    check that everything is in place and that the server starts
-  ucu stats                     show local tool counts and timings
+  ucu stats [--client codex]    show local tool counts and timings
   ucu deny APP                  stop agents using an app
   ucu allow APP                 let agents use an app again
   ucu denied                    list the denied apps
@@ -54,6 +54,7 @@ CODEX_HOME = Path(os.environ.get("CODEX_HOME") or HOME / ".codex").expanduser().
 CODEX_CONFIG = CODEX_HOME / "config.toml"
 CODEX_HOOKS = CODEX_HOME / "hooks.json"
 CLIENTS = ("claude", "codex", "opencode")
+JSON_CLIENTS = {"claude": (CLAUDE_CONFIG, "mcpServers"), "opencode": (OPENCODE_CONFIG, "mcp")}
 UPDATES_OFF = HOME / "Library/Application Support/ucu/no-auto-update"
 UPDATE_LOCK = HOME / "Library/Application Support/ucu/update.lock"
 UPDATE_CHECKED = HOME / "Library/Application Support/ucu/update-checked"
@@ -113,11 +114,17 @@ def claude(*args):
     return subprocess.run([binary, *args], capture_output=True, text=True, timeout=120, cwd=str(HOME))
 
 
-def mcp_servers():
+def json_servers(client):
+    path, key = JSON_CLIENTS[client]
     try:
-        return json.loads(CLAUDE_CONFIG.read_text()).get("mcpServers", {})
-    except (OSError, ValueError):
-        return {}
+        original = file_bytes(path)
+        data = json.loads(original) if original is not None else {}
+        servers = data.setdefault(key, {})
+        if not isinstance(servers, dict) or not isinstance(servers.get(SERVER, {}), dict):
+            raise ValueError
+        return original, data, servers
+    except (OSError, ValueError, AttributeError):
+        fail(f"could not read {path}; left it unchanged")
 
 
 def definition(python):
@@ -184,7 +191,7 @@ def handshake(server, timeout=20, client="ucu"):
     return "missing " + ", ".join(sorted(missing)) if missing else None
 
 
-def write_file(path, content):
+def write_file(path, content, original=None):
     target = path.resolve()  # keep a symlinked config file a symlink
     target.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as temporary:
@@ -192,21 +199,33 @@ def write_file(path, content):
     try:
         if target.exists():
             shutil.copymode(target, temporary.name)
+        if original is not None and file_bytes(target) != original:
+            fail(f"{path} changed during setup; retry")
         os.replace(temporary.name, target)
     finally:
         Path(temporary.name).unlink(missing_ok=True)
 
 
-def write_json(path, data):
-    write_file(path, (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode())
+def write_json(path, data, original=None):
+    write_file(path, (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode(), original)
 
 
 # --- ~/.claude/settings.json hook ---------------------------------------------
 def read_settings():
     try:
-        return json.loads(SETTINGS.read_text())
+        settings = json.loads(SETTINGS.read_text())
+        groups = settings.get("hooks", {}).get("Stop", [])
+        if not isinstance(groups, list):
+            raise ValueError
+        for group in groups:
+            hooks = group.get("hooks", [])
+            if not isinstance(hooks, list) or not all(isinstance(h.get("command", ""), str) for h in hooks):
+                raise ValueError
+        return settings
     except FileNotFoundError:
         return {}
+    except (OSError, ValueError, AttributeError, TypeError):
+        fail(f"could not read {SETTINGS}; left it unchanged")
 
 
 def is_ucu_hook(group):
@@ -318,12 +337,7 @@ def codex_changes(python):
         config = stage / "config.toml"
         config.write_bytes(original or b"")
         current = codex_entry(stage)
-        if current:
-            args = current.get("args") or []
-            if len(args) != 2 or args[0] != "-I" or Path(args[1]).name != PROXY.name:
-                fail(f"the server named {SERVER} in {CODEX_CONFIG} isn't a UCU installation; left it unchanged")
-            if python and not current.get("enabled", True):
-                fail(f"UCU is disabled in {CODEX_CONFIG}; enable it in Codex before installing")
+        check_registration(current, CODEX_CONFIG, python)
         value = None
         if python:
             value = {"command": python, "args": ["-I", str(PROXY)],
@@ -356,29 +370,37 @@ def set_codex(changes, folder):
             shutil.copy2(path, folder / ("codex-" + path.name))
     for path, (original, updated) in changes.items():
         if updated != original:
-            write_file(path, updated)
+            write_file(path, updated, original)
 
 
-# --- opencode -----------------------------------------------------------------
-def set_opencode(python, folder=None):
-    """Register ucu in opencode, if it is set up; with python=None, remove it."""
-    if not OPENCODE_CONFIG.exists():
+# --- Claude Code and opencode -------------------------------------------------
+def set_json_server(client, python, folder):
+    """Keep existing server options local, including environment values that must stay off the command line."""
+    path, key = JSON_CLIENTS[client]
+    original, config, servers = json_servers(client)
+    current = servers.get(SERVER)
+    check_registration(normalize_entry(client, current), path, python)
+    if not python and current is None:
         return
-    try:
-        config = json.loads(OPENCODE_CONFIG.read_text())
-    except (OSError, ValueError):
-        fail(f"could not read {OPENCODE_CONFIG}; left it unchanged")
-    if folder:
-        shutil.copy2(OPENCODE_CONFIG, folder / OPENCODE_CONFIG.name)
-    servers = config.setdefault("mcp", {})
-    if python:
-        servers[SERVER] = {"type": "local", "command": [python, "-I", str(PROXY)], "enabled": True}
+    if client == "claude" and current is None:
+        result = claude("mcp", "add-json", SERVER, json.dumps(definition(python)), "-s", "user")
+        if result.returncode or not same_proxy(client_entry(client)):
+            fail(f"could not register {SERVER} in {path}")
     else:
-        servers.pop(SERVER, None)
-    if not servers:
-        config.pop("mcp")
-    write_json(OPENCODE_CONFIG, config)
-    say("✓", f"{'registered' if python else 'removed'} {SERVER} in {OPENCODE_CONFIG}")
+        if client == "opencode" and original is not None:
+            shutil.copy2(path, folder / path.name)
+        if not python:
+            del servers[SERVER]
+            if not servers:
+                del config[key]
+        elif client == "claude":
+            servers[SERVER] = {**current, "command": python, "args": ["-I", str(PROXY)]}
+        else:
+            options = current or {"type": "local", "enabled": True}
+            servers[SERVER] = {**options, "command": [python, "-I", str(PROXY)]}
+        if servers.get(SERVER) != current:
+            write_json(path, config, original)
+    say("✓", f"{'registered' if python else 'removed'} {SERVER} in {path}")
 
 
 # --- Chrome extension ---------------------------------------------------------
@@ -434,7 +456,8 @@ def backup(clients):
     folder.mkdir(mode=0o700, parents=True)
     if "claude" not in clients:
         return folder
-    servers = {name: entry for name, entry in mcp_servers().items() if name == SERVER}
+    entry = client_entry("claude")
+    servers = {SERVER: entry} if entry is not None else {}
     (folder / "mcp-servers.json").write_text(json.dumps(servers, indent=2) + "\n")
     if SETTINGS.exists():
         shutil.copy2(SETTINGS, folder / "settings.json")
@@ -507,25 +530,44 @@ def build_island_helper():
         say("!", f"could not build ucu-island: {(result.stderr or result.stdout).strip()[-300:]}")
 
 
+def normalize_entry(client, entry):
+    if client == "opencode" and entry is not None:
+        command = entry.get("command")
+        if entry.get("type") != "local" or not isinstance(command, list) or not command:
+            return {}
+        return {**entry, "command": command[0], "args": command[1:], "env": entry.get("environment", {})}
+    if client == "claude" and entry is not None and entry.get("type", "stdio") != "stdio":
+        return {}
+    return entry
+
+
 def client_entry(client):
     if client == "codex":
         return codex_entry()
-    if client == "claude":
-        return mcp_servers().get(SERVER)
-    try:
-        entry = json.loads(OPENCODE_CONFIG.read_text()).get("mcp", {}).get(SERVER)
-        if entry and entry.get("command"):
-            return {**entry, "command": entry["command"][0], "args": entry["command"][1:]}
-    except FileNotFoundError:
-        return None
-    except (OSError, ValueError, AttributeError, TypeError):
-        fail(f"could not read {OPENCODE_CONFIG}")
+    _, _, servers = json_servers(client)
+    return normalize_entry(client, servers.get(SERVER))
+
+
+def proxy_path(entry):
+    args = (entry or {}).get("args")
+    if (entry and isinstance(entry.get("command"), str) and entry["command"] and isinstance(args, list)
+            and len(args) == 2 and args[0] == "-I" and isinstance(args[1], str) and Path(args[1]).name == PROXY.name):
+        return Path(args[1])
+    return None
+
+
+def check_registration(entry, path, python):
+    if entry is None:
+        return
+    if not proxy_path(entry):
+        fail(f"the server named {SERVER} in {path} isn't a UCU installation; left it unchanged")
+    if python and not entry.get("enabled", True):
+        fail(f"UCU is disabled in {path}; enable it before installing")
 
 
 def same_proxy(entry):
-    args = (entry or {}).get("args") or []
-    return bool(entry and entry.get("command") and len(args) == 2 and args[0] == "-I"
-                and isinstance(args[1], str) and Path(args[1]).resolve() == PROXY)
+    path = proxy_path(entry)
+    return path is not None and path.resolve() == PROXY
 
 
 def selected_clients(args):
@@ -539,10 +581,10 @@ def selected_clients(args):
         if (args.all or "claude" not in clients) and tool("codex"):
             clients.add("codex")
     else:
-        clients = {"claude"} if SERVER in mcp_servers() else set()
+        clients = {"claude"} if client_entry("claude") is not None else set()
         if CODEX_CONFIG.exists() and b"ucu" in CODEX_CONFIG.read_bytes() and codex_entry():
             clients.add("codex")
-        if client_entry("opencode"):
+        if client_entry("opencode") is not None:
             clients.add("opencode")
     if not clients and not (args.command == "uninstall" and args.all):
         fail("no UCU clients found. Choose ./ucu install --client codex, --client claude or --client opencode")
@@ -561,9 +603,12 @@ def install(python, clients):
         if client == "opencode":
             if not OPENCODE_CONFIG.exists():
                 fail(f"set up opencode first ({OPENCODE_CONFIG})")
-            client_entry("opencode")
         elif not tool(client):
             fail(f"the {client} CLI was not found; install it first")
+        if client in JSON_CLIENTS:
+            check_registration(client_entry(client), JSON_CLIENTS[client][0], python)
+        if client == "claude":
+            read_settings()
     changes = codex_changes(python) if "codex" in clients else None
     failure = handshake(definition(python), client="codex-mcp-client" if "codex" in clients else "ucu")
     if failure:
@@ -584,15 +629,11 @@ def install(python, clients):
         say("!", "Review UCU's Stop, SubagentStop and Interrupt hooks in Codex with /hooks. "
                  "Until trusted, UCU uses idle cleanup.")
     if "claude" in clients:
-        claude("mcp", "remove", SERVER, "-s", "user")  # absent is fine
-        result = claude("mcp", "add-json", SERVER, json.dumps(definition(python)), "-s", "user")
-        if result.returncode != 0 or SERVER not in mcp_servers():
-            fail(f"could not register {SERVER}: {(result.stderr or result.stdout).strip()[:300]}")
-        say("✓", f"registered {SERVER} in {CLAUDE_CONFIG}")
+        set_json_server("claude", python, folder)
         set_stop_hook(True)
         say("✓", f"set ucu's Stop hook in {SETTINGS}")
     if "opencode" in clients:
-        set_opencode(python, folder)
+        set_json_server("opencode", python, folder)
     set_chrome_host(python)
     print(f'Done. New sessions get `{SERVER}`; open ones need a restart. Run `./ucu deny "App Name"` to block an app.')
     return 0
@@ -600,16 +641,20 @@ def install(python, clients):
 
 # --- uninstall ----------------------------------------------------------------
 def uninstall(clients, scoped):
+    for client in clients.intersection(JSON_CLIENTS):
+        check_registration(client_entry(client), JSON_CLIENTS[client][0], None)
+    if "claude" in clients:
+        read_settings()
     folder = backup(clients)
     if "codex" in clients:
         set_codex(codex_changes(None), folder)
         say("✓", f"removed {SERVER} from Codex")
     if "claude" in clients:
-        if SERVER in mcp_servers() and claude("mcp", "remove", SERVER, "-s", "user").returncode:
+        if client_entry("claude") and claude("mcp", "remove", SERVER, "-s", "user").returncode:
             fail("could not remove ucu from Claude Code")
         set_stop_hook(False)
     if "opencode" in clients:
-        set_opencode(None, folder)
+        set_json_server("opencode", None, folder)
     if scoped:
         say("✓", "kept the shared engine, helpers, Chrome host, policy and vault")
         return 0
@@ -744,31 +789,26 @@ def focus_report(hours=24):
     return "✓", message
 
 
-def stats():
+def stats(client):
     """Aggregate UCU tool results without reading any call arguments."""
     try:
-        with proxy.STATS.open() as handle:
-            fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
-            counts = proxy.today_stats(handle)["tools"]
-    except FileNotFoundError:
-        counts = {}
+        data = proxy.today_stats()
     except OSError:
         fail("could not read the local counters; retry later")
+    counts = data["tools"]
+    if client:
+        print(f"UCU calls from {client}")
+        counts = data.get("clients", {}).get(client, {})
     if counts:
         print("Today            Calls    Success   Mean ms   Retries")
-        for name in sorted(proxy.LOCAL_TOOLS):
-            row = counts.get(name)
-            if not isinstance(row, dict) or not all(isinstance(row.get(k), int) and row[k] >= 0
-                                                    for k in ("calls", "errors", "ms", "retries")):
-                continue
+        for name, row in sorted(counts.items()):
             calls = row["calls"]
-            if calls:
-                print(f"{name:16} {calls:5} {1 - row['errors'] / calls:9.1%} {row['ms'] / calls:9.0f} {row['retries']:9}")
+            print(f"{name:16} {calls:5} {1 - row['errors'] / calls:9.1%} {row['ms'] / calls:9.0f} {row['retries']:9}")
     else:
         print("No UCU calls recorded today.")
     focus = focus_report()
     if focus:
-        say(*focus)
+        say(focus[0], ("Across all clients, " if client else "") + focus[1])
     return 0
 
 
@@ -787,7 +827,9 @@ def doctor(clients):
         if not entry:
             continue
         here = same_proxy(entry)
-        check(here, f"{client} uses this checkout", f"{hint} or ./ucu install --all to align the clients")
+        location = proxy_path(entry)
+        found = f"found {location}. " if location else ""
+        check(here, f"{client} uses this checkout", f"{found}{hint} or ./ucu install --all to align the clients")
         if here and entry.get("enabled", True):
             failure = handshake(entry, client="codex-mcp-client" if client == "codex" else client)
             check(failure is None, f"{client}'s server answers initialize and lists its tools", failure)
@@ -929,7 +971,8 @@ def main():
                                help="what each chat's server runs: at most every 10 minutes, logged, one at a time")
     update_parser.add_argument("--since", help=argparse.SUPPRESS)  # the updated copy finishing an update
     doctor_parser = commands.add_parser("doctor", help="check the installation")
-    commands.add_parser("stats", help="show today's local tool counts, success rates, timing and retries")
+    stats_parser = commands.add_parser("stats", help="show today's local tool counts, success rates, timing and retries")
+    stats_parser.add_argument("--client", choices=proxy.STATS_CLIENTS, help="show calls from this client only")
     for command in (install_parser, doctor_parser, uninstall_parser, update_parser):
         group = command.add_mutually_exclusive_group()
         group.add_argument("--client", choices=CLIENTS, help="select one client (the engine and helpers are shared)")
@@ -977,7 +1020,7 @@ def main():
     if args.command == "permissions":
         return permissions(args.json)
     if args.command == "stats":
-        return stats()
+        return stats(args.client)
     if args.command == "vault":
         return vault_cli(args)
     if args.command == "island":

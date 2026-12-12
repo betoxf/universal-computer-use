@@ -1259,6 +1259,7 @@ struct AgentIdentity {
     let harnessId: String
     let agent: String
     let color: NSColor
+    var taskTitle: String?
 
     static func from(_ req: [String: Any]) -> AgentIdentity {
         let who = (req["who"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1289,7 +1290,8 @@ struct AgentIdentity {
             harness: hname,
             harnessId: hid,
             agent: rawAgent.isEmpty || rawAgent == "?" ? "session" : rawAgent,
-            color: colorFromHex(req["color"] as? String)
+            color: colorFromHex(req["color"] as? String),
+            taskTitle: req["op"] as? String == "agent_state" ? req["task_title"] as? String : nil
         )
     }
 }
@@ -3276,6 +3278,7 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
         // line that says what the agent does, its picture and its cursor are changed in place.
         let pictured = previewImages[agent.sessionId] != nil
         let scene = "hover:\(agent.sessionId) \(agent.identity.harnessId) \(agent.identity.agent) \(agent.app) "
+            + "\(agent.identity.taskTitle ?? "") "
             + "picture=\(pictured) cursor=\(agent.cursorNorm != nil && !agent.unpictured) "
             + (pictured ? "" : "\(agent.windowTitle) \(agent.note) \(previewMisses[agent.sessionId]?.rawValue ?? "-") ")
             + activeAgents.map { "\($0.sessionId) \($0.identity.color)" }.joined(separator: ",")
@@ -3327,7 +3330,7 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
         let topH = max(geo.notchHeight, 34)
         let innerW: CGFloat = max(geo.notchWidth + 216, 402)  // symmetrical wings flanking notch (~108pt each side)
         let previewH: CGFloat = 248                           // crisp, readable ~1.50:1 proportional window preview
-        let footerH: CGFloat = 34
+        let footerH: CGFloat = selected.identity.taskTitle == nil ? 34 : 54
         let totalH = topH + previewH + footerH + 16
         let totalW = innerW + ear * 2
         let topBandY = totalH - topH
@@ -3453,7 +3456,13 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
 
         host.addSubview(previewBox)
 
-        // Single crisp centered-card footer: [● dot] agent · what it's doing
+        // The task gets its own line so a long title can't push the agent or its action off the card.
+        if let title = selected.identity.taskTitle {
+            let label = makeLabel(title, size: 12.5, weight: .semibold, color: .white)
+            label.lineBreakMode = .byTruncatingTail
+            label.frame = NSRect(x: bodyLeft + 2, y: 31, width: bodyW - 4, height: 18)
+            host.addSubview(label)
+        }
         let footMidY: CGFloat = 20
         let dot = NSView(frame: NSRect(x: bodyLeft + 2, y: footMidY - 3.5, width: 7, height: 7))
         dot.wantsLayer = true
@@ -5533,9 +5542,19 @@ func selfTest() -> Never {
     check("the preview keeps the view its picture is shown in", controller.hoverKeepsPicture,
           controller.hoverKeepsPicture ? "kept" : "dropped")
 
-    agent(controller, "two", "step 0")
-    check("another agent joining draws it anew once", controller.hoverDraws == drawn + 1,
+    let withTitle = AgentIdentity.from(["op": "agent_state", "harness": "Claude Code", "agent": "one",
+                                        "task_title": "Check the status"])
+    controller.updateAgent(sessionId: "one", pid: nil, identity: withTitle, active: true, app: nil,
+                           windowTitle: nil, cgWindowId: nil, action: nil, cursorNorm: nil)
+    check("the preview redraws when the task gets a title",
+          withTitle.taskTitle == "Check the status" && controller.hoverDraws == drawn + 1,
           "\(controller.hoverDraws - drawn) draws")
+    agent(controller, "one", "step 41")
+    check("a missing title clears the old one", controller.hoverDraws == drawn + 2, "\(controller.hoverDraws - drawn) draws")
+    let beforeJoin = controller.hoverDraws
+    agent(controller, "two", "step 0")
+    check("another agent joining draws it anew once", controller.hoverDraws == beforeJoin + 1,
+          "\(controller.hoverDraws - beforeJoin) draws")
     agent(controller, "one", "", active: false)
     check("when the hovered agent leaves, the preview and its picturing go on to the next",
           controller.hoveredSession == "two" && controller.hoverRefreshSession == "two",
@@ -6014,6 +6033,8 @@ func renderPreview(to outputPath: String) -> Never {
     }
 
     var tabAgent = demoAgents[2]
+    tabAgent.identity = AgentIdentity.from(["op": "agent_state", "harness": "Codex", "agent": "a1b2c3 · api",
+                                            "color": "#2B9A66", "task_title": "Check webhook deliveries for the billing service"])
     tabAgent.take(PageHint(pictured: false, note: "In a tab of your Safari window"), namesApp: true)
     let p2 = makeCentered { host in
         controller.populateAgentHover(in: host, agents: demoAgents, selected: tabAgent, thumbnail: nil, geo: fakeGeo)
@@ -6074,7 +6095,7 @@ func renderPreview(to outputPath: String) -> Never {
          .centered(p1.0, p1.1, p1.2), 404),
         ("2a. Hover preview of a page that no window of its own shows",
          "The box holds the page's name and where it is, never a picture of the user's own window",
-         .centered(p2.0, p2.1, p2.2), 404),
+         .centered(p2.0, p2.1, p2.2), 424),
         ("3. Passkey / Touch ID Split — minimal with biometric radar pulse & rose rim sweep",
          "Only Touch ID on the left and \"Please touch the key\" on the right; auto-collapses on tap",
          .centered(s1.0, s1.1, s1.2), 126),

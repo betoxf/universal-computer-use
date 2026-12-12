@@ -210,6 +210,19 @@ class ServerTest(unittest.TestCase):
         self.server.look()
         self.assertEqual(list(json.loads(path.read_text())["tools"]), ["look"])
 
+    def test_stats_group_known_clients_without_recording_their_raw_names_or_threads(self):
+        path = Path(self.server.home.name) / "Library/Logs/ucu/stats.json"
+        self.server.look()
+        for client in ("codex-mcp-client", "claude-code", "opencode"):
+            self.server.initialize(client + "-private")
+            self.server.request("tools/call", {"name": "look", "arguments": {"app": "Calculator"},
+                                               "_meta": {"threadId": "private-thread"}})
+        self.assertNotIn("private", path.read_text())
+        data = json.loads(path.read_text())
+        self.assertEqual(data["tools"]["look"]["calls"], 4)
+        self.assertEqual({client: rows["look"]["calls"] for client, rows in data["clients"].items()},
+                         {"codex": 1, "claude": 1, "opencode": 1})
+
     def test_says_when_nothing_changed_and_shows_all_when_asked(self):
         self.server.look()
         self.assertEqual(self.server.text(self.server.look()), 'No change in "Calculator".')

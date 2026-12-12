@@ -9,10 +9,11 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tests"))
-from test_windows import WatchingProxy  # noqa: E402
+from test_windows import WatchingProxy, load_proxy  # noqa: E402
 
 
 def host_matches(host, allowed):
@@ -259,6 +260,51 @@ class FakeIslandProxy(WatchingProxy):
 
 
 class IslandApprovalAndPasskeyTest(unittest.TestCase):
+    def test_codex_title_only_goes_to_the_active_preview(self):
+        proxy = FakeIslandProxy(self)
+        proxy.initialize("codex-mcp-client")
+        home = Path(proxy.home.name)
+        index = home / ".codex/session_index.jsonl"
+        index.parent.mkdir()
+        index.write_text('{"id":"one","thread_name":"old"}\n{"id":"one","thread_name":"Private\\n  task"}\n'
+                         '{"id":"two","thread_name":"Other"}\n{"id":"one",')
+
+        def preview(meta):
+            def actions():
+                return [r for r in proxy.island_requests if r.get("op") == "agent_state" and r.get("action")]
+            before = len(actions())
+            reply = proxy.request("tools/call", {"name": "look", "arguments": {"app": "Calculator"}, "_meta": meta})
+            self.assertFalse(reply["result"]["isError"])
+            self.assertNotIn("Private", json.dumps(reply))
+            proxy.wait_until(lambda: len(actions()) > before)
+            return actions()[-1]
+
+        self.assertEqual(preview({"threadId": "one"})["task_title"], "Private task")
+        proxy.request("tools/call", {"name": "ask_user", "arguments": {"title": "Continue?"},
+                                     "_meta": {"threadId": "one"}})
+        self.assertEqual(preview({"x-codex-turn-metadata": '{"thread_id":"two"}'})["task_title"], "Other")
+        index.write_text('{"id":"one","thread_name":"Renamed"}\n')
+        self.assertEqual(preview({"threadId": "one"})["task_title"], "Renamed")
+        self.assertNotIn("task_title", preview({"threadId": "unknown"}))
+        missing = preview({})
+        self.assertNotIn("task_title", missing)
+        self.assertEqual(missing["agent"], "My-Project")
+        for req in proxy.island_requests:
+            if req["op"] != "agent_state" or not req.get("active"):
+                self.assertNotIn("task_title", req)
+        for path in (home / "Library").rglob("*"):
+            if path.is_file():
+                self.assertNotIn(b"Private task", path.read_bytes())
+
+    def test_explicit_agent_name_skips_the_codex_index(self):
+        module = load_proxy()
+        server = module.Server(120, 0, 900)
+        server.client = {"name": "codex-mcp-client"}
+        server.calls.thread = "one"
+        with patch.dict(os.environ, UCU_AGENT="My agent"), patch.object(module, "codex_task_title") as title:
+            self.assertEqual(server.harness_info(preview=True)["agent"], "My agent")
+            title.assert_not_called()
+
     def test_codex_chats_in_one_folder_have_distinct_private_notch_labels(self):
         proxy = FakeIslandProxy(self)
         proxy.initialize("codex-mcp-client")

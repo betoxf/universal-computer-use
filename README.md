@@ -204,11 +204,13 @@ where closed apps open out of your sight, and the notch app asks you when a step
 - **[What an agent is told about you](ucu/README.md#what-an-agent-is-told-about-you):** which app you are in and whether you are typing, so it can choose when to work.
   UCU keeps no history of what you did.
 - **[Several agents](ucu/README.md#several-agents):** each chat has its own engine and its own cursor color, and is told when another chat used the
-  same app in the last 3 minutes.
+  same app in the last 3 minutes. Hover over a Codex cursor to see its chat title when available.
+- Run [`./ucu stats --client codex`](ucu/README.md#local-statistics) to see today's call counts, success rates,
+  mean times and retries. Omit `--client codex` for all clients.
 
 | Path | What it does |
 | --- | --- |
-| `ucu/ucu` | The `install`, `uninstall`, `update`, `doctor`, `permissions`, `deny`, `allow`, `denied`, `vault` and `island` commands. |
+| `ucu/ucu` | The `install`, `uninstall`, `update`, `doctor`, `stats`, `permissions`, `deny`, `allow`, `denied`, `vault` and `island` commands. |
 | `ucu/scripts/ucu-proxy.py` | The MCP server. It runs the engine, keeps the deny list, renders windows as short text, scrubs secrets and adds notes. |
 | `ucu/native/ucu-window.swift` | `ucu-window list/focus` and `ucu-window watch`, which opens apps hidden, reports new windows and auth prompts, holds the private desktop and draws each chat's cursor. |
 | `ucu/native/ucu-island.swift` | Shared per-user daemon (`~/.local/bin/ucu-island`) over `island.sock` that renders the MacBook Notch Dynamic Island and owns the Keychain-backed AES-GCM secret vault. |

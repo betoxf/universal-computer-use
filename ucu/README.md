@@ -118,7 +118,9 @@ when something else is missing, or for another app that runs an agent. What was 
 
 By default, `./ucu install` selects Claude Code if available, otherwise Codex, plus opencode if configured.
 Choose one client with `--client codex`, `--client claude` or `--client opencode`. To use this checkout for every
-detected client, run `./ucu install --all`. This also aligns clients installed from different checkouts.
+detected client, run `./ucu install --all`. Moving an existing registration keeps its environment and timeouts.
+If a selected client has disabled UCU or uses the name `ucu` for another server, installation stops before the
+build. Run `./ucu doctor` to find clients that still point to another copy. Restart open sessions to use the new path.
 
 ### Codex setup and diagnostics
 
@@ -649,19 +651,22 @@ Each chat has its own engine, so chats on different apps work at the same time. 
 gets a note saying who. Two agents on the same window still undo each other's work, so the note asks it to wait or ask you.
 Each chat's browser window is its own, on its own desktop, and a chat that ends leaves the others' windows alone.
 
-For Codex calls with a thread ID, the notch shows a short code derived from the ID before the project folder.
-This distinguishes chats in the same folder without reading chat titles or messages. A custom `UCU_AGENT` label
-takes precedence.
+Hover over a Codex cursor to see the chat title above the current action. UCU looks up the thread ID in the
+last 512 KiB of `$CODEX_HOME/session_index.jsonl` without opening transcripts. Only the active preview receives
+the title. When the title is unavailable, the short thread code and project folder still distinguish chats.
+Set `UCU_AGENT` in the server environment to show your own label and skip the title lookup.
 
 ### Local statistics
 
 Run `./ucu stats` for today's call counts, success rates, mean elapsed milliseconds and retries per tool.
+Use `./ucu stats --client codex` to see just Codex calls. The other filters are `claude` and `opencode`.
 Success means the tool returned without an MCP error. Retries count automatic attempts to find a changed element
-again or click it by position. Timing includes waits for the user. The report also summarizes focus changes
-over the last 24 hours from the existing focus log when available.
+again or click it by position. Timing includes waits for the user. When the focus log is available, the report
+also summarizes focus changes across all clients over the last 24 hours.
 
 `~/Library/Logs/ucu/stats.json` holds one local day's totals. The first call on a new day replaces them.
-The counters omit app names, arguments, results and chat IDs. UCU skips a sample if the file is busy.
+The counters omit app names, arguments, results, chat titles and IDs. Concurrent calls share a lock. UCU skips
+a sample if the lock stays busy for 150 ms.
 
 ### Cursors
 
@@ -718,7 +723,7 @@ components. After removing clients individually, `./ucu uninstall --all` also re
 
 | Path | What it does |
 | --- | --- |
-| `ucu` | The `install`, `uninstall`, `update`, `doctor`, `permissions`, `deny`, `allow`, `denied`, `vault` and `island` commands. |
+| `ucu` | The `install`, `uninstall`, `update`, `doctor`, `stats`, `permissions`, `deny`, `allow`, `denied`, `vault` and `island` commands. |
 | `scripts/ucu-proxy.py` | The MCP server. It runs the engine, keeps the deny list, renders windows as short text, scrubs secrets and adds notes. |
 | `native/ucu-window.swift` | `ucu-window list/focus` and `ucu-window watch`, which opens apps hidden, reports new windows and auth prompts, holds the private desktop and draws each chat's cursor. |
 | `native/ucu-island.swift` | Shared per-user daemon (`~/.local/bin/ucu-island`) over `island.sock` that renders the MacBook Notch Dynamic Island and owns the Keychain-backed AES-GCM secret vault. |

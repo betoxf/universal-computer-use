@@ -96,6 +96,7 @@ CURSOR_PACE = 0.12    # seconds the cursor spends on each step of a run
 POLICY = Path.home() / "Library/Application Support/ucu/policy.json"
 APPROVAL_LOG = Path.home() / "Library/Logs/ucu/approve.log"
 STATS = Path.home() / "Library/Logs/ucu/stats.json"
+STATS_CLIENTS = ("claude", "codex", "opencode")
 APPROVAL_LOG_LIMIT = 1_000_000  # bytes; the log then moves to approve.log.1 and starts again
 ALERT_COMMAND = ["log", "stream", "--style", "compact", "--level", "default", "--predicate",
                  'process == "systemsoundserverd" AND eventMessage CONTAINS "Incoming Request"']
@@ -528,34 +529,101 @@ def codex_turn(data):
     return None
 
 
-def today_stats(handle):
-    today = time.strftime("%Y-%m-%d")
+def codex_task_title(thread):
+    """Read only the recent end of the local title index. The last entry for this thread wins."""
+    index = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "session_index.jsonl"
+    limit = 512 * 1024
     try:
-        data = json.load(handle)
-        if data.get("day") == today and isinstance(data.get("tools"), dict):
-            return data
-    except (AttributeError, ValueError):
+        if not index.is_file():
+            return ""
+        with index.open("rb") as handle:
+            size = handle.seek(0, os.SEEK_END)
+            handle.seek(max(0, size - limit))
+            lines = handle.read(limit).splitlines()
+        needle = thread.encode()
+        for line in reversed(lines):
+            if needle not in line:
+                continue
+            try:
+                entry = json.loads(line)
+            except (ValueError, RecursionError):
+                continue
+            if isinstance(entry, dict) and entry.get("id") == thread:
+                title = entry.get("thread_name")
+                if isinstance(title, str):
+                    return "".join(c for c in " ".join(title.split()) if c.isprintable())[:80]
+                break
+    except OSError:
         pass
-    return {"day": today, "tools": {}}
+    return ""
 
 
-def record_call(name, failed, started, retries):
+def open_stats(path, flags):
+    return os.open(path, flags | os.O_NOFOLLOW, 0o600)
+
+
+def today_stats():
+    today = time.strftime("%Y-%m-%d")
+    result = {"day": today, "tools": {}}
+
+    def counters(rows):
+        valid = {}
+        if isinstance(rows, dict):
+            keys = ("calls", "errors", "ms", "retries")
+            for name, row in rows.items():
+                if (name in LOCAL_TOOLS and isinstance(row, dict)
+                        and all(type(row.get(k)) is int and 0 <= row[k] < 2**63 for k in keys)
+                        and row["calls"] and row["errors"] <= row["calls"]):
+                    valid[name] = {k: row[k] for k in keys}
+        return valid
+
+    try:
+        with open(STATS, opener=open_stats) as handle:
+            data = json.load(handle)
+        if isinstance(data, dict) and data.get("day") == today:
+            result["tools"] = counters(data.get("tools"))
+            clients = data.get("clients")
+            if isinstance(clients, dict):
+                result["clients"] = {name: counters(clients[name]) for name in STATS_CLIENTS if name in clients}
+    except (FileNotFoundError, ValueError, RecursionError):
+        pass
+    return result
+
+
+def record_call(name, failed, started, retries, client):
     """Keep one day of counts and total duration. Never log arguments, results or identities."""
     elapsed = round((time.monotonic() - started) * 1000)
     try:
         STATS.parent.mkdir(parents=True, exist_ok=True)
-        with open(STATS, "a+", opener=lambda path, flags: os.open(path, flags | os.O_NOFOLLOW, 0o600)) as handle:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            handle.seek(0)
-            data = today_stats(handle)
-            counts = data["tools"].setdefault(name, {})
-            for key, value in (("calls", 1), ("errors", int(failed)), ("ms", elapsed), ("retries", retries)):
-                counts[key] = counts.get(key, 0) + value
-            handle.seek(0)
-            handle.truncate()
-            json.dump(data, handle)
-    except (AttributeError, ValueError, TypeError, OSError):
-        pass  # A busy or unavailable stats file must never slow down or fail a tool.
+        # Lock a stable file while replacing the counters. Readers always see a complete snapshot.
+        with open(STATS.with_suffix(".lock"), "a", opener=open_stats) as lock:
+            deadline = time.monotonic() + 0.15
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        return
+                    time.sleep(0.001)
+            data = today_stats()
+            totals = [data["tools"]]
+            if client in STATS_CLIENTS:
+                totals.append(data.setdefault("clients", {}).setdefault(client, {}))
+            for tools in totals:
+                counts = tools.setdefault(name, {})
+                for key, value in (("calls", 1), ("errors", int(failed)), ("ms", elapsed), ("retries", retries)):
+                    counts[key] = counts.get(key, 0) + value
+            content = json.dumps(data)
+            temp = tempfile.NamedTemporaryFile("w", dir=STATS.parent, delete=False)
+            try:
+                with temp:
+                    temp.write(content)
+                os.replace(temp.name, STATS)
+            finally:
+                Path(temp.name).unlink(missing_ok=True)
+    except (AttributeError, ValueError, TypeError, OSError, RecursionError):
+        pass  # Unavailable counters must never fail a tool.
 
 
 POLICY_SUMMARY = """# Computer Use confirmations (ucu's summary)
@@ -825,7 +893,7 @@ class IslandClient:
     def __init__(self, who, color, identity=None):
         self.who = who
         self.color = color
-        self.identity = identity or (lambda: {})
+        self.identity = identity or (lambda **kwargs: {})
         self.lock = threading.Lock()
         self.may_have_secrets = None
         self.banners, self.sending = collections.deque(), threading.Lock()
@@ -964,7 +1032,9 @@ class IslandClient:
         workspace says of where the chat's page is: the window to picture, or that there is none of its own."""
         if not ISLAND_SOCKET.exists() and not (active and ISLAND_HELPER.exists()):
             return
-        payload = {"op": "agent_state", "session_id": str(os.getpid()), "pid": os.getpid(), "active": bool(active)}
+        # Snapshot the calling thread's label before the queue hands the state to another thread.
+        payload = {**self.identity(preview=active), "op": "agent_state", "session_id": str(os.getpid()),
+                   "pid": os.getpid(), "active": bool(active)}
         if app:
             payload["app"] = str(app)
         if window_title:
@@ -3157,9 +3227,9 @@ class Server:
         self.lock = threading.Lock()        # guards the state below; never held while writing
         self.out_lock = threading.Lock()
         self.client = {}                    # clientInfo from initialize
+        self.client_id = "generic"
         self.codex = False
         self.turn_key = None
-        self.chat_label = ""
         self.folder = working_folder()
         self.alerts = AlertWatcher()
         self.sessions = Sessions()
@@ -3222,7 +3292,8 @@ class Server:
             params = message.get("params") or {}
             if method == "initialize":
                 self.client = params.get("clientInfo") or {}
-                self.codex = self.harness_info()["harness_id"] == "codex"
+                self.client_id = self.harness_info()["harness_id"]
+                self.codex = self.client_id == "codex"
                 self.write({"id": request_id, "result": {
                     "protocolVersion": params.get("protocolVersion") or "2025-06-18",
                     "capabilities": {"tools": {"listChanged": True}}, "serverInfo": {"name": "ucu", "version": "2"},
@@ -3339,7 +3410,7 @@ class Server:
         content += [{"type": "text", "text": note} for note in self.finish(started, name in ("look", "act"))]
         if name != "ask_user":
             content = self.scrub_content(content)
-        record_call(name, failed, started, self.calls.retries)
+        record_call(name, failed, started, self.calls.retries, self.client_id)
         self.write({"id": request_id, "result": {"content": content, "isError": failed}})
 
     def begin(self, meta):
@@ -3360,8 +3431,8 @@ class Server:
                     self.end_pending = False
                 self.turn_key = key
                 thread = meta.get("threadId") or (turn.get("thread_id") if isinstance(turn, dict) else None)
-                if isinstance(thread, str) and thread:
-                    self.chat_label = hashlib.sha256(thread.encode()).hexdigest()[:6]
+                self.calls.thread = thread if isinstance(thread, str) and thread.isprintable() else ""
+                self.calls.task_title = None
             self.running += 1
             self.last_activity = time.monotonic()
             self.turn_ended_at = None
@@ -4829,7 +4900,7 @@ class Server:
         """Who an approval is for: the MCP client's name and the folder it runs in."""
         return "{}:{}".format("-".join(str(self.client.get("name") or "unknown").split()), self.folder)
 
-    def harness_info(self):
+    def harness_info(self, preview=False):
         """Which harness and agent session is requesting the notch UI (shown with its logo)."""
         raw = str(self.client.get("name") or "").strip()
         low = raw.lower()
@@ -4847,8 +4918,17 @@ class Server:
             harness_id, harness = "generic", raw if raw and low != "unknown" else "Agent"
         sub = (os.environ.get("UCU_AGENT") or os.environ.get("AGENT_DESKTOP_AGENT_ID") or "").strip()
         folder = "" if self.folder == "?" else self.folder
-        agent = sub or (f"{self.chat_label} · {folder or 'chat'}" if self.chat_label else folder or "session")
-        return {"harness": harness, "harness_id": harness_id, "agent": agent}
+        info = {"harness": harness, "harness_id": harness_id, "agent": sub or folder or "session"}
+        thread = getattr(self.calls, "thread", "")
+        if thread and not sub:
+            label = hashlib.sha256(thread.encode()).hexdigest()[:6]
+            info["agent"] = f"{label} · {folder or 'chat'}"
+            if preview:
+                if self.calls.task_title is None:
+                    self.calls.task_title = codex_task_title(thread)
+                if self.calls.task_title:
+                    info["task_title"] = self.calls.task_title
+        return info
 
     def browser_of(self, key):
         """The browser tool for an app, if it is a browser that has one."""
