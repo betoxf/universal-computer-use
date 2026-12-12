@@ -30,6 +30,7 @@ import getpass
 import importlib.util
 import json
 import os
+import re
 import select
 import shutil
 import subprocess
@@ -774,19 +775,30 @@ def focus_report(hours=24):
     except OSError:
         return None
     since = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - hours * 3600))
-    came = [line for line in lines if line[:19] >= since and " came forward over " in line]
-    if not came:
-        return "✓", "no app came forward during agent work in the last day"
+    recent = [line for line in lines if line[:19] >= since]
+    came = [line for line in recent if " came forward over " in line]
+    durations = [float(match[1]) for line in recent
+                 if (match := re.search(r" was in front for the agent's steps for (\d+\.\d+) s:", line))]
+    shows = sum(line.endswith(" came to the user at the agent's request") for line in recent)
     back = sum(line.endswith(": put back") for line in came)
 
     def times(count):
         return "once" if count == 1 else f"{count} times"
-    message = (f"in the last day, apps came forward {times(len(came))} during agent work, and ucu gave the user's app "
-               f"back {times(back)}")
-    if back < len(came):
-        left = times(len(came) - back)
-        return "!", f"{message}; it left them in front {left}, as the user seemed to switch: {FOCUS_LOG}"
-    return "✓", message
+
+    events = []
+    if durations:
+        events.append(f"foreground borrowed {times(len(durations))} for {sum(durations):.1f} s total")
+    if shows:
+        events.append(f"window handoff requested {times(shows)}")
+    if came:
+        events.append(f"apps came forward {times(len(came))} during agent work")
+        if back:
+            events.append(f"ucu asked to restore focus {times(back)}")
+        if back < len(came):
+            events.append(f"apps left in front {times(len(came) - back)}")
+    if not events:
+        return "✓", "no foreground activity logged in the last day"
+    return ("!" if back < len(came) else "✓"), "in the last day, " + ", ".join(events)
 
 
 def stats(client):

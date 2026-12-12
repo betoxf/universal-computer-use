@@ -445,7 +445,7 @@ class IslandApprovalAndPasskeyTest(unittest.TestCase):
         proxy.wait_until(lambda: self.page_states(proxy, "Google Chrome")[-1]["picture"] is True)
         last = self.page_states(proxy, "Google Chrome")[-1]
         self.assertEqual((len(last["window_place"]), last.get("window_id"), last.get("note")), (2, None, None))
-        proxy.chrome(op="show")  # on the user's screen they may be on a tab of their own in it
+        proxy.chrome(op="show", user_requested=True)  # on the user's screen they may be on a tab of their own in it
         proxy.wait_until(lambda: self.page_states(proxy, "Google Chrome")[-1]["picture"] is False)
         self.assertEqual(self.page_states(proxy, "Google Chrome")[-1].get("note"),
                          "In its Google Chrome window, on your screen")

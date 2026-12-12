@@ -139,8 +139,8 @@ class CliTest(unittest.TestCase):
         log.write_text(f"{old} a:b {put_back}\n{now} a:b {put_back}\n"
                        f"{now} a:b Blender came forward over Mail: left in front, as the user clicked\n")
         code, output = self.ucu("doctor")
-        self.assertIn("apps came forward 2 times during agent work, and ucu gave the user's app back once; it left "
-                      "them in front once", output)
+        self.assertIn("apps came forward 2 times during agent work, ucu asked to restore focus once, "
+                      "apps left in front once", output)
 
         code, output = self.ucu("uninstall")
         self.assertEqual(code, 0, output)
@@ -331,6 +331,20 @@ class CliTest(unittest.TestCase):
         self.assertEqual(hooks.read_text(), "{")
         self.assertFalse((self.codex / "config.toml").exists())
 
+    def test_stats_counts_deliberate_focus_even_without_an_unexpected_activation(self):
+        logs = self.home / "Library/Logs/ucu"
+        logs.mkdir(parents=True, exist_ok=True)
+        now = time.strftime("%Y-%m-%d %H:%M:%S")
+        lent = " a:b Private App was in front for the agent's steps for "
+        (logs / "focus.log").write_text(f"2020-01-01 00:00:00{lent}4.0 s: back\n"
+                                        f"{now}{lent}1.5 s: back\n{now}{lent}0.7 s: taken over\n"
+                                        f"{now} a:b Private App came to the user at the agent's request\n")
+        code, output = self.ucu("stats")
+        self.assertEqual(code, 0, output)
+        self.assertIn("foreground borrowed 2 times for 2.2 s total", output)
+        self.assertIn("window handoff requested once", output)
+        self.assertNotIn("Private App", output)
+
     def test_stats_summarizes_tools_and_focus_without_window_or_app_names(self):
         self.assertIn("No UCU calls", self.ucu("stats")[1])
         logs = self.home / "Library/Logs/ucu"
@@ -342,7 +356,7 @@ class CliTest(unittest.TestCase):
         code, output = self.ucu("stats")
         self.assertEqual(code, 0, output)
         self.assertEqual(output.splitlines()[1].split(), ["act", "4", "75.0%", "100", "2"])
-        self.assertIn("back once", output)
+        self.assertIn("asked to restore focus once", output)
         self.assertNotIn("Notes", output)
         code, output = self.ucu("stats", "--client", "codex")
         self.assertEqual(code, 0, output)

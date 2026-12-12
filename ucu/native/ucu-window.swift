@@ -339,7 +339,7 @@ func contents(of window: AXUIElement) -> (text: String, buttons: [String]) {
 // A display only an agent uses, placed so that it touches the user's screens at a corner at most. Windows on it are
 // on screen for macOS, so they render and take clicks by position, but nobody sees them. When it goes away, macOS
 // moves them back to where they were. The classes are private, so they are looked up at run time: without them
-// `open()` returns nil and apps stay hidden or are shown behind the user's windows.
+// `open()` returns false and a launch that needs a private display stops.
 final class AgentDesktop {
     static let width: UInt = 1920, height: UInt = 1200, slots = 1...8, vendor: UInt32 = 0x55C1
     static let modeSelector = NSSelectorFromString("initWithWidth:height:refreshRate:")
@@ -367,9 +367,15 @@ final class AgentDesktop {
     }
 
     func takeSlot() -> UInt32? {
+        // Chats with different home directories have different locks but share WindowServer.
+        var displays = [CGDirectDisplayID](repeating: 0, count: 32)
+        var count: UInt32 = 0
+        guard CGGetOnlineDisplayList(32, &displays, &count) == .success else { return nil }
+        let used = displays.prefix(Int(count)).filter { CGDisplayVendorNumber($0) == Self.vendor }
+            .map { CGDisplaySerialNumber($0) }
         let folder = NSHomeDirectory() + "/Library/Application Support/ucu"
         try? FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
-        for slot in Self.slots {
+        for slot in Self.slots where !used.contains(UInt32(slot)) {
             let lock = Darwin.open("\(folder)/desktop-\(slot).lock", O_CREAT | O_RDWR, 0o600)
             if lock >= 0, flock(lock, LOCK_EX | LOCK_NB) == 0 {  // the file stays open: the lock goes with this process
                 self.slot = UInt32(slot)
@@ -804,7 +810,7 @@ final class AskLabel: NSObject {
 //
 //   {"id": 1, "open": "Blender", "deny": ["Terminal"]}  open a closed app hidden, unless it is denied
 //   {"id": 1, "openFile": "Editor", "document": "/path/to/file", "deny": []}  send a file only to a private app
-//   {"id": 2, "show": ["Blender"]}                      show hidden apps, behind the user's windows
+//   {"id": 2, "gesture": "Editor", "window": 14, "at": [50,90], "wheel": [0,-3]}   scroll or drag with "to"
 //   {"id": 3, "desktop": true}                          make the agent's desktop and say where it is
 //   {"id": 4, "park": ["Blender"]}                      move apps' windows to that desktop and show them there
 //   {"id": 4, "park": ["Windows App"], "onlyFullScreen": true}   only if it is in full screen on another Space
@@ -818,7 +824,7 @@ final class AskLabel: NSObject {
 //   {"cursor": "#E5484D"}                               draw the agent's cursor in this color
 //   {"cursorTo": [640, 480]}                            move the cursor to this place on screen
 //   {"turnEnded": true}                                 the turn ended, so the cursor can go
-//   {"id": 5, "borrow": "Blender", "wait": 8}           bring this app to the front for an agent's steps, once the
+//   {"id": 5, "borrow": "Editor", "number": 14, "wait": 8}  bring a window forward on request once the
 //                                                       user has done nothing for a moment
 //   {"id": 6, "giveBack": true}                         those steps are done: the user's app comes back
 //   {"id": 7, "front": true, "at": [640, 480]}          say which app is in front, and whose window is at a place
@@ -882,6 +888,7 @@ final class Watcher {
     var usersWindows = [Int: CGPoint]()  // the windows on the user's screens as the desktop was made, and where
     var dockClick: (at: Date, app: URL)?  // the user's last click, when it was on an app's icon in the Dock
     var cameTo: (pid: pid_t, at: Date)?   // the app the user last came to themselves, and when
+    var restoredFrom = [pid_t: Date]()  // avoid repeated interruptions from a background app while the user works
     static let cameGrace = 3.0
 
     func run() -> Never {
@@ -896,6 +903,7 @@ final class Watcher {
         on(NSWorkspace.didActivateApplicationNotification) { [self] in activated($0) }
         on(NSWorkspace.didTerminateApplicationNotification) { [self] in
             seenWindows[$0.processIdentifier] = nil
+            restoredFrom[$0.processIdentifier] = nil
             stopWatchingWindows(of: $0.processIdentifier)
             launchedHidden.remove($0.processIdentifier)
             launchedFresh.remove($0.processIdentifier)
@@ -1154,7 +1162,6 @@ final class Watcher {
             open(name, deny: command["deny"] as? [String] ?? [], id: command["id"] ?? NSNull(),
                  desktopFirst: command["desktopFirst"] as? Bool ?? false)
         }
-        if let names = command["show"] as? [String] { show(names, id: command["id"]) }
         if command["situation"] != nil, let id = command["id"] {
             // Where the user is. After every call the server asks only for what tells it of a change, which no
             // app has to answer. For `list_windows` it asks for the line that goes with the list, `detail` being
@@ -1182,17 +1189,33 @@ final class Watcher {
             park(names, onlyHidden: command["onlyHidden"] as? Bool ?? false,
                  onlyFullScreen: command["onlyFullScreen"] as? Bool ?? false, id: command["id"])
         }
+        if let name = command["gesture"] as? String, let id = command["id"] {
+            if let (app, events) = gesture(name, command) {
+                // AppKit coalesces a burst of drag events into a single jump. Keep the main loop responsive
+                // while spacing them out, and never change recipients in the middle of a drag.
+                func send(_ index: Int) {
+                    guard !app.isTerminated else { return emit(["id": id, "sent": false]) }
+                    events[index].timestamp = DispatchTime.now().uptimeNanoseconds
+                    events[index].postToPid(app.processIdentifier)
+                    if index + 1 == events.count { return emit(["id": id, "sent": true]) }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.012) { send(index + 1) }
+                }
+                send(0)
+            } else {
+                emit(["id": id, "sent": false])
+            }
+        }
         if let name = command["borrow"] as? String, let id = command["id"] {
-            borrow(name, window: command["window"] as? String ?? "", wait: command["wait"] as? Double ?? 8,
-                   pointerOnly: command["pointerOnly"] as? Bool ?? false, id: id)
+            borrow(name, number: command["number"] as? Int ?? 0, wait: command["wait"] as? Double ?? 8, id: id)
         }
         if command["quiet"] != nil, let id = command["id"] {
             // Before a window is brought to the user: whether they have stopped typing, waited for as a step that
             // takes the keyboard waits. Six characters went to a window handed over two seconds into a pause.
             let until = Date() + (command["wait"] as? Double ?? 0)
             func check() {
-                if Self.secondsSince(.keyDown) >= Self.lendQuiet { return emit(["id": id, "quiet": true]) }
-                if Date() >= until { return emit(["id": id, "quiet": false]) }
+                let typing = Self.secondsSince(.keyDown) < Self.lendQuiet
+                if !typing && !Self.inputBusy() { return emit(["id": id, "quiet": true]) }
+                if Date() >= until { return emit(["id": id, "quiet": false, "typing": typing]) }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { check() }
             }
             check()
@@ -1200,11 +1223,15 @@ final class Watcher {
         if command["giveBack"] != nil { giveBack(id: command["id"]) }
         if command["front"] != nil, let id = command["id"] {
             if lent != nil { keepLending() }
-            if let was = lent, was.mode == "borrowed",
-               Self.secondsSince(.keyDown) < -was.started.timeIntervalSinceNow { lent?.userTyped = true }
-            let name = NSWorkspace.shared.frontmostApplication?.localizedName ?? ""
-            var reply: [String: Any] = ["id": id, "front": name]
-            if lent?.userTyped == true { reply["typed"] = true }  // the server stops here, and gives the front back
+            let front = NSWorkspace.shared.frontmostApplication
+            var reply: [String: Any] = ["id": id, "front": front?.localizedName ?? "", "held": false]
+            if let was = lent {
+                let focused: AXUIElement? = attribute(appElement(was.app.processIdentifier), kAXFocusedWindowAttribute)
+                reply["held"] = front == was.app && focused.map { CFEqual($0, was.window) } == true
+                reply["typed"] = Self.secondsSince(.keyDown) < -was.started.timeIntervalSinceNow
+            } else if let stopped {
+                reply[stopped.typed ? "typed" : "interrupted"] = true
+            }
             if let at = command["at"] as? [Double], at.count == 2 {  // and which window a click at this place reaches
                 reply["top"] = Self.topWindow(at: CGPoint(x: at[0], y: at[1]))?.number ?? 0
             }
@@ -1212,9 +1239,14 @@ final class Watcher {
         }
         if let name = command["atWork"] as? String, let id = command["id"] {
             // Whether the user is at work in this app right now: in it, and typing, clicking or scrolling.
-            let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
-            let inIt = running(name).map { $0.processIdentifier == front } ?? false
-            emit(["id": id, "atWork": inIt && Self.userIsActive(within: Self.lendIdle)])
+            if let front = NSWorkspace.shared.frontmostApplication, let target = running(name) {
+                let active = Self.inputBusy() || Self.secondsSince(.keyDown) < Self.lendQuiet
+                let recently = restoredFrom[target.processIdentifier].map { -$0.timeIntervalSinceNow < Self.guardTail }
+                emit(["id": id, "atWork": active && front == target,
+                      "interrupted": active && front != target && recently == true])
+            } else {
+                emit(["id": id])  // do not treat a missing target or frontmost app as proof of idleness
+            }
         }
         if command["rest"] != nil {  // a turn never ends with the user's screen still lent, or their keyboard
             giveBack(id: nil)
@@ -1278,10 +1310,72 @@ final class Watcher {
         }
     }
 
+    // MARK: background gestures
+
+    // Use the same window fields as the engine's background clicks. AppKit hit-tests the window-local
+    // location. A screen point alone can reach the window under the user's pointer instead.
+    static let setWindowLocation = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGEventSetWindowLocation").map {
+        unsafeBitCast($0, to: (@convention(c) (CGEvent, CGPoint) -> Void).self)
+    }
+
+    func gesture(_ name: String, _ command: [String: Any]) -> (NSRunningApplication, [CGEvent])? {
+        guard let app = running(name), !app.isHidden, !app.isTerminated,
+              let number = command["window"] as? Int, number > 0,
+              let target = window(of: app, numbered: number), !flag(target, kAXMinimizedAttribute),
+              let windows = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]],
+              let info = windows.first(where: {
+                  $0[kCGWindowNumber as String] as? Int == number
+                      && $0[kCGWindowOwnerPID as String] as? Int == Int(app.processIdentifier)
+              }), let setLocation = Self.setWindowLocation, let source = CGEventSource(stateID: .privateState)
+        else { return nil }
+        let frame = bounds(of: info)
+        if Self.isOnAgentDesktop(target), desktop.bounds?.contains(CGPoint(x: frame.midX, y: frame.midY)) != true {
+            return nil  // another chat's desktop
+        }
+        func point(_ field: String) -> CGPoint? {
+            guard let xy = command[field] as? [Double], xy.count == 2 else { return nil }
+            let point = CGPoint(x: frame.minX + xy[0], y: frame.minY + xy[1])
+            return frame.contains(point) ? point : nil
+        }
+        guard let start = point("at") else { return nil }
+        var events = [CGEvent]()
+        if let lines = command["wheel"] as? [Int32], lines.count == 2 {
+            guard let event = CGEvent(scrollWheelEvent2Source: source, units: .line, wheelCount: 2,
+                                      wheel1: lines[1], wheel2: lines[0], wheel3: 0) else { return nil }
+            event.location = start
+            events.append(event)
+        } else {
+            guard let end = point("to") else { return nil }
+            // Prepare the complete drag, including the release, before posting a mouse-down.
+            for i in 0...9 {
+                let t = min(1, Double(i) / 8)
+                let p = CGPoint(x: start.x + (end.x - start.x) * t, y: start.y + (end.y - start.y) * t)
+                let kind: CGEventType = i == 0 ? .leftMouseDown : i == 9 ? .leftMouseUp : .leftMouseDragged
+                guard let event = CGEvent(mouseEventSource: source, mouseType: kind,
+                                          mouseCursorPosition: p, mouseButton: .left) else { return nil }
+                event.setIntegerValueField(.mouseEventClickState, value: 1)
+                if kind == .leftMouseDragged, let previous = events.last?.location {
+                    event.setDoubleValueField(.mouseEventDeltaX, value: p.x - previous.x)
+                    event.setDoubleValueField(.mouseEventDeltaY, value: p.y - previous.y)
+                }
+                event.setDoubleValueField(.mouseEventPressure, value: kind == .leftMouseUp ? 0 : 1)
+                events.append(event)
+            }
+        }
+        guard !app.isTerminated, !app.isActive || !Self.inputBusy() else { return nil }
+        for event in events {
+            event.flags = []
+            event.setIntegerValueField(CGEventField(rawValue: 51)!, value: Int64(number))
+            event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(number))
+            event.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(number))
+            setLocation(event, CGPoint(x: event.location.x - frame.minX, y: event.location.y - frame.minY))
+        }
+        return (app, events)
+    }
+
     // MARK: lending the front
 
-    // Some steps can't be made behind the user's windows: a scroll or a drag at a place takes the real pointer, and
-    // some apps, such as one that shows another computer's screen, take input only while they are in front. For
+    // Some apps, such as one that shows another computer's screen, take input only while they are in front. For
     // those the app comes to the front, but only once the user has done nothing for a moment, and when the steps are
     // done their app and the pointer are as they were. That also happens by itself when the server stops saying
     // it is at its steps, so one that crashed can't leave the user's screen taken.
@@ -1295,20 +1389,15 @@ final class Watcher {
     // another app stays there, and nothing comes to the front over them.
     struct Lent {
         let app: NSRunningApplication, previous: NSRunningApplication?, pointer: CGPoint?
+        let window: AXUIElement
         let stray: AXUIElement?, strayFrame: CGRect?  // a window that was on no screen, and where it was
         let userWindow: AXUIElement?  // the window of the same app the user was in
         let knownWindow: AXUIElement?  // the window of the app that was known as the user's, for giveKeyboardBack
         let wasHidden: Bool, wasKept: Bool
-        // "borrowed": the app came to the front. "front": the user was in that window already. "pointer": the window
-        // is on an agent's desktop and only the pointer goes to it. In the last two nothing changed but the pointer.
+        // "borrowed": the app came to the front. "front": the user was in that window already.
         let mode: String
-        var light: Bool { mode != "borrowed" }
         let started: Date
         var timer: Timer?, userTookIt = false, userActed = false
-        // A key pressed while the app is in front is the user's, typing on into a window that came over theirs: the
-        // agent's own keys go to its app's process alone, and the HID state this reads doesn't count them. The steps
-        // stop at the next one.
-        var userTyped = false
     }
 
     // The keyboard goes with the front, and the user types in bursts: two characters went to a window that came
@@ -1317,47 +1406,50 @@ final class Watcher {
     static let lendIdle = 1.5, lendQuiet = 4.0, lendLimit = 20.0, lendSettle = 2.5, lendNudge = 0.3, lendStill = 0.15
     var lent: Lent?
     var userMonitor: Any?
+    var stopped: (typed: Bool, taken: Bool)?
 
-    func borrow(_ query: String, window named: String, wait: Double, pointerOnly: Bool, id: Any) {
-        guard let app = running(query) else { return emit(["id": id, "state": "unknown"]) }
+    // Movement alone matters when the next step would take the pointer. A motionless held drag or
+    // shortcut can last much longer than the idle interval. Keep launch attribution separate.
+    static func inputBusy() -> Bool {
+        userIsActive(within: lendIdle)
+            || [CGEventType.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
+                .leftMouseUp, .rightMouseUp, .otherMouseUp].contains { secondsSince($0) < lendIdle }
+            || [CGMouseButton.left, .right, .center].contains { CGEventSource.buttonState(.hidSystemState, button: $0) }
+            || !CGEventSource.flagsState(.hidSystemState).intersection([.maskCommand, .maskControl, .maskAlternate,
+                                                                        .maskShift]).isEmpty
+    }
+
+    func borrow(_ query: String, number: Int, wait: Double, id: Any) {
+        guard number > 0, let app = running(query), let window = window(of: app, numbered: number)
+        else { return emit(["id": id, "state": "unknown"]) }
         let pid = app.processIdentifier
         if let touch {  // its app has the front in every pause of the user's, until its sheet closes
             return emit(["id": id, "state": "lent", "front": touch.app.localizedName ?? "?"])
         }
         if let lent {  // one app at a time: a second would forget whose turn it is to come back
-            if lent.app.processIdentifier != pid {
-                return emit(["id": id, "state": "lent", "front": lent.app.localizedName ?? "?"])
-            }
-            keepLending()
-            return emit(["id": id, "state": lent.mode])
+            return emit(["id": id, "state": "lent", "front": lent.app.localizedName ?? "?"])
         }
         let element = appElement(pid)
-        let windows: [AXUIElement] = attribute(element, kAXWindowsAttribute) ?? []
-        let wanted = named.isEmpty ? nil : windows.first { key(title($0)).contains(key(named)) }
-        let window = wanted ?? attribute(element, kAXMainWindowAttribute) ?? windows.first
         // Whether the user is in that very window: the agent then works there with them, and nothing moves.
         func isTheirs() -> Bool {
-            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid, let window,
+            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
                   let focused: AXUIElement = attribute(element, kAXFocusedWindowAttribute) else { return false }
             return CFEqual(window, focused) && !Self.isOutOfSight(window)
         }
         let until = Date() + wait
         func attempt() {
             if lent != nil { return emit(["id": id, "state": "lent", "front": lent?.app.localizedName ?? "?"]) }
-            // A scroll goes to the window under the pointer, in front or not. So for a window on an agent's desktop
-            // the pointer alone goes there, and the user's app keeps the keyboard.
-            let onDesktop = window.map { !app.isHidden && Self.isOnAgentDesktop($0) } ?? false
-            let mode = pointerOnly && onDesktop ? "pointer" : isTheirs() ? "front" : "borrowed"
-            let typing = mode == "borrowed" && Self.secondsSince(.keyDown) < Self.lendQuiet
-            // Wherever the window is, the real pointer is about to move: never while the user types, clicks or
-            // scrolls, least of all in that window.
-            if !Self.userIsActive(within: Self.lendIdle), !typing {
+            if !Self.inputBusy(), Self.secondsSince(.keyDown) >= Self.lendQuiet {
+                guard !app.isTerminated, let current = self.window(of: app, numbered: number), CFEqual(current, window),
+                      !flag(window, kAXMinimizedAttribute) else { return emit(["id": id, "state": "failed"]) }
+                stopped = nil
+                let mode = isTheirs() ? "front" : "borrowed"
                 // A browser the chat works in with a window of its own has the user's windows too. Bringing it to
                 // the front for a moment brings those over the user's app, and takes their keyboard to a window
                 // they can't see, which ucu then gives back to theirs in the middle of the steps. So it isn't done.
                 if mode == "borrowed", isOwn(app) { return emit(["id": id, "state": "own"]) }
                 guard mode != "borrowed" else { return lend(app, window: window, id: id) }
-                lent = Lent(app: app, previous: nil, pointer: CGEvent(source: nil)?.location, stray: nil,
+                lent = Lent(app: app, previous: nil, pointer: CGEvent(source: nil)?.location, window: window, stray: nil,
                             strayFrame: nil, userWindow: nil, knownWindow: nil, wasHidden: false, wasKept: false,
                             mode: mode, started: Date())
                 watchUser()
@@ -1373,13 +1465,13 @@ final class Watcher {
         attempt()
     }
 
-    func lend(_ app: NSRunningApplication, window: AXUIElement?, id: Any) {
+    func lend(_ app: NSRunningApplication, window: AXUIElement, id: Any) {
         let pid = app.processIdentifier, name = app.localizedName ?? "?", element = appElement(pid)
         let previous = NSWorkspace.shared.frontmostApplication
         let sameApp = previous?.processIdentifier == pid
         // On no screen at all. A hidden app's windows keep their places, and one on an agent's desktop stays there.
-        let stray = window.flatMap { !app.isHidden && Self.isOutOfSight($0) && !Self.isOnAgentDesktop($0) ? $0 : nil }
-        lent = Lent(app: app, previous: previous, pointer: CGEvent(source: nil)?.location, stray: stray,
+        let stray = !app.isHidden && Self.isOutOfSight(window) && !Self.isOnAgentDesktop(window) ? window : nil
+        lent = Lent(app: app, previous: previous, pointer: CGEvent(source: nil)?.location, window: window, stray: stray,
                     strayFrame: stray.flatMap(Self.frame(of:)),
                     userWindow: sameApp ? attribute(element, kAXFocusedWindowAttribute) : nil,
                     knownWindow: userWindows[pid], wasHidden: app.isHidden, wasKept: keptHidden.contains(pid),
@@ -1390,7 +1482,6 @@ final class Watcher {
         if app.isHidden { app.unhide() }
         if let stray { bringIntoSight(stray) }
         func raise() {
-            guard let window else { return }
             AXUIElementSetAttributeValue(window, kAXMainAttribute as CFString, kCFBooleanTrue)
             AXUIElementPerformAction(window, kAXRaiseAction as CFString)
         }
@@ -1409,6 +1500,12 @@ final class Watcher {
         let asked = Date(), settling = Settling()
         Timer.scheduledTimer(withTimeInterval: 0.02, repeats: true) { [self] timer in
             let waited = -asked.timeIntervalSinceNow
+            guard let was = lent, was.started <= asked, was.app == app,
+                  Self.secondsSince(.keyDown) >= -was.started.timeIntervalSinceNow else {
+                timer.invalidate()
+                if let was = lent, was.started <= asked { giveBack(id: nil) }
+                return emit(["id": id, "state": "failed"])
+            }
             guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
                 if waited > Self.lendNudge, !settling.nudged {
                     settling.nudged = true
@@ -1424,7 +1521,7 @@ final class Watcher {
                 raise()  // the app came forward with the window that was its main one, which may be another
             }
             // A window that has just come into sight, or to the front, may still be on its way.
-            let frame = window.flatMap(Self.frame(of:))
+            let frame = Self.frame(of: window)
             if frame != settling.frame {
                 settling.frame = frame
                 settling.stillSince = Date()
@@ -1467,25 +1564,34 @@ final class Watcher {
     // A click on a window of the app that the user can see is theirs to keep it.
     func watchUser() {
         guard userMonitor == nil else { return }
-        let kinds: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown, .mouseMoved]
+        let kinds: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown, .mouseMoved,
+                                           .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
+                                           .scrollWheel, .keyDown, .flagsChanged]
         userMonitor = NSEvent.addGlobalMonitorForEvents(matching: kinds) { [self] event in
             guard let app = lent?.app, event.cgEvent?.getIntegerValueField(.eventSourceUnixProcessID) == 0
             else { return }
-            lent?.userActed = true
-            if event.type != .mouseMoved, let pointer = CGEvent(source: nil)?.location, !AgentDesktop.holds(pointer),
+            lent?.userActed = event.type != .keyDown && event.type != .flagsChanged
+            if [.leftMouseDown, .rightMouseDown, .otherMouseDown].contains(event.type),
+               let pointer = CGEvent(source: nil)?.location, !AgentDesktop.holds(pointer),
                Self.topWindow(at: pointer)?.pid == app.processIdentifier {
                 lent?.userTookIt = true
             }
+            stopped = (event.type == .keyDown, lent?.userTookIt == true)
+            giveBack(id: nil)  // the next agent step may be seconds away
         }
     }
 
     func giveBack(id: Any?) {
         guard let was = lent else {
-            if let id { emit(["id": id, "state": "none"]) }
+            if let id { emit(["id": id, "state": "none", "taken": stopped?.taken ?? false]) }
             return
         }
         lent = nil
         was.timer?.invalidate()
+        if let userMonitor {
+            NSEvent.removeMonitor(userMonitor)
+            self.userMonitor = nil
+        }
         let app = was.app, pid = app.processIdentifier, name = app.localizedName ?? "?"
         let spent = "\(name) was in front for the agent's steps for "
             + String(format: "%.1f", -was.started.timeIntervalSinceNow) + " s: "
@@ -1497,7 +1603,7 @@ final class Watcher {
                 CGWarpMouseCursorPosition(pointer)
             }
         }
-        if was.light {  // nothing changed but where the pointer is
+        if was.mode == "front" {  // nothing changed but where the pointer is
             pointerBack()
             if let id { emit(["id": id, "state": "returned", "taken": false]) }
             return
@@ -2449,10 +2555,18 @@ final class Watcher {
         // the screen, was on the user's screen for a quarter of a second, and again for a fifth.
         func start(_ state: String, limit: Double) {
             guard desktopFirst else { return launch(url, id: id, state: state, limit: limit) }
-            withDesktop { [self] _ in launch(url, id: id, state: state, limit: limit) }
+            withDesktop { [self] area in
+                guard area != nil else { return emit(["id": id, "state": "no desktop"]) }
+                // The user may have opened the app or taken it back while the display was being made.
+                if let current = running(query), current.isActive || current != app || Self.hasWindows(current) {
+                    return emit(["id": id, "state": current.isActive ? "active" : "running"])
+                }
+                launch(url, id: id, state: state, limit: limit)
+            }
         }
         if let app {
             if app.activationPolicy == .regular, !Self.hasWindows(app) {
+                if app.isActive { return emit(["id": id, "state": "active"]) }
                 start("reopened", limit: 2)  // the engine needs a window to work on
                 return
             }
@@ -2583,22 +2697,6 @@ final class Watcher {
         }
     }
 
-    func show(_ names: [String], id: Any?) {
-        let apps = names.compactMap(running)
-        for app in apps {
-            keptHidden.remove(app.processIdentifier)
-            launchedHidden.remove(app.processIdentifier)
-            if app.isHidden { app.unhide() }
-        }
-        let started = Date()
-        Timer.scheduledTimer(withTimeInterval: 0.02, repeats: true) { timer in
-            if apps.allSatisfy({ !$0.isHidden && Self.isOnScreen($0) }) || -started.timeIntervalSinceNow > 2 {
-                timer.invalidate()
-                if let id { emit(["id": id]) }
-            }
-        }
-    }
-
     // macOS takes a moment to put a new display in place, and a window moved before that stays where it was.
     func withDesktop(_ action: @escaping (CGRect?) -> Void) {
         let new = desktop.display == nil
@@ -2626,11 +2724,19 @@ final class Watcher {
             if let id { emit(["id": id, "state": "none"]) }
             return
         }
+        if names.compactMap(running).contains(where: \.isActive) {
+            if let id { emit(["id": id, "state": "active"]) }
+            return
+        }
         withDesktop { [self] area in
             if let area {
                 // An app that isn't hidden any more is one the user took back.
                 let apps = onlyFullScreen ? elsewhere : names.compactMap(running).filter {
                     !onlyHidden || $0.isHidden || parked[$0.processIdentifier] != nil
+                }
+                guard !apps.isEmpty, !apps.contains(where: \.isActive) else {
+                    if let id { emit(["id": id, "state": "active"]) }
+                    return
                 }
                 leaveFullScreen(of: apps) { [self] in moveToDesktop(apps, area: area, id: id) }
             } else if let id {
@@ -2689,6 +2795,11 @@ final class Watcher {
 
     // A window moved while its app shows slides there, across the user's screen. Moved while hidden, it is just there.
     func moveToDesktop(_ apps: [NSRunningApplication], area: CGRect, id: Any?, document: Bool = false) {
+        guard !apps.contains(where: \.isActive) else {
+            if let id { emit(["id": id, "state": document ? "unconfirmed" : "active"]) }
+            return
+        }
+        let hidden = apps.filter { launchedHidden.contains($0.processIdentifier) }
         let moved = apps.contains { parked[$0.processIdentifier] == nil }
         var targets = [(NSRunningApplication, CGPoint)]()
         for app in apps {
@@ -2718,7 +2829,7 @@ final class Watcher {
             let started = Date()
             func placed() -> Bool {
                 targets.allSatisfy { !$0.0.isHidden && Self.isOnScreen($0.0, at: $0.1) }
-                    && (!document || (apps.count == 1 && self.privateWindows(apps[0])))
+                    && hidden.allSatisfy(self.privateWindows)
             }
             func finish() {
                 let done = placed()
@@ -2727,7 +2838,7 @@ final class Watcher {
                 // desktop. One whose windows are there and only don't show yet is left: the next try finds them.
                 if !done {
                     for (app, target) in targets {
-                        if document {
+                        if hidden.contains(app) {
                             // Leave an unverified launch hidden unless the user took it back.
                             if self.launchedHidden.contains(app.processIdentifier) { app.hide() }
                         } else if self.strayed(app, from: target) {
@@ -2739,11 +2850,11 @@ final class Watcher {
                 if let id { emit(["id": id, "state": state, "moved": moved]) }
             }
             // A window that's stuck or has no verifiable position stays hidden.
-            if document && (apps.count != 1 || !self.privateWindows(apps[0])) {
-                if let id { emit(["id": id, "state": "unconfirmed"]) }
+            if !hidden.allSatisfy(self.privateWindows) {
+                if let id { emit(["id": id, "state": document ? "unconfirmed" : "no desktop"]) }
                 return
             }
-            apps.filter(\.isHidden).forEach { $0.unhide() }
+            apps.filter { $0.isHidden && self.parked[$0.processIdentifier]?.app == $0 }.forEach { $0.unhide() }
             if placed() { return finish() }
             Timer.scheduledTimer(withTimeInterval: 0.02, repeats: true) { timer in
                 if placed() || -started.timeIntervalSinceNow > 2 {
@@ -2810,7 +2921,7 @@ final class Watcher {
         place.app.hide()
         move(window, to: place.target)
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.moveSettle) { [self] in
-            if parked[pid] != nil, place.app.isHidden { place.app.unhide() }
+            if place.app.isHidden, privateWindows(place.app) { place.app.unhide() }
         }
         log("a new window of \(place.app.localizedName ?? "?") joined it on the agent's desktop")
     }
@@ -3282,6 +3393,7 @@ final class Watcher {
         AXUIElementSetAttributeValue(appElement(previous.processIdentifier), kAXFrontmostAttribute as CFString,
                                      kCFBooleanTrue)
         if tries == Self.putBackTries {
+            restoredFrom[app.processIdentifier] = Date()
             let over = (lost ?? previous).localizedName ?? "?"
             emit(["event": "focus", "app": app.localizedName ?? "?", "back": previous.localizedName ?? "?"])
             log("\(app.localizedName ?? "?") came forward over \(over), as \(why): put back")

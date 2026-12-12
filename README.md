@@ -195,8 +195,8 @@ sends each step to the engine, and answers with what changed. The engine reads a
 macOS accessibility tree, so an app doesn't have to be in front. A helper holds the private desktop, a virtual display
 where closed apps open out of your sight, and the notch app asks you when a step needs your say.
 
-- **[Staying out of your way](ucu/README.md#staying-out-of-your-way):** every action works in the background, and an app that comes forward by itself is put
-  back. Steps that need the real pointer wait until your hands are still, and give it back afterwards.
+- **[Staying out of your way](ucu/README.md#staying-out-of-your-way)** explains how UCU targets a window in the
+  background, protects your pointer and responds if an app brings itself forward.
 - **[The private desktop](ucu/README.md#the-private-desktop):** a virtual display of 1920 by 1200 that appears in System Settings > Displays while an agent
   needs it. Click an app's Dock icon and its windows come back to your screen.
 - **[Safari and Chrome](ucu/README.md#safari-and-chrome):** agents work in tabs of their own while you keep yours. Changing one of your tabs needs you to
@@ -350,16 +350,14 @@ components. After removing clients individually, `./ucu uninstall --all` also re
 ## FAQ
 
 **Will an agent ever interrupt me?**
-Rarely, and never in the middle of your typing. Reading, clicking and typing in an app happen in the background. Three
-things can reach you. A scroll or a drag at a position needs the real pointer, and a drag the front too, so UCU waits
-until you have done nothing for a moment, makes the step, and gives both back. A Touch ID sign-in in Safari needs
-Safari to be the app in front while your finger is read, which UCU does in a pause of yours with nothing on your
-screen moving. And when you have to act in an app yourself, such as to sign in, the agent brings that window to you
-and says what it needs.
+Most work runs in the background. Some apps can briefly show a window on launch or bring themselves forward.
+UCU tries to restore focus unless it detects that you switched apps. When you ask to see a window or need to
+act in it, the agent can bring it to you after you pause. Safari also needs focus briefly for Touch ID.
 
 **Does it move my mouse or take my keyboard?**
-No. Reading, clicking and typing work on apps in the background. The one exception is a scroll or a drag at a
-position, described above: the pointer goes back where you had it.
+By default, UCU sends clicks, scrolls and drags directly to the target window. Some controls ignore background
+input. UCU never retries a missed gesture with your pointer. If you explicitly request foreground control,
+UCU waits for a pause and gives control back when you resume working.
 
 **Which agents does it work with?**
 The installer supports Claude Code, Codex and opencode. Any other client that speaks MCP over stdio can

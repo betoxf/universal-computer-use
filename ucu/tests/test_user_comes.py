@@ -96,7 +96,7 @@ class TabInFrontTest(unittest.TestCase):
         proxy.safari(op="open", url="https://a.test")
         proxy.safari(op="away")
         proxy.safari(op="navigate", url="https://a.test/next")
-        self.assertIn("in front of the user", texts(proxy.safari(op="show")))
+        self.assertIn("in front of the user", texts(proxy.safari(op="show", user_requested=True)))
         self.assertEqual([call["url"] for call in proxy.safari_calls("navigate") if "own" in call], ["https://a.test/next"])
         self.assertEqual(len(proxy.safari_calls("open_tab")), 1)  # show after show leaves one tab, not a row of them
         self.assertEqual([call["window_id"] for call in proxy.safari_calls("close_window")], [900])
@@ -157,7 +157,7 @@ class PageDialogTest(unittest.TestCase):
     def test_a_tab_the_user_is_looking_at_keeps_its_dialogs(self):
         proxy = WatchingProxy(self)
         proxy.safari(op="open", url="https://a.test")
-        proxy.safari(op="show")
+        proxy.safari(op="show", user_requested=True)
         proxy.safari(op="read")
         read = proxy.safari_calls("read")[-1]
         self.assertEqual((read.get("plain"), read.get("calm")), (True, None))
@@ -189,7 +189,7 @@ class PageDialogTest(unittest.TestCase):
         proxy.chrome(op="open", url="https://a.test")
         proxy.chrome(op="read")
         self.assertEqual(proxy.chrome_calls("read")[-1].get("calm"), True)
-        proxy.chrome(op="show")
+        proxy.chrome(op="show", user_requested=True)
         proxy.chrome(op="read")
         read = proxy.chrome_calls("read")[-1]
         self.assertEqual((read.get("plain"), read.get("calm")), (True, None))
@@ -270,7 +270,7 @@ class RealDialogTest(unittest.TestCase):
     def shown(self):
         proxy = WatchingProxy(self)
         proxy.safari(op="open", url="https://a.test")
-        proxy.safari(op="show")
+        proxy.safari(op="show", user_requested=True)
         return proxy
 
     def test_reads_and_presses_a_dialog_in_a_tab_in_front_of_the_user(self):
@@ -343,7 +343,7 @@ class RealDialogTest(unittest.TestCase):
         self.up(proxy, {"text": "a.test says: Sure?", "buttons": ["Cancel", "OK"], "field": False})
         self.assertIn("a.test says: Sure?", texts(proxy.chrome(op="dialog")))
         self.assertEqual(proxy.commands("dialog")[-1]["dialog"], "Google Chrome")
-        proxy.chrome(op="show")  # on the user's screen it is theirs to answer
+        proxy.chrome(op="show", user_requested=True)  # on the user's screen it is theirs to answer
         self.assertTrue(proxy.chrome(op="dialog")["isError"])
 
 

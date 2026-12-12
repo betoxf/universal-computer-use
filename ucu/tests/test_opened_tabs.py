@@ -51,7 +51,7 @@ class OpenedNoteTest(unittest.TestCase):
     def test_in_a_window_the_user_has_too_a_new_tab_may_be_theirs(self):
         proxy = WatchingProxy(self)
         proxy.chrome(op="open", url="https://a.test")
-        proxy.chrome(op="show")
+        proxy.chrome(op="show", user_requested=True)
         self.opened(proxy, tabs=[self.TAB])
         said = texts(proxy.chrome(op="click", selector="a"))
         self.assertIn("A tab opened in the window during this step", said)

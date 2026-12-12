@@ -191,7 +191,8 @@ The first use of each app by a chat, and every refusal, goes to `~/Library/Logs/
 - `focus_window {app, title, unfullscreen?, activate?, user_requested?, ask?}` makes a window the main window.
   To bring it forward, pair `activate: true` with `user_requested: true` when you explicitly ask to see it, or
   with `ask` describing a step you need to take. The instructions appear on the window.
-- `move_to_desktop {app}` moves an app's windows to the agent's private desktop. The system file browser stays on yours.
+- `move_to_desktop {app}` moves an app's windows to the agent's private desktop. It leaves the active app and
+  the system file browser on your screen.
 - `safari {op, ...}` and `chrome {op, ...}`: work in Safari and Google Chrome in the agent's own tabs.
 - `ask_user {title, detail?, kind?, browser?, app?, window?, domain?, touch_id?, remember_key?}`: drops a non-activating
   black pill out of the MacBook notch so you can approve sensitive clicks (like "Continue with Google" or creating an API
@@ -239,32 +240,24 @@ the window, for up to `amount` seconds; without `text` it pauses for `amount` se
 neither number nor name, pass `xy` with pixels from a `look` screenshot: `click` and its kin, `scroll`, or `drag` with
 `to`, the place it ends.
 
-A scroll or a drag at a place takes the real pointer, and some apps take input only while they are in front. `act`
-makes those steps with the pointer, and brings the app to the front where it must. For an app that ignores steps made
-behind, the agent passes `front: true`:
+UCU sends scrolls and drags by `xy` to the window in the last reading. Both ends of a drag must fit in that
+window. The real pointer stays where it is. Some controls ignore a mouse-down in an inactive window, so check
+the result with `look`. If the gesture fails, try a numbered control. UCU never retries in the foreground.
 
-- None of this happens while you work. It waits until you have done nothing for a moment (1.5 seconds without a key,
-  a click or a scroll), for up to 8 seconds, and then tells the agent you are busy. An app that takes the keyboard
-  waits for a longer pause in your typing, 4 seconds without a key, because you type in bursts.
-- If you press a key while the app is in front for the agent's steps, the steps stop at the next one and your app
-  comes back. The agent's own keys go to its app alone, and don't count as yours.
-- A window stays where it is. One on the agent's desktop takes the pointer there, where you see none of it. For a
-  scroll that is all, and your app keeps the keyboard. For a drag, or with `front: true`, its app is also the active
-  one for the steps.
-- A window on your screen is raised over the others for the steps. Then your app, or the window of that app you were
-  in, is in front again.
-- The pointer is back where you had it afterwards, unless you moved it.
-- The front is taken only for the steps that need it, and given back before a `wait` step.
-- A step with the real pointer is made only if the window it is for is the one in front at that place.
-- A browser that holds your windows and the agent's own is never brought to the front for steps. A scroll works in
-  the agent's window where it is, and the browser tools do the rest.
-- If you click the app's window meanwhile, you have taken it over, and it stays as you have it. If you go to another
-  app, you stay there. Either way the remaining steps aren't made.
-- A window you are in already is worked in where it is.
-- One agent at a time has the front, across chats. A second one waits up to 8 seconds, then is told to try again.
-- If the server stops mid-step, `ucu-window` gives your app back by itself, 20 seconds after it last heard from it.
+UCU pauses native actions when it detects you working in the same app. If an app unexpectedly takes focus,
+UCU also holds off on further background actions in that app while you work during the next 10 seconds.
 
-A drag stays within one window: both of its places are in that window's picture.
+For an app that requires focus, use `front: true` with `user_requested: true` only if the user explicitly
+asks to lend the foreground and pointer. UCU checks the window number before it brings anything forward.
+
+- UCU waits up to 8 seconds for a pause of 4 seconds after a key and 1.5 seconds after pointer activity.
+  Holding a mouse button or a shortcut modifier also counts as activity.
+- Only one chat can borrow the foreground at a time. UCU checks the focused window between steps and the
+  window under each target point before sending real pointer input.
+- If you resume typing, moving the pointer, clicking or scrolling, UCU gives up the foreground and stops
+  before the next step. An event already sent can still take effect. If you switch apps, UCU leaves you there.
+- UCU returns control before a `wait` and at the end of the call. If the server stops responding, the window
+  helper returns control after 20 seconds without a check.
 
 A model's round trip costs far more than the action it asks for, so these are made to save them. A named element is
 looked up in the window as it is now, waited for briefly if a step before brings it, and found again if the window
@@ -308,9 +301,9 @@ hidden. Its windows go to that desktop, and its Dock icon shows it is running. M
 meanwhile. Some show a window in spite of being opened hidden, where they last had one: on the private desktop if an
 agent used the app there last, and otherwise on your screen for a moment. A hidden app shows itself wherever its
 windows are as soon as it comes forward, so UCU's apps live where showing shows you nothing, and a new window such an
-app opens joins it there at once. Agents read it, take screenshots and act on it as usual, clicks by position too. If your Mac can't make the
-private desktop, the app stays hidden instead, and goes back into hiding whenever it comes forward. A denied app stays
-closed.
+app opens joins it there at once. Agents read it, take screenshots and act on it as usual, clicks by position too.
+If UCU can't create a private desktop, it stops before launching or reopening the app. If placement fails after
+launch, UCU keeps the app hidden. A denied app stays closed.
 
 UCU runs shortcuts such as Command-N through the app's menu, even on a hidden app. Opening a document with
 `open-file` uses macOS to send it directly to the app, without borrowing your keyboard, pointer or clipboard.
@@ -340,11 +333,9 @@ link you clicked a few seconds ago, the Dock, a launcher or a script.
 While you are in an app a chat drives, one of the agent's windows out of sight can get the keyboard, such as its Chrome
 window when it is made or shown. Your window gets it back at once, so your typing lands where you can see it.
 
-When you ask to see the agent's work, `focus_window` with `activate: true` and `user_requested: true` brings that
-window from the private desktop to your screen and to the front, and the browser tools' `show` brings you the agent's
-window, which you both use from then on. Besides the steps that need an app in front (see `act` above), that is the
-only way UCU brings anything forward. A window comes with the keyboard, so neither happens while you type: UCU waits
-for 4 seconds without a key, for up to 8 seconds, and then tells the agent you are typing.
+When you ask to see the agent's work, the agent sets `user_requested: true` on `focus_window` with `activate: true`
+or on the browser's `show` step. Both wait for a pause in your typing and pointer activity. If UCU can't
+confirm a pause, it leaves your window in front.
 
 When the agent needs you to do something in a window, such as to sign in or type a password, it brings the window to
 you with `focus_window` and both `activate: true` and `ask`, or the browser tools' `show` with `text`. The window
@@ -368,7 +359,7 @@ then carries a label in the chat's color, "Waiting for you: Sign in", with a Don
 - While the label is there, a step of the agent's in that app waits while you type, click or scroll in it, and is
   refused if you don't pause within 8 seconds.
 
-"Doing nothing" means no key, click or scroll: reading or watching counts as idle.
+Reading or watching without touching the keyboard or pointer counts as idle.
 
 Every time an app comes forward during agent work, `~/Library/Logs/ucu/focus.log` says what UCU did, naming the apps but
 no window titles, and `ucu doctor` sums up the last day.
@@ -404,9 +395,8 @@ its windows come back to your screen, where you can watch the agent work in it, 
 goes by the icon you clicked and not by how long ago you clicked: a busy app comes forward more than a second after the
 click, and an agent's step in between changes nothing. The agent is told the app is on your screen and to leave it
 there. The same click brings the windows back when the app is in front already with its windows out of your sight,
-where nothing comes forward for it, and so does a click on the agent's preview of the app at the notch. If virtual displays are not available, apps are
-shown behind your windows instead. A window of an agent's own left there when the desktop goes, such as its browser
-window after a crash, goes to the Dock rather than onto your screen.
+where nothing comes forward for it, and so does a click on the agent's preview of the app at the notch.
+If a crash leaves an agent's browser window on a disappearing desktop, UCU sends that window to the Dock.
 
 Your windows come first. An app you had open that an agent moves to its desktop is back where it was when the chat's
 turn ends, as it is when you click it in the Dock. macOS moves windows about when a display comes or goes, so a window
@@ -683,7 +673,9 @@ Run `./ucu stats` for today's call counts, success rates, mean elapsed milliseco
 Use `./ucu stats --client codex` to see just Codex calls. The other filters are `claude` and `opencode`.
 Success means the tool returned without an MCP error. Retries count automatic attempts to find a changed element
 again or click it by position. Timing includes waits for the user. When the focus log is available, the report
-also summarizes focus changes across all clients over the last 24 hours.
+also summarizes the last 24 hours across all clients. It reports how often and for how long UCU borrowed the
+foreground, requests to show a window, and other apps coming forward. Restore requests count attempts, since
+macOS can refuse to switch back.
 
 `~/Library/Logs/ucu/stats.json` holds one local day's totals. The first call on a new day replaces them.
 The counters omit app names, arguments, results, chat titles and IDs. Concurrent calls share a lock. UCU skips

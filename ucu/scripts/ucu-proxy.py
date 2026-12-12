@@ -102,7 +102,7 @@ ALERT_COMMAND = ["log", "stream", "--style", "compact", "--level", "default", "-
                  'process == "systemsoundserverd" AND eventMessage CONTAINS "Incoming Request"']
 ALERT_LINE = re.compile(r"actionID 4096, inClientPID \d+\((.+?)\)")  # 4096 is the user's alert sound
 ALERT_LATE = 1  # seconds after a call in which a sound still belongs to it
-OPEN_TIMEOUT, SHOW_TIMEOUT = 50, 3  # seconds; the helper gives up on an app before OPEN_TIMEOUT
+OPEN_TIMEOUT = 50  # seconds; the helper gives up on an app before OPEN_TIMEOUT
 PARK_TIMEOUT, SHOT_TIMEOUT = 6, 15
 FULL_SCREEN_EXIT = 5  # seconds a window may take to leave full screen before it goes to the agent's desktop
 SITUATION_TIMEOUT = 1  # the helper answers from what it already knows
@@ -245,9 +245,12 @@ ASK_ELSEWHERE_NOTE = ("The app is in front of the user, in another of its window
 USER_AT_WORK = ("The user is doing what you asked of them in {} right now. Leave it to them: ask again with the same "
                 "words to wait for their Done.")
 DONE_NOTE = "[ucu: The user clicked Done on what you asked of them in {}. Go on there.]"
-TRY_FRONT_NOTE = "If the picture shows no change either, the app may take input only in front: pass `front: true`."
-UNREAD_NOTE = ("That is what can be read of it: a click by xy may have changed its picture, which `look` with "
-               "screenshot shows.")
+PRIVATE_INPUT = ("Couldn't verify the window or send a background gesture. Check it with look. "
+                 "Don't retry in front or use the real pointer.")
+FRONT_REQUEST = ("Keep working in the background. Set front and user_requested together only if the user explicitly "
+                 "asked to lend the foreground and pointer.")
+UNREAD_NOTE = "Check the picture with `look` and screenshot. An action by xy can change it without changing text."
+GESTURE_NOTE = "Sent to the background window. Verify the result with look. Some controls ignore inactive windows."
 SIGN_IN_NOTE = ("This page has a password field. Read it first: if a saved account, \"Continue as…\" or another "
                 "one-click sign-in is there, click that yourself. Only if a password is truly required, call `vault` "
                 "(op: \"fill\"), which fills a saved login, in Safari one of the accounts it has saved in Passwords at "
@@ -289,8 +292,9 @@ FULL_SCREEN_STUCK = ("{} is in full screen on a Space the user isn't looking at,
 FOLDER_NOTE = ("The system file browser shares the user's desktop. Use filesystem tools to inspect folders, share "
                "a link to show a path, or use act with one open-file step in the destination app. "
                "Use user_requested only if the user explicitly asked to work in the file browser.")
-SHOWN_NOTE = ("[ucu: {} was hidden, and some input needs a window on screen, so ucu moved it where it can take that "
-              "input without the user seeing it. Repeat the action.]")
+NO_PRIVATE_WINDOW = ("Couldn't verify a private desktop for {}. The window stays hidden. "
+                     "Use a numbered control or try again later.")
+INPUT_UNKNOWN = "Couldn't verify that the user paused. Left their window and keyboard alone."
 BROWSER_NOTE = ("[ucu: The user is working in {}, and this acts on the window they are in. Use the `{}` tool instead: "
                 "it works in your own window.]")
 OWN_BROWSER = "Your own {} window works out of the user's sight already: use the `{}` tool."
@@ -340,10 +344,9 @@ element's name, act on it by `name` without looking first.
 - With several windows, pass part of a title as `window`. Calls for different apps can run together.
 - Inspect folders with filesystem tools. Use a single `open-file` step in the target app for a local document, \
 then `look` to verify. Never use the file browser, Go to Folder or foreground retries as a workaround.
-- Everything works in the background. A scroll or drag by `xy` takes the real pointer, and a drag the front too: \
-`act` takes them once the user is idle, and gives them back after. If steps by `xy` change nothing in an app's \
-picture, it may take input only in front: do them again with `front: true`. When `act` says the user is busy, do \
-other work and try again, or ask them.
+- Keep clicks, scrolls and drags in the background. Check the picture for changes. Never retry a missed step in \
+front. Use `front: true` with `user_requested: true` only if the user explicitly asks to lend the foreground and \
+pointer. When the user is busy, do other work.
 - Use focus_window with activate and user_requested only when the user asks to see a window. If they have to \
 act in it, such as to sign in, use activate with `ask` describing their step. In browsers use `show` with \
 `text`. These instructions appear on the window with a Done button. The call waits and says what changed. \
@@ -388,8 +391,8 @@ WINDOW_TOOLS = [
                     "instead of on. Actions: " + ", ".join(SIMPLE_STEPS) + ", type/set-value/select (text), scroll "
                     "(direction, optional amount). Without on: press (keys like cmd+n), menu (text like File > New), "
                     "wait (amount seconds or until text), or open-file (absolute path in text, sole step, private app). "
-                    "For pixels click or scroll at xy:[x,y] or drag from xy to `to`. Pixel scrolls, drags and front:true "
-                    "may borrow focus while idle. Set user_requested only for explicit file browser UI requests.",
+                    "Click or scroll at xy:[x,y] or drag from xy to `to`. Set user_requested only for explicit requests "
+                    "to drive the file browser or use front:true (real pointer and focus).",
      "inputSchema": {"type": "object", "required": ["app", "steps"], "properties": {
          "app": APP_PROPERTY, "window": WINDOW_PROPERTY, "front": {"type": "boolean"},
          "user_requested": {"type": "boolean"},
@@ -428,9 +431,8 @@ WINDOW_TOOLS = [
                     "last tab. Changing a tab of the user's needs allow_user_tab, and the one they are viewing also "
                     "allow_current_tab: only if they asked. Clicks are made by script, which some pages ignore. "
                     "`upload` puts files (`paths`) in a file input (ref, or selector, default the first) or "
-                    "drops them on an element, with no picker: confirm with the user first. `show` brings your tab to "
-                    "the user, only when they ask or must act in it: `text` says there what to do and waits for their "
-                    "Done. "
+                    "drops them on an element, with no picker: confirm with the user first. Use `show` only with "
+                    "user_requested:true if asked to show it, or text for a human step (waits for Done). "
                     "`away` moves it to your private desktop until your turn ends, for a page that stalls or "
                     "ignores your clicks: there `click` with `real` presses for real. Your page's own dialogs never "
                     "stop it: a confirm or prompt is cancelled and reported, unless the step has `dialogs` "
@@ -448,15 +450,15 @@ WINDOW_TOOLS = [
          "max_chars": {"type": "integer"},
          "paths": {"type": "array", "items": {"type": "string"}}, "timeout_seconds": {"type": "number"},
          "dialogs": {"enum": ["accept", "dismiss"]}, "dialog_text": {"type": "string"},
-         "answer": {"type": "string"},
+         "answer": {"type": "string"}, "user_requested": {"type": "boolean"},
          "allow_user_tab": {"type": "boolean"}, "allow_current_tab": {"type": "boolean"},
          "steps": {"type": "array", "items": {"type": "object"}}}}},
 ]
 WINDOW_TOOLS.append(
     {"name": "chrome",
      "description": "The `safari` tool in Google Chrome, where your tabs are in a window of your own, on your private "
-                    "desktop while you work. `show` brings that window to the user's screen, where they use it "
-                    "while you keep working in it, and `hide` takes it back. look and act reach it with its title "
+                    "desktop while you work. `show` requires user_requested:true or text as in Safari. "
+                    "`hide` takes it back. look and act reach it with its title "
                     "as `window`. For an extension's "
                     "popup, open chrome-extension://<id>/<its page> in your tab: a popup closes once Chrome loses "
                     "focus.",
@@ -1603,14 +1605,16 @@ class BrowserWorkspace:
         if point:
             self.server.windows.send({"cursorTo": point})
 
-    def press(self, result):
+    def press(self, result, number):
         """Press where a `real` click found its element, as a user would, which a page can't tell from one. Then
         the agent's click counts where a click made by script is ignored."""
         point = result.pop("point", None)
         if not point:
             raise RuntimeError("That page isn't in sight, so there is nowhere to press.")
+        if not isinstance(number, int) or number <= 0:
+            raise RuntimeError("Couldn't identify the private browser window. No click was sent.")
         self.server.windows.send({"ours": self.app})  # a press can bring the browser forward
-        self.server.point_click(self.app, point, {"do": "click"})
+        self.server.point_click(self.app, point, {"do": "click"}, f"w-{number}")
         result["real"] = True
 
     def explain(self, message):
@@ -1649,13 +1653,19 @@ class BrowserWorkspace:
         windows = self.call({"op": "list"})
         if self.window is not None and any(window["window_id"] == self.window for window in windows):
             return self.window, False
-        state = self.server.open_hidden(self.app, quiet=True, desktop=self.tool == "chrome")
         request = {"op": "create_window", "mark": uuid.uuid4().hex}
         if self.tool == "chrome":
-            # Nobody was using Chrome, so its windows can wait on the desktop, where the new one shows up too.
-            if state in ("opened", "reopened"):
-                self.server.windows.ask({"park": [self.app]}, PARK_TIMEOUT)
             request["bounds"] = self.place = self.desktop_place()
+            if not self.place:
+                raise RuntimeError("No private desktop is available. No browser window was created.")
+        state = self.server.open_hidden(self.app, quiet=True, desktop=self.tool == "chrome")
+        if self.tool == "chrome":
+            if state in ("opened", "reopened"):
+                parked = self.server.windows.ask({"park": [self.app], "onlyHidden": True}, PARK_TIMEOUT) or {}
+                if parked.get("state") != "parked":
+                    raise RuntimeError(NO_PRIVATE_WINDOW.format(self.app))
+            elif state != "running":
+                raise RuntimeError("Couldn't verify the browser. No window was created.")
         # The agent needn't hear about the window it made, nor that making it brought Chrome forward, which the
         # extension does without.
         self.server.windows.expect(self.app, "window")
@@ -1712,10 +1722,15 @@ class BrowserWorkspace:
         Chrome's aren't, so Chrome's window is found where it was put."""
         if self.tool == "safari":
             return self.window
+        matches = []
         for window in Engine.run("list-windows", "--app", self.app) or []:
             box, number = window.get("bounds") or {}, re.fullmatch(r"w-(\d+)", str(window.get("id")))
             if number and self.place and all(abs(box.get(axis, -1e9) - self.place[axis]) < 4 for axis in "xy"):
-                return int(number.group(1))
+                matches.append(int(number.group(1)))
+        if len(matches) == 1:
+            return matches[0]
+        if matches:
+            raise RuntimeError("Several browser windows share that position. Couldn't identify the private window.")
         raise RuntimeError(f"Your {self.app} window isn't on your desktop, so it can't be captured. If the user hid "
                            f"{self.app}, its tabs still work.")
 
@@ -1824,8 +1839,8 @@ class BrowserWorkspace:
         if op == "dialog":  # nothing in the page answers while one is up, so the page isn't asked
             with self.lock:
                 return self.dialog_step(arguments)
-        if op in ("navigate", "click", "type", "upload"):  # the agent goes on in the page: nothing is asked any more
-            self.server.resume(self.app)
+        if op in self.CHANGES:
+            self.server.resume(self.app, keep_ask=op == "eval")
         asked, self.stalled = None, False
         with self.lock:
             note = None if op == "list" else self.follow(op, arguments)
@@ -1889,7 +1904,8 @@ class BrowserWorkspace:
                     raise RuntimeError("A real click works in your own window, on your private desktop.")
                 result = self.go(request) if op == "navigate" else self.call(request, timeout=timeout)
                 if real:
-                    self.press(result)
+                    self.find_place()
+                    self.press(result, self.window_number())
                 self.point_out(result)
                 if op == "read" and isinstance(result.get("content"), list) and arguments.get("what") == "interactive":
                     result["content"] = interactive_lines(result["content"], result.get("url"))
@@ -2020,7 +2036,7 @@ class BrowserWorkspace:
         return result
 
     def reveal_quietly(self):
-        """Chrome's window works on the agent's desktop while the chat works; without a desktop it works hidden."""
+        """Keep Chrome's window hidden if its private desktop is unavailable."""
         if self.tool == "chrome":
             try:
                 self.reveal()
@@ -2169,7 +2185,10 @@ class SafariWorkspace(BrowserWorkspace):
                 if mutating:
                     self.guard(theirs, arguments)
                 result = self.call({**request, **theirs, "vigil": True}, timeout=timeout, secret=secret)
-            self.point_out(result)
+            if request.get("real"):
+                self.press(result, (page or theirs)["window_id"])
+            else:
+                self.point_out(result)
             return result
 
     def out_of_sight(self, request):
@@ -2241,8 +2260,8 @@ class SafariWorkspace(BrowserWorkspace):
         if op == "dialog":  # nothing in the page answers while one is up, so the page isn't asked
             with self.lock:
                 return self.dialog_step(arguments)
-        if op in ("navigate", "click", "type", "upload"):  # the agent goes on in the page: nothing is asked any more
-            self.server.resume(self.app)
+        if op in self.CHANGES:
+            self.server.resume(self.app, keep_ask=op == "eval")
         asked, shown, self.stalled = None, None, False
         with self.lock:
             self.settle()
@@ -2329,7 +2348,7 @@ class SafariWorkspace(BrowserWorkspace):
                     result = self.call({**request, **theirs, "vigil": True}, timeout=timeout)
                     note = self.asleep(op, result, self.WAKE_THEIRS)
                 if real:
-                    self.press(result)
+                    self.press(result, page["window_id"])
                 self.point_out(result)
                 if op == "read" and isinstance(result.get("content"), list) and arguments.get("what") == "interactive":
                     result["content"] = interactive_lines(result["content"], result.get("url"))
@@ -2880,53 +2899,35 @@ class Front:
     """An app's window in front of the user's for an agent's steps, for as long as they need it and no longer: see
     Server.borrow. It is taken for the first step that needs it and given back before a wait and after the last."""
 
-    def __init__(self, server, app, title, always, steps):
+    def __init__(self, server, app, title, requested):
         self.server, self.app, self.title = server, app, title
-        self.always = always  # the agent asked for every step: the app takes input only in front
-        # A scroll goes to the window under the pointer, in front or not, so for scrolls alone the pointer is all
-        # that is taken where ucu-window can do with that. A drag presses, which brings its app to the front.
-        self.pointer_only = not always and not any(isinstance(step, dict) and step.get("do") == "drag"
-                                                   for step in steps)
-        self.state, self.turn, self.used = None, None, False
-        self.came_forward = False  # the app was in front for a step, and not just the pointer over its window
+        self.requested = requested
+        self.state, self.turn, self.came_forward = None, None, False
 
-    def needs(self, step):
-        kind = step.get("do")
-        return self.always or kind == "drag" or (kind == "scroll" and "xy" in step)
-
-    def take(self):
+    def take(self, window):
         """Bring it to the front, if it isn't lent already. Return whether its window may have moved."""
-        if self.state:
+        if not self.requested or self.state:
             return False
+        found = re.fullmatch(r"w-([1-9]\d*)", str(window))
+        if not found:
+            raise ToolError("Can't verify which window to bring forward. Read the window again.")
         self.turn = self.server.front_turn()
         try:
-            self.state = self.server.borrow(self.app, self.title, self.pointer_only)
+            self.state = self.server.borrow(self.app, self.title, int(found.group(1)))
         except ToolError:
             self.turn.close()
             raise
         if self.state == "borrowed" and not self.came_forward:  # said once, however often it comes
             self.server.windows.note(BORROWED_NOTE.format(self.app))
-        self.used = True
-        self.came_forward = self.came_forward or self.state != "pointer"
+        self.came_forward = self.came_forward or self.state == "borrowed"
         return self.state == "borrowed"
 
-    def raise_window(self):
-        """With the pointer alone a window stays as it is among its app's windows, and on the agent's desktop they
-        are all in one place, so another may be over it. Bring the app to the front after all, which raises the
-        window. Return whether that was there to try."""
-        if self.state != "pointer":
-            return False
-        self.give()
-        self.pointer_only = False
-        self.take()
-        return True
-
-    def give(self):
+    def give(self, interrupted=False):
         """Give the user's app back. Return whether there was anything to give."""
         if not self.state:
             return False
         try:
-            if self.state == "borrowed":  # what the last step sent is still on its way to the app
+            if self.state == "borrowed" and not interrupted:  # the last step can be on its way to the app
                 time.sleep(FRONT_DWELL)
             self.server.give_back(self.app)
         finally:
@@ -2941,10 +2942,6 @@ class ToolError(Exception):
     has `at`, the step that it stopped, and `on`, that step's element."""
     code = raw = at = on = None
     needs_place = False
-
-
-class Covered(ToolError):
-    """Another window is in front at the place of a step with the real pointer."""
 
 
 class Gone(ToolError):
@@ -3472,10 +3469,6 @@ class Server:
             apps = [name if times == 1 else f"{name} ({times} times)"
                     for name, times in collections.Counter(names).items()]
             notes.append(ALERT_NOTE.format(" and ".join(apps)))
-        # A hidden app turns down some actions with its alert sound, such as opening its settings.
-        if any(app_key(name) in self.hidden_apps and app_key(name) not in self.parked_apps for name in names):
-            notes.append(SHOWN_NOTE.format(" and ".join(self.hidden_apps.values())))
-            threading.Thread(target=self.put_hidden_apps_on_desktop, daemon=True).start()
         return notes
 
     def run_tool(self, name, arguments):
@@ -3502,6 +3495,15 @@ class Server:
         if name == "act":
             return self.act(arguments)
         if name in self.browsers:
+            # A batched show needs its own reason. Text for a different step is not a handoff.
+            steps = arguments.get("steps")
+            for step in steps if isinstance(steps, list) else [arguments]:
+                if not isinstance(step, dict) or step.get("op") != "show":
+                    continue
+                text = step.get("text")
+                if step.get("user_requested") is not True and not (isinstance(text, str) and text.strip()):
+                    raise ToolError("The tab stayed in the background. Use show with user_requested: true only "
+                                    "if the user asked to see it, or with text describing a required human step.")
             try:
                 return self.browsers[name].run(arguments)
             finally:
@@ -3679,6 +3681,7 @@ class Server:
         app = arguments.get("app")
         title = arguments.get("window")
         if app and title:
+            self.quiet(app)
             self.windows.send({"allow": str(app)})
             with self.lock:
                 self.hidden_apps.pop(app_key(app), None)
@@ -4157,8 +4160,6 @@ class Server:
         real = workspace.tool == "safari"  # there a click made by script opens no sheet
         found = workspace.tab_op({"op": "click_auth_option", "method": "passkey", "real": real}, arguments,
                                  mutating=True)
-        if real:
-            workspace.press(found)
         out.update(clicked=found.get("clicked"), shown=True, note=TOUCH_SHOWN)
         return [{"type": "text", "text": json.dumps(out, ensure_ascii=False)}]
 
@@ -5039,6 +5040,8 @@ class Server:
         if not quiet if desktop is None else desktop:
             request["desktopFirst"] = True
         reply = self.windows.ask(request, OPEN_TIMEOUT) or {}
+        if reply.get("state") == "no desktop":
+            raise ToolError("No private desktop is available. UCU didn't launch or reopen the app.")
         if reply.get("state") in ("opened", "reopened") and not quiet:
             # A hidden app shows itself, wherever its windows are, whenever it comes forward, so ucu's apps live on the
             # agent's desktop, where showing shows the user nothing. Without one they stay hidden.
@@ -5069,21 +5072,17 @@ class Server:
                 self.hidden_apps.pop(app_key(name), None)
                 self.parked_apps.discard(app_key(name))
 
-    def put_hidden_apps_on_desktop(self):
-        """Give the apps ucu hid a window on screen: on the agent's desktop, or else behind the user's windows."""
+    def put_hidden_app_on_desktop(self, app):
+        """Only retry the requested app. Failure must never reveal it on the user's display."""
+        key = app_key(app)
         with self.lock:
-            names = [name for key, name in self.hidden_apps.items() if key not in self.parked_apps]
-        if not names:
-            return False
-        reply = self.windows.ask({"park": names, "onlyHidden": True}, PARK_TIMEOUT)
+            if key not in self.hidden_apps or key in self.parked_apps:
+                return False
+        reply = self.windows.ask({"park": [app], "onlyHidden": True}, PARK_TIMEOUT)
         if not reply or reply.get("state") != "parked":
-            with self.lock:
-                for name in names:
-                    self.hidden_apps.pop(app_key(name), None)
-            self.windows.ask({"show": names}, SHOW_TIMEOUT)
-            return True
+            raise ToolError(NO_PRIVATE_WINDOW.format(app))
         with self.lock:
-            self.parked_apps.update(map(app_key, names))
+            self.parked_apps.add(key)
         return bool(reply.get("moved"))
 
     def move_to_desktop(self, app):
@@ -5096,11 +5095,15 @@ class Server:
             return DENIED.format(app), True
         if state == "viewer":
             return FOLDER_NOTE, True
+        if state == "active":
+            return f"{app} is the user's active app. Its windows stayed in place.", True
         if state not in ("running", "opened", "reopened"):
             return "Couldn't identify the target app. No windows were moved.", True
         reply = self.windows.ask({"park": [app]}, PARK_TIMEOUT) or {}
+        if reply.get("state") == "active":
+            return f"{app} is the user's active app. Its windows stayed in place.", True
         if reply.get("state") != "parked":
-            return "There is no agent desktop on this Mac, so the windows stayed where they are.", True
+            return "Couldn't verify the window on a private desktop. Check list_windows before retrying.", True
         with self.lock:
             self.hidden_apps[app_key(app)] = app
             self.parked_apps.add(app_key(app))
@@ -5131,6 +5134,8 @@ class Server:
         reply = self.windows.ask({"park": [app], "onlyFullScreen": True}, PARK_TIMEOUT + FULL_SCREEN_EXIT) or {}
         if reply.get("state") in (None, "none"):
             return False
+        if reply.get("state") == "active":
+            raise ToolError(f"{app} is the user's active app. Its windows stayed in place.")
         if reply.get("state") != "parked":
             raise ToolError(FULL_SCREEN_STUCK.format(app))
         with self.lock:
@@ -5216,6 +5221,8 @@ class Server:
             raise ToolError("Pass at least one step.")
         if any(isinstance(step, dict) and step.get("do") == "open-file" for step in steps):
             return self.open_file(arguments, steps)
+        if arguments.get("front") and (arguments["front"] is not True or arguments.get("user_requested") is not True):
+            raise ToolError(FRONT_REQUEST)
         app = self.use(arguments.get("app"), title, allow_viewer=arguments.get("user_requested") is True)
         key = (app_key(app), title)
         window = self.window_id(app, title) if title else None
@@ -5226,7 +5233,7 @@ class Server:
         workspace = self.browser_of(app_key(app))
         if any(isinstance(step, dict) and step.get("do") != "wait" for step in steps):
             self.resume(app)
-        front = Front(self, app, title, bool(arguments.get("front")), steps)
+        front = Front(self, app, title, arguments.get("front") is True)
         try:
             return self.run_act(app, window, key, seen, before, view, steps, workspace, front)
         finally:
@@ -5257,10 +5264,13 @@ class Server:
                 # screen meanwhile, and the app comes forward again for what follows.
                 if step.get("do") == "wait":
                     front.give()
-                elif front.needs(step) and front.take():
+                elif front.take(view.window):
                     view = self.read(app, window)  # its window came to the user's screen: every place is another
-                if front.state in ("borrowed", "front"):  # with the pointer alone, the user's app stays in front
+                if front.state:
                     self.still_front(app)
+                    ending = min(ending, index + 1)  # check for user input between foreground steps
+                elif step.get("do") != "wait" and self.at_work(app):
+                    raise ToolError(f"The user is working in {app}. Leave their input alone and try again later.")
                 if ending > index:
                     view, index = self.run_steps(app, window, before, view, steps, index, ending)
                     continue
@@ -5272,23 +5282,18 @@ class Server:
                 elif step.get("do") == "wait":
                     view = fresh = self.wait_for(app, window, step)
                 else:
-                    try:
-                        view = self.click_at(app, window, view, step, front=front.state)
-                    except Covered:
-                        if not front.raise_window():
-                            raise
-                        view = self.click_at(app, window, self.read(app, window), step, front=front.state)
+                    view = self.click_at(app, window, view, step, front=front.state)
                 index += 1
             except ToolError as error:
-                front.give()  # before the window is read for what the failure says
+                front.give(interrupted=True)  # before the window is read for what the failure says
                 raise self.failed(app, window, key, seen, before, steps, index, error) from None
         if front.give():
             fresh = None  # the last reading is of the window where it is from now on
         said = self.settled(app, window, key, before, whole=seen is None, fresh=fresh)
-        if said.startswith("No change") and any("xy" in step for step in steps):
+        if not front.requested and any(s.get("do") in ("drag", "scroll") and "xy" in s for s in steps):
+            said += " " + GESTURE_NOTE
+        elif said.startswith("No change") and any("xy" in step for step in steps):
             said += " " + UNREAD_NOTE  # a picture or a screen in another computer changes without a word of it
-            if not front.came_forward:  # also after a scroll with the pointer alone, which some apps ignore
-                said += " " + TRY_FRONT_NOTE
         return [{"type": "text", "text": said}]
 
     # --- asking the user to act in a window ---------------------------------
@@ -5402,7 +5407,16 @@ class Server:
             return None if said.startswith("No change in ") else said
         return read, tell
 
-    def resume(self, app):
+    def at_work(self, app):
+        reply = self.windows.ask({"atWork": app}, 5) or {}
+        if reply.get("interrupted"):
+            raise ToolError(f"{app} recently took focus while the user was working. Wait for a pause before continuing.")
+        active = reply.get("atWork")
+        if not isinstance(active, bool):
+            raise ToolError(INPUT_UNKNOWN)
+        return active
+
+    def resume(self, app, keep_ask=False):
         """The agent goes on working in an app: what it asked of the user there is no longer on the window. If the
         user is at it this moment, typing or clicking in that app, a step of the agent's would land in the middle
         of what they do, a password perhaps. So it waits for them to pause, and is refused if they don't."""
@@ -5412,10 +5426,12 @@ class Server:
         if self.asked != app_key(app):
             return
         until = time.monotonic() + BORROW_WAIT
-        while (self.windows.ask({"atWork": app}, 5) or {}).get("atWork"):
+        while self.at_work(app):
             if time.monotonic() > until:
                 raise ToolError(USER_AT_WORK.format(app))
             time.sleep(0.3)
+        if keep_ask:  # an evaluation can be a read, but it can also change the page while the user is typing
+            return
         self.windows.send({"ask": "", "app": app})
         self.asked = None
         self.windows.over(app)
@@ -5437,13 +5453,12 @@ class Server:
                     raise ToolError(FRONT_TAKEN) from None
                 time.sleep(0.1)
 
-    def borrow(self, app, title, pointer_only=False):
+    def borrow(self, app, title, number):
         """Bring the app's window to the front for steps that need it. ucu-window does it only once the user has done
         nothing for a moment, and gives their app back by itself if this server never does. Return "borrowed", or
-        "front" when the user was in that window already, where the agent works with them, or "pointer" when
-        only the pointer goes to a window on the agent's desktop, which `pointer_only` allows."""
+        "front" when the user was in that window already."""
         self.windows.start()
-        asked = {"borrow": app, "window": title or "", "wait": BORROW_WAIT, "pointerOnly": pointer_only}
+        asked = {"borrow": app, "window": title or "", "wait": BORROW_WAIT, "number": number}
         reply = self.windows.ask(asked, BORROW_WAIT + 5) or {}
         if reply.get("state") == "busy":
             raise ToolError(USER_BUSY.format(reply.get("front") or "another app", app))
@@ -5453,7 +5468,7 @@ class Server:
             raise ToolError(OWN_FRONT.format(app))
         if not reply:
             raise ToolError(NO_BORROW.format(app))
-        if reply.get("state") not in ("front", "borrowed", "pointer"):
+        if reply.get("state") not in ("front", "borrowed"):
             raise ToolError(f"{app} couldn't come to the front for these steps.")
         return reply["state"]
 
@@ -5462,8 +5477,10 @@ class Server:
         keyboard does, and refuse if none comes. A window that comes forward takes the keyboard with it."""
         self.windows.start()
         reply = self.windows.ask({"quiet": True, "wait": BORROW_WAIT}, BORROW_WAIT + 2)
-        if reply is not None and reply.get("quiet") is False:
+        if reply and reply.get("quiet") is False and reply.get("typing") is not False:
             raise ToolError(USER_TYPING.format(app))
+        if not reply or reply.get("quiet") is not True:
+            raise ToolError(INPUT_UNKNOWN)
 
     def give_back(self, app):
         reply = self.windows.ask({"giveBack": True}, 5) or {}
@@ -5471,20 +5488,21 @@ class Server:
             self.user_took([app])
             self.windows.note(TOOK_OVER_NOTE.format(app))
 
-    def still_front(self, app, at=None, number=None, in_front=True):
-        """Steps with the real pointer land wherever the user is, and on whatever window is in front at their place.
-        So they stop once the user is somewhere else, unless the app needn't be `in_front` for them, and a step at a
-        place isn't made when the window there is another than the one it is for: `number` is the window server's
-        number for that one."""
+    def still_front(self, app, at=None, number=None):
+        """Verify the borrowed window still has focus and a pointer step would reach that exact window."""
         asked = {"front": True, **({"at": [round(at[0]), round(at[1])]} if at else {})}
         reply = self.windows.ask(asked, 5) or {}
         front = reply.get("front")
         if reply.get("typed"):
             raise ToolError(USER_TYPED.format(app))
-        if in_front and front and app_key(front) != app_key(app) and not self.same_app(front, app):
+        if reply.get("interrupted"):
+            raise ToolError("The user resumed working. Stopped before the next step.")
+        if not front or reply.get("held") is not True or (at and (not number or "top" not in reply)):
+            raise ToolError("Couldn't verify the foreground window. Stopped before the next step.")
+        if app_key(front) != app_key(app) and not self.same_app(front, app):
             raise ToolError(LEFT_FRONT.format(front, app))
-        if at and number is not None and reply.get("top", number) != number:
-            raise Covered(COVERED.format(app))
+        if at and reply["top"] != number:
+            raise ToolError(COVERED.format(app))
 
     @staticmethod
     def same_app(shown, asked):
@@ -5712,7 +5730,7 @@ class Server:
 
     def on_screen(self, app, window, view):
         """A click by position needs a window on screen, which may move the app and with it every position."""
-        if app_key(app) in self.hidden_apps and self.put_hidden_apps_on_desktop():
+        if self.put_hidden_app_on_desktop(app):
             return self.read(app, window)
         return view
 
@@ -5735,8 +5753,19 @@ class Server:
         if front:  # the real pointer acts on whatever is there, so each place is checked first
             found = re.fullmatch(r"w-(\d+)", str(view.window))
             for xy in (step["xy"], step["to"]) if kind == "drag" else (step["xy"],):
-                self.still_front(app, place(xy), int(found.group(1)) if found else None, front != "pointer")
+                self.still_front(app, place(xy), int(found.group(1)) if found else None)
             self.front_step(kind, place(step["xy"]), step, place)
+        elif kind in ("scroll", "drag"):
+            found = re.fullmatch(r"w-([1-9]\d*)", str(view.window))
+            if not found:
+                raise ToolError(PRIVATE_INPUT)
+            request = {"gesture": app, "window": int(found.group(1)), "at": [v / scale for v in step["xy"]]}
+            if kind == "drag":
+                request["to"] = [v / scale for v in step["to"]]
+            else:
+                request["wheel"] = self.wheel(step)
+            if (self.windows.ask(request, 5) or {}).get("sent") is not True:
+                raise ToolError(PRIVATE_INPUT)
         else:
             self.point_click(app, place(step["xy"]), step, view.window)
         return view
@@ -5753,14 +5782,20 @@ class Server:
                       if isinstance(found, dict) and found.get("id") == view.window), None)
         return frame if isinstance(frame, dict) and {"x", "y", "width", "height"} <= set(frame) else None
 
+    @staticmethod
+    def wheel(step):
+        lines = step.get("amount", 3)
+        if type(lines) is not int or not 0 < lines < 2 ** 31:
+            raise ToolError("Use a positive integer scroll amount.")
+        return {"up": (0, lines), "down": (0, -lines), "left": (-lines, 0), "right": (lines, 0)}.get(
+            step.get("direction"), (0, -lines))
+
     def front_step(self, kind, point, step, place):
         """A step with the real pointer, in an app that is in front for it."""
         self.windows.send({"cursorTo": point})
         xy = f"{point[0]:.0f},{point[1]:.0f}"
         if kind == "scroll":
-            lines = float(step.get("amount") or 3)
-            dx, dy = {"up": (0, lines), "down": (0, -lines), "left": (-lines, 0), "right": (lines, 0)}.get(
-                str(step.get("direction") or "down"), (0, -lines))
+            dx, dy = self.wheel(step)
             entry = {"command": "mouse-wheel", "args": {"x": round(point[0]), "y": round(point[1]), "dx": dx, "dy": dy}}
         elif kind == "drag":
             to = place(step["to"])
@@ -5800,7 +5835,7 @@ class Server:
             # window at that place, and where it has, nothing tells which of them it would click.
             if not aimed or getattr(error, "code", None) != "INVALID_ARGS" or "window_id" not in str(error.raw):
                 raise
-            if self.shares_place(app, window, point):
+            if self.browser_of(app_key(app)) or self.shares_place(app, window, point):
                 raise ToolError(OLD_ENGINE_CLICK.format(app)) from None
             _ran, failure = Engine.batch([{"command": "mouse-click", "args": args}])
         if failure:
