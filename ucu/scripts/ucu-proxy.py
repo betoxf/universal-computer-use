@@ -291,6 +291,7 @@ NOTCH_ASKS = ("The notch is asking the user something, or can't say that it isn'
               "on whatever is on top, which the notch is. Wait for their answer. A step that needs no pointer, without "
               "`front`, still works.")
 PROMPTS = ("approve", "choose", "vault_request", "vault_resolve", "vault_delete")  # what can open a prompt at the notch
+POINTER_HOLD = 10  # seconds a step with the real pointer keeps prompts back at most, if this server ends meanwhile
 NOTCH_KEYS = ("{} is how the user answers a prompt at the notch (Control-Option-Return allows, Control-Option-Escape "
               "denies), so no step presses it.")
 OWN_APP = ("{} is ucu's own notch app, where the user answers what you ask them. No tool reads it or acts in it, "
@@ -1009,17 +1010,23 @@ class IslandClient:
             with self.pointer:
                 self.prompts -= 1
 
-    def asking(self):
-        """Whether a prompt, this chat's or another's, is waiting at the notch for the user's answer. A daemon that
-        isn't running has none. One that doesn't say, as from before it could, is taken to have one."""
+    def asking(self, hold):
+        """Whether a prompt, this chat's or another's, is waiting at the notch for the user's answer. When none is,
+        none opens for `hold` seconds, or until this is asked with 0. A daemon that isn't running has none. One that
+        doesn't say, as from before it could, is taken to have one."""
         if self.prompts:
             return True
         if not ISLAND_SOCKET.exists():
             return False
         try:
-            return self._connect_and_send({"op": "asking"}, 2.0).get("asking") is not False
-        except (FileNotFoundError, ConnectionRefusedError):
-            return False
+            try:
+                reply = self._connect_and_send({"op": "asking", "hold": hold}, 2.0)
+            except (FileNotFoundError, ConnectionRefusedError):
+                # It has just quit, as after an update, and what it asked is about to open in the next one.
+                if not self.ensure_started():
+                    return False
+                reply = self._connect_and_send({"op": "asking", "hold": hold}, 2.0)
+            return reply.get("asking") is not False
         except (OSError, ValueError, RuntimeError, AttributeError):
             return True
 
@@ -5890,12 +5897,15 @@ class Server:
             return frame["x"] + xy[0] / scale, frame["y"] + xy[1] / scale
         if front:  # the real pointer acts on whatever is there, so each place is checked first
             found = re.fullmatch(r"w-(\d+)", str(view.window))
-            with self.island.pointer:  # and no prompt of this chat opens at the notch until the step is made
-                if self.island.asking():
+            with self.island.pointer:  # and no prompt opens at the notch until the step is made
+                if self.island.asking(hold=POINTER_HOLD):
                     raise ToolError(NOTCH_ASKS)
-                for xy in (step["xy"], step["to"]) if kind == "drag" else (step["xy"],):
-                    self.still_front(app, place(xy), int(found.group(1)) if found else None)
-                self.front_step(kind, place(step["xy"]), step, place)
+                try:
+                    for xy in (step["xy"], step["to"]) if kind == "drag" else (step["xy"],):
+                        self.still_front(app, place(xy), int(found.group(1)) if found else None)
+                    self.front_step(kind, place(step["xy"]), step, place)
+                finally:
+                    self.island.asking(hold=0)
         elif kind in ("scroll", "drag"):
             found = re.fullmatch(r"w-([1-9]\d*)", str(view.window))
             if not found:

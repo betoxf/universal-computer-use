@@ -4827,6 +4827,7 @@ final class IslandDaemon {
     private let activityLock = NSLock()
     private var lockFd: Int32 = -1
     private var waitingForUser = 0  // prompts that are waiting for the user's answer
+    private var promptsHeld = Date.distantPast  // until when a step with the real pointer keeps new ones back
     private let waitingLock = NSLock()
 
     private func touch() {
@@ -4971,7 +4972,14 @@ final class IslandDaemon {
     }
 
     private func awaitUI(_ timeout: TimeInterval, enqueue: @escaping (@escaping (IslandDecision) -> Void) -> UUID) -> IslandDecision {
-        waitingLock.lock(); waitingForUser += 1; waitingLock.unlock()
+        waitingLock.lock()
+        while promptsHeld > Date() {
+            waitingLock.unlock()
+            usleep(20_000)
+            waitingLock.lock()
+        }
+        waitingForUser += 1
+        waitingLock.unlock()
         defer { waitingLock.lock(); waitingForUser -= 1; waitingLock.unlock() }
         let sem = DispatchSemaphore(value: 0)
         var result: IslandDecision = .timeout
@@ -5018,8 +5026,12 @@ final class IslandDaemon {
 
             case "asking":
                 // Whether a prompt is waiting for the user. The notch lies over every window, so a click with the
-                // real pointer would land on it: the server makes none meanwhile.
+                // real pointer would land on it: the server makes none meanwhile. With `hold` it says how many
+                // seconds its step may take, and no chat's prompt opens until it says 0 or they are over.
                 waitingLock.lock(); defer { waitingLock.unlock() }
+                if waitingForUser == 0, let hold = req["hold"] as? Double {
+                    promptsHeld = Date() + max(0, min(hold, 30))
+                }
                 return ["ok": true, "asking": waitingForUser > 0]
 
             case "passkey":

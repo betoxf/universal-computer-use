@@ -388,8 +388,12 @@ class IslandApprovalAndPasskeyTest(unittest.TestCase):
         self.assertIn("The notch is asking the user something", proxy.text(refused))
         self.assertEqual(proxy.batched(), [])
         proxy.asking = False
+        proxy.island_requests.clear()
         self.assertFalse(proxy.call("act", **click)["result"]["isError"])
         self.assertEqual(proxy.batched(), [{"command": "mouse-click", "args": {"xy": "105,205"}}])
+        holds = [request["hold"] for request in proxy.island_requests if request["op"] == "asking"]
+        self.assertGreater(holds[0], 5)  # no chat's prompt opens until the click is made
+        self.assertEqual(holds[1:], [0])
 
     def test_keeps_the_real_pointer_away_while_its_own_prompt_is_open(self):
         proxy = FakeIslandProxy(self)
@@ -881,6 +885,16 @@ class VaultAutofillAndSecretRelayTest(unittest.TestCase):
         asked = [request for request in proxy.island_requests if request["op"] == "approve"][-1]
         self.assertEqual({"remember_key", "global_key"} & set(asked), set())
         self.assertEqual([r for r in proxy.island_requests if r["op"].startswith("vault_re")], [])
+
+    def test_a_prompt_that_moves_to_the_next_notch_app_keeps_the_real_pointer_away(self):
+        module = load_proxy()
+        client = module.IslandClient(lambda: "test client", lambda: "#0A84FF")
+        answers = [ConnectionRefusedError(), {"ok": True, "asking": True}]  # the old one has quit, and the new one asks
+        with tempfile.NamedTemporaryFile() as address, patch.object(module, "ISLAND_SOCKET", Path(address.name)), \
+                patch.object(client, "_connect_and_send", side_effect=answers) as sent, \
+                patch.object(client, "ensure_started", return_value=True):
+            self.assertIs(client.asking(hold=10), True)
+        self.assertEqual([call.args[0]["hold"] for call in sent.call_args_list], [10, 10])
 
     def test_a_notch_app_that_cannot_say_whether_it_asks_gets_no_real_pointer_near_it(self):
         proxy = FakeIslandProxy(self)

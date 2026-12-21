@@ -223,6 +223,21 @@ class DaemonTest(unittest.TestCase):
             self.assertLess(time.monotonic(), until)
             time.sleep(0.02)
 
+    def test_opens_no_prompt_while_a_chat_makes_a_step_with_the_real_pointer(self):
+        island = Island(self).start()
+        self.assertIs(island.send(op="asking", hold=10)["asking"], False)
+        prompt = threading.Thread(target=island.send, kwargs={"op": "approve", "title": "Send it", "timeout_seconds": 1})
+        prompt.start()  # another chat's
+        time.sleep(0.5)
+        self.assertEqual(island.asked(), [])
+        island.send(op="asking", hold=0)  # the step is made
+        self.wait_until(lambda: len(island.asked()) == 1)
+        self.assertIs(island.send(op="asking", hold=10)["asking"], True)  # and holds nothing back that is open
+        prompt.join()
+        island.send(op="asking", hold=0.3)  # a server that ended in the middle of its step
+        island.answer("allow")
+        self.assertEqual(island.send(op="approve", title="Send it", timeout_seconds=5)["decision"], "approved")
+
     def test_a_question_of_which_account_waits_for_the_user_too(self):
         island = Island(self).start()
         rows = [{"label": "beto@company.test"}, {"label": "team@company.test"}]
