@@ -667,8 +667,10 @@ an effect, and not twice for the same risk."""
 
 
 def app_key(name):
-    """An app name for comparing: case and invisible marks (WhatsApp's name starts with one) don't count."""
-    return "".join(c for c in str(name) if unicodedata.category(c) != "Cf").strip().casefold()
+    """An app name for comparing: case and invisible marks (WhatsApp's name starts with one) don't count. Nor does a
+    character this Python has no category for: a newer mark is one that macOS leaves out and an older Python doesn't
+    know."""
+    return "".join(c for c in str(name) if unicodedata.category(c) not in ("Cf", "Cn")).strip().casefold()
 
 
 def own_app(name):

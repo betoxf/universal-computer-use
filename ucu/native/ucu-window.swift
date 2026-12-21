@@ -47,14 +47,17 @@ func key(_ name: String) -> String {
 
 func matching(_ query: String) -> NSRunningApplication? {
     let wanted = key(query)
-    let apps = NSWorkspace.shared.runningApplications.filter {
+    guard !wanted.isEmpty else { return nil }  // an app without a bundle id has an empty one too
+    // No name means ucu's own notch app, where the user answers what agents ask them. The server refuses its name, and
+    // this holds for one that the server reads differently.
+    let all = NSWorkspace.shared.runningApplications.filter { $0.executableURL?.lastPathComponent != "ucu-island" }
+    let apps = all.filter {
         key($0.bundleIdentifier ?? "") == wanted || key($0.localizedName ?? "") == wanted
             || key($0.bundleURL?.path ?? "") == wanted
     }
     if let app = apps.first(where: { $0.activationPolicy == .regular }) ?? apps.first { return app }
     // An app's file can have another name than the one it shows (DeviceHub.app is "Device Hub"), and look and act
     // know it by either. A program's name counts only when one running app has it, as many apps run the same one.
-    let all = NSWorkspace.shared.runningApplications
     let filed = all.filter { key($0.bundleURL?.deletingPathExtension().lastPathComponent ?? "") == wanted }
     if let app = filed.first(where: { $0.activationPolicy == .regular }) ?? filed.first { return app }
     let programs = all.filter { key($0.executableURL?.lastPathComponent ?? "") == wanted }

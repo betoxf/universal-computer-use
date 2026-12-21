@@ -35,7 +35,7 @@ class PolicyTest(unittest.TestCase):
     def test_refuses_a_name_with_nothing_visible_in_it(self):
         server = self.server(deny=[])
         server.window_helper()
-        for name in ("\u200e", " ", "\u200b\n"):
+        for name in ("\u200e", " ", "\u200b\n", "\u0890", "\u0378"):  # the last is in no Unicode so far
             for reply in (server.look(app=name), server.call("list_windows", app=name),
                           server.call("focus_window", app=name, title="x"), server.call("move_to_desktop", app=name)):
                 self.assertTrue(reply["result"]["isError"], (name, server.text(reply)))
@@ -45,7 +45,8 @@ class PolicyTest(unittest.TestCase):
     def test_never_reads_or_touches_its_own_notch_app_whatever_the_policy_says(self):
         server = self.server(deny=[])
         server.window_helper()
-        for name in ("ucu-island", "UCU-Island", "\u200eucu-island", "/Users/me/.local/bin/ucu-island"):
+        for name in ("ucu-island", "UCU-Island", "\u200eucu-island", "/Users/me/.local/bin/ucu-island",
+                     "ucu-\u0890island", "ucu-\u0378island"):  # marks from after Python 3.9, and in no Unicode so far
             for reply in (server.look(app=name), server.act({"do": "click", "on": 1}, app=name),
                           server.call("focus_window", app=name, title="Allow", activate=True),
                           server.call("list_windows", app=name), server.call("move_to_desktop", app=name),
