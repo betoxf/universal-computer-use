@@ -680,6 +680,8 @@ While an agent works through UCU's tools, the vault holds to these:
   **Always** for a sign-in is offered only by one whose own title asks for it, such as `"Continue with Google"`. The
   login form remembers a site's way to sign in too: one pick there, such as Google or a passkey, is used on that site
   without asking from then on, unless you clear the form's **Remember** box first.
+- A prompt says what it asks. A provider's logo takes the place of the title only where the title is a sign-in with
+  that provider and nothing else, and a prompt that deletes a secret names it.
 - An agent can't answer its own prompt through UCU's tools. None reads or acts in `ucu-island`, presses the keys
   that answer a prompt, or uses the real pointer while a prompt is waiting for you.
 - The vault, what UCU remembers and the daemon's socket are files of yours alone (mode `600`), and the daemon serves

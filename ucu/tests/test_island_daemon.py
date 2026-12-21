@@ -273,7 +273,7 @@ class FileDestinationTest(unittest.TestCase):
         self.assertEqual(len(asked), 1)
         self.assertIn("project/.env", asked[0]["title"])
         self.assertTrue(asked[0]["badge"].endswith("/tmp/project/.env"), asked[0])  # the path is on the prompt,
-        self.assertIs(asked[0]["releases_secret"], True)  # which opens with it and is never a logo alone
+        self.assertEqual((asked[0]["secret_name"], asked[0]["logo"]), ("openai", ""))  # beside the key's name
         island.answer("deny")
         denied = island.resolve("openai", target_file="/tmp/project/.env")
         self.assertEqual(denied["decision"], "denied")
@@ -287,7 +287,7 @@ class FileDestinationTest(unittest.TestCase):
         # The title beside the notch has room for a dozen letters of a name. How much of it the second line draws
         # is not seen here: this is what the prompt is given.
         asked = island.asked()[0]
-        self.assertEqual((asked["secret_name"], asked["releases_secret"]), (name, True))
+        self.assertEqual(asked["secret_name"], name)
         self.assertTrue(asked["badge"].endswith("/tmp/project/.env"), asked)
         island.send(op="approve", title="Create the key", detail=name, timeout_seconds=1)
         self.assertEqual(island.asked()[1]["secret_name"], "")  # a prompt of a caller's own has no such line
@@ -305,6 +305,14 @@ class FileDestinationTest(unittest.TestCase):
         self.assertEqual(island.resolve("openai", target_file="/tmp/other/.env")["decision"], "timeout")
         self.assertEqual(island.resolve("stripe", target_file="/tmp/project/.env")["decision"], "timeout")
         self.assertEqual(island.resolve("openai", target_file="/tmp/project/../project/.env")["decision"], "approved")
+
+    def test_offers_always_only_where_it_would_be_kept(self):
+        island = Island(self).start()
+        island.store("vpn", "vpn-password-1234", kind="login")  # saved for no site and no app
+        island.store("openai", "sk-proj-supersecret987654", kind="api_key")
+        for entry in ("vpn", "openai"):
+            island.resolve(entry, target_app="Tunnel")
+        self.assertEqual([prompt["can_remember"] for prompt in island.asked()], [False, True])
 
     def test_a_login_does_not_go_to_a_file_by_naming_its_site_too(self):
         island = Island(self).start()
@@ -401,7 +409,7 @@ class ApprovalTest(unittest.TestCase):
         asking = {"op": "approve", "title": "Send the report", "remember_key": "report", "global_key": "reports"}
         first = island.send(**asking)
         self.assertEqual((first["decision"], first["scope"], first["remembered"]), ("approved", "once", False))
-        self.assertIs(island.asked()[0]["releases_secret"], False)
+        self.assertEqual(island.asked()[0]["secret_name"], "")
         self.assertEqual(island.send(**asking)["decision"], "denied")  # it was asked again
         self.assertEqual(island.remembered(), [])
 
@@ -487,6 +495,15 @@ class ApprovalTest(unittest.TestCase):
         island.send(op="approve", title="Sign in with GitHub", detail="with your google account", domain="a.test")
         self.assertEqual(island.asked()[-1]["logo"], "github")  # the title's, whatever is written under it
         self.assertEqual(island.remembered(), ["oauth:github"])
+
+    def test_a_logo_stands_for_a_sign_in_and_for_nothing_else(self):
+        island = Island(self).start()
+        for title, logo in (('Click "Continue with Google"', "google"), ("Sign in with Apple", "apple"),
+                            ("Delete the GitHub repository my-app", ""),
+                            ("Send the money, then continue with Google", "")):
+            island.answer("deny")
+            island.send(op="approve", title=title, detail="on github.com", timeout_seconds=2)
+            self.assertEqual((island.asked()[-1]["title"], island.asked()[-1]["logo"]), (title, logo))
 
     def test_what_a_caller_writes_under_the_title_grants_nothing(self):
         island = Island(self).start()
@@ -604,6 +621,19 @@ class VaultFailsClosedTest(unittest.TestCase):
         self.assertTrue(away.vault.is_symlink())
         folder.chmod(0o700)
         self.assertEqual([entry["id"] for entry in closed.send(op="vault_list")["items"]], ["github"])
+
+    def test_names_the_secret_it_is_asked_to_delete(self):
+        island = Island(self).start()
+        island.store("github-com", "gh-password-1234", kind="login", label="github.com", domains=["github.com"])
+        island.answer("deny")
+        kept = island.send(op="vault_delete", id="github-com", timeout_seconds=2)
+        self.assertEqual((kept["deleted"], kept["decision"]), (False, "denied"))
+        asked = island.asked()[-1]
+        self.assertEqual((asked["title"], asked["secret_name"], asked["logo"]), ("Delete a secret", "github.com", ""))
+        unknown = island.send(op="vault_delete", id="gitlab", timeout_seconds=2)
+        self.assertEqual((unknown["deleted"], unknown["decision"], len(island.asked())), (False, "not_found", 1))
+        island.answer("allow")
+        self.assertIs(island.send(op="vault_delete", id="github-com", timeout_seconds=2)["deleted"], True)
 
     def test_what_could_not_be_saved_is_not_saved_later(self):
         island = Island(self).start()

@@ -129,9 +129,11 @@ func slugify(_ text: String) -> String {
     return trimmed.isEmpty ? "secret-\(Int(Date().timeIntervalSince1970))" : String(trimmed.prefix(48))
 }
 
-// The provider a prompt asks to sign in with, when its title is one such as `Click "Continue with Google"`.
-func oauthProvider(inTitle title: String) -> String? {
-    let pattern = #"\b(?:continue|sign\s*in|log\s*in)\s+with\s+(google|apple|github|microsoft)\b"#
+// The provider a prompt asks to sign in with, when its title is one such as `Click "Continue with Google"`. With
+// `alone`, only when the title says nothing else.
+func oauthProvider(inTitle title: String, alone: Bool = false) -> String? {
+    let signIn = #"(?:continue|sign\s*in|log\s*in)\s+with\s+(google|apple|github|microsoft)"#
+    let pattern = alone ? #"^\W*(?:click\W+)?"# + signIn + #"\W*$"# : #"\b"# + signIn + #"\b"#
     guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
           let match = regex.firstMatch(in: title, range: NSRange(title.startIndex..., in: title)),
           let found = Range(match.range(at: 1), in: title) else { return nil }
@@ -1731,15 +1733,6 @@ final class ProviderLogoView: NSView {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) not implemented") }
 
-    static func detect(from text: String) -> String? {
-        let low = text.lowercased()
-        if low.contains("google") { return "google" }
-        if low.contains("apple") { return "apple" }
-        if low.contains("github") { return "github" }
-        if low.contains("microsoft") { return "microsoft" }
-        return nil
-    }
-
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
         ctx.setAllowsAntialiasing(true)
@@ -1976,28 +1969,26 @@ final class InteractiveRequest {
     let id = UUID()
     let identity: AgentIdentity
     let kind: Kind
-    // A prompt that releases a secret always shows which one and where it goes: it opens with its second line,
-    // which begins with the secret's name and ends with the destination, and is never drawn as a provider's logo
-    // alone. The title beside the notch has room for about a dozen letters of a name.
+    // A prompt about a secret of the vault always shows which one, and where it goes or that it goes: it opens with
+    // its second line, which begins with the secret's name and ends with that. The title beside the notch has room
+    // for about a dozen letters of a name.
     let secretName: String?
-    var releasesSecret: Bool { secretName != nil }
-    // The provider of the sign-in that this prompt offers to allow always, which is the logo it then shows.
-    let signInProvider: String?
+    var namesSecret: Bool { secretName != nil }
     let completion: (IslandDecision) -> Void
     var resolved = false
 
-    init(identity: AgentIdentity, kind: Kind, secretName: String? = nil, signInProvider: String? = nil,
+    init(identity: AgentIdentity, kind: Kind, secretName: String? = nil,
          completion: @escaping (IslandDecision) -> Void) {
         self.identity = identity
         self.kind = kind
         self.secretName = secretName
-        self.signInProvider = signInProvider
         self.completion = completion
     }
 
-    // The provider's logo a prompt shows in place of its title, if any.
-    func logoProvider(title: String, detail: String) -> String? {
-        releasesSecret ? nil : (signInProvider ?? ProviderLogoView.detect(from: "\(title) \(detail)"))
+    // The provider's logo a prompt shows in place of its title. It stands for signing in with that provider and for
+    // nothing else, so any other prompt shows its title, whoever it mentions.
+    func logoProvider(title: String) -> String? {
+        namesSecret ? nil : oauthProvider(inTitle: title, alone: true)
     }
 
     func finish(_ decision: IslandDecision) {
@@ -3155,7 +3146,7 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
         syncGlobalMouseMonitor()
         switch next.kind {
         case .approve:
-            approvalExpanded = next.releasesSecret
+            approvalExpanded = next.namesSecret
             renderApproval(next, expanded: approvalExpanded)
             installHotkeyMonitor()
         case .credential:
@@ -3177,8 +3168,7 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
                 "kind": "approve", "title": title, "detail": detail, "badge": badge, "can_show": canShow,
                 "can_remember": canRemember, "remember_label": rememberLabel,
                 "can_remember_global": canRememberGlobal, "global_label": globalLabel, "touch_id": requireTouchID,
-                "releases_secret": request.releasesSecret, "secret_name": request.secretName ?? "",
-                "logo": request.logoProvider(title: title, detail: detail) ?? "",
+                "secret_name": request.secretName ?? "", "logo": request.logoProvider(title: title) ?? "",
             ])
             guard let answer = TestSeam.nextAnswer() else { return }
             if requireTouchID || answer == "deny" { return onDenyClicked() }
@@ -4123,8 +4113,8 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
     private func renderApproval(_ request: InteractiveRequest, expanded: Bool = false) {
         let geo = NotchGeometry.detect()
         let (_, _, host) = ensurePanel()
-        guard case let .approve(title, detail, _, canShow, canRemember, _, canRememberGlobal, _, requireTouchID, _) = request.kind else { return }
-        let provider = request.logoProvider(title: title, detail: detail)
+        guard case let .approve(title, _, _, canShow, canRemember, _, canRememberGlobal, _, requireTouchID, _) = request.kind else { return }
+        let provider = request.logoProvider(title: title)
         let size = populateApproval(in: host, request: request, queueExtra: queue.count, geo: geo, expanded: expanded)
         if !expanded && provider != nil && geo.hasNotch {
             let hasExtra = canRememberGlobal || canRemember || canShow
@@ -4175,7 +4165,7 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
     @discardableResult
     func populateApproval(in host: NSView, request: InteractiveRequest, queueExtra: Int,
                           geo: NotchGeometry, expanded: Bool = false) -> CGSize {
-        guard case let .approve(title, detail, badge, canShow, canRemember, rememberLabel,
+        guard case let .approve(title, _, badge, canShow, canRemember, rememberLabel,
                                 canRememberGlobal, globalLabel, requireTouchID, icon) = request.kind else {
             return .zero
         }
@@ -4183,9 +4173,9 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
 
         let ear: CGFloat = geo.hasNotch ? 12 : 0
         let topH = max(geo.notchHeight, 36) + 4
-        let provider = request.logoProvider(title: title, detail: detail)
+        let provider = request.logoProvider(title: title)
         let hasExtraOptions = canRememberGlobal || canRemember || canShow
-        let drawerH: CGFloat = (expanded && hasExtraOptions) ? 40 : 0
+        let drawerH: CGFloat = expanded && (hasExtraOptions || request.namesSecret) ? 40 : 0
         let totalH = topH + drawerH
         let topBandY = totalH - topH
 
@@ -4389,7 +4379,7 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
             let ctxText = badge.isEmpty ? request.identity.harness : badge
             let ctxLabel = makeLabel(ctxText, size: 11.5, weight: .medium, color: NSColor(white: 1.0, alpha: 0.68))
             // A file's path is cut at its start when it is long: its folder and name are what tell it apart.
-            ctxLabel.lineBreakMode = request.releasesSecret ? .byTruncatingHead : .byTruncatingTail
+            ctxLabel.lineBreakMode = request.namesSecret ? .byTruncatingHead : .byTruncatingTail
             ctxLabel.frame = NSRect(x: ctxX, y: round((drawerH - 15) / 2), width: ctxEnd - ctxX, height: 15)
             host.addSubview(ctxLabel)
         }
@@ -5161,7 +5151,6 @@ final class IslandDaemon {
                             requireTouchID: touchID,
                             icon: icon
                         ),
-                        signInProvider: provider,
                         completion: done
                     )
                     self.island.enqueue(item)
@@ -5564,7 +5553,7 @@ final class IslandDaemon {
                                 detail: actionDetail,
                                 badge: destinationLabel,
                                 canShow: (req["can_show"] as? Bool) ?? false,
-                                canRemember: true,
+                                canRemember: entry.kind != "login",  // one of those is asked about each time
                                 rememberLabel: "Always allow for \(destinationLabel)",
                                 canRememberGlobal: false,
                                 globalLabel: "",
@@ -5611,14 +5600,17 @@ final class IslandDaemon {
                 guard let id = req["id"] as? String, !id.isEmpty else {
                     return ["ok": false, "error": "missing id"]
                 }
+                guard let entry = try vault.find(id: id, domain: nil, app: nil, kind: nil) else {
+                    return ["ok": true, "deleted": false, "decision": "not_found"]
+                }
                 if (req["confirm"] as? Bool) ?? true {
                     let decision = awaitUI(timeout) { done in
                         let item = InteractiveRequest(
                             identity: identity,
                             kind: .approve(
-                                title: "Delete vault item \"\(id)\"?",
+                                title: "Delete a secret",
                                 detail: "This removes the saved secret from UCU Vault.",
-                                badge: "Vault",
+                                badge: "removed from the vault",
                                 canShow: false,
                                 canRemember: false,
                                 rememberLabel: "",
@@ -5627,6 +5619,7 @@ final class IslandDaemon {
                                 requireTouchID: false,
                                 icon: "trash.fill"
                             ),
+                            secretName: slugify(entry.label) == entry.id ? entry.label : "\(entry.label) (\(entry.id))",
                             completion: done
                         )
                         self.island.enqueue(item)
@@ -5636,7 +5629,7 @@ final class IslandDaemon {
                         return ["ok": true, "deleted": false, "decision": "denied"]
                     }
                 }
-                let removed = try vault.delete(id: id)
+                let removed = try vault.delete(id: entry.id)
                 return ["ok": true, "deleted": removed]
 
             case "redact":
@@ -6368,6 +6361,18 @@ func renderPreview(to outputPath: String) -> Never {
         ) { _ in }
         return controller.populateApproval(in: host, request: req, queueExtra: 0, geo: fakeGeo, expanded: true)
     }
+    let s2Delete = makeCentered { host in
+        let req = InteractiveRequest(
+            identity: demoAgents[0].identity,
+            kind: .approve(
+                title: "Delete a secret", detail: "", badge: "removed from the vault", canShow: false,
+                canRemember: false, rememberLabel: "", canRememberGlobal: false, globalLabel: "",
+                requireTouchID: false, icon: "trash.fill"
+            ),
+            secretName: "github.com"
+        ) { _ in }
+        return controller.populateApproval(in: host, request: req, queueExtra: 0, geo: fakeGeo, expanded: true)
+    }
     let s3Compact = makeCentered { host in
         let req = InteractiveRequest(
             identity: demoAgents[1].identity,
@@ -6491,6 +6496,9 @@ func renderPreview(to outputPath: String) -> Never {
         ("4c. Secret to a New Destination: Names the Secret, Shows Where It Goes",
          "Opens with its second line, the name and the path, and never as a logo alone",
          .centered(s2Secret.0, s2Secret.1, s2Secret.2), 166),
+        ("4d. Deleting a Secret: Names It, Never as a Logo Alone",
+         "The same second line; it is asked each time, so there is nothing to choose",
+         .centered(s2Delete.0, s2Delete.1, s2Delete.2), 166),
         ("5a. Compact Login Pill (Default) — Harness Logo on left, [Site Logo] Sign in ⌄ on right",
          "Takes zero vertical space over your app until you hover or click to expand",
          .asymmetric(52, s3Compact.0, s3Compact.1, s3Compact.2), 126),
