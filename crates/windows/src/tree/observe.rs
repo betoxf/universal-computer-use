@@ -6,10 +6,13 @@ use agent_desktop_core::{
 };
 use serde_json::json;
 
+use agent_desktop_core::MAX_ACTIVATION_RETRY;
+
 use super::chromium;
 use super::surfaces::surface_root;
 use super::walk::walker::{DEFAULT_MAX_RAW_DEPTH, WalkBudget, WalkOutcome};
 use super::walk::walker_source::walk_uia_subtree;
+use crate::tree::properties::read_set::ReadSet;
 
 /// Runs one observation: resolve the root, walk it, detect a Chromium shell,
 /// and report completeness honestly.
@@ -48,14 +51,24 @@ pub(crate) fn observe_tree(
     request: &ObservationRequest,
     adapter: &crate::adapter::WindowsAdapter,
 ) -> Result<ObservedTree, AdapterError> {
-    let request = (*request).validate()?;
+    let request = request.clone().validate()?;
     re_verify_root(root)?;
     let element = surface_root(root, request.surface, request.deadline)?;
     let chromium_root = chromium::is_chromium_root(&element);
     let budget = WalkBudget::new(request.max_logical_depth, request.deadline)
         .with_max_raw_depth(request.max_raw_depth.min(DEFAULT_MAX_RAW_DEPTH));
+    let read_set = ReadSet::for_evidence(
+        request.evidence_for_raw_depth(0),
+        request.descendant_evidence(),
+        chromium_root,
+    );
+    let identity_only = request.observation_mode.identity_only || read_set == ReadSet::Identity;
     let walk_started = Instant::now();
-    let outcome = walk_uia_subtree(&element, &root, budget)?;
+    let outcome = walk_uia_subtree(&element, &root, request.surface, budget, identity_only)?;
+    super::observe_integrity::require_tree_readable(
+        root_process_identity(root).pid,
+        outcome.stats.traversal.nodes_visited,
+    )?;
     finish_observation(
         root,
         request,
@@ -101,7 +114,7 @@ fn finish_observation(
     let shell_shaped = walk.outcome.tree.is_complete()
         && walk.chromium_root
         && chromium::activation_eligible(root, &request)
-        && chromium::is_shell_shaped(&walk.outcome.stats, &request);
+        && chromium::is_shell_shaped(&walk.outcome.tree, &walk.outcome.stats, &request);
     if shell_shaped {
         if request.observation_mode.force_renderer_accessibility {
             return Ok(walk.outcome.tree);
@@ -131,8 +144,13 @@ const MIN_WALK_ESTIMATE: Duration = Duration::from_millis(5);
 /// the settle from a single guess into a real wait for the async Chromium
 /// accessibility build a cold start needs. The walk that just ran is the
 /// cheapest available estimate of what another attempt costs.
+///
+/// Core sleeps up to its retry ceiling before it walks again, so a retry
+/// that starts inside the last `MAX_ACTIVATION_RETRY` of the deadline never
+/// completes. Re-arming it only ends in a bare deadline error, which says
+/// nothing about the renderer; the guidance error is returned instead.
 fn has_room_for_another_walk(deadline: Deadline, last_walk: Duration) -> bool {
-    deadline.remaining() > last_walk.max(MIN_WALK_ESTIMATE)
+    deadline.remaining() > last_walk.max(MIN_WALK_ESTIMATE) + MAX_ACTIVATION_RETRY
 }
 
 /// The activation-attempted key for a root: its process, scoped by the
@@ -164,13 +182,16 @@ fn still_thin_after_settle() -> AdapterError {
         "The Chromium tree is still thin after its accessibility build settled",
     )
     .with_platform_detail(chromium::still_thin_detail())
+    .with_suggestion(
+        "Pass --force-electron-a11y to read the tree as the application publishes it, or raise --timeout-ms if the application is still building it",
+    )
 }
 
 /// Rechecks stored ownership and generation evidence after the UIA read.
 fn re_verify_root(root: ObservationRoot<'_>) -> Result<(), AdapterError> {
     match root {
-        ObservationRoot::Application { .. } => {
-            Err(AdapterError::not_supported("application observation root"))
+        ObservationRoot::Application { app, .. } => {
+            verify_process_identity(app.pid, app.process_instance.as_deref())
         }
         ObservationRoot::Window(window) => {
             let handle = hwnd_of(&window.id)?;

@@ -49,12 +49,11 @@ failed.
 Headed cases move the real cursor. Run them on a machine where that is safe.
 The fixture process is force-closed by the cleanup trap even when a test fails.
 After the scenarios, `run.sh` closes the fixture and runs
-`scripts/cursor-multi-agent-probe.py` in headless and headed modes.
+`tests/e2e/cursor-multi-agent-probe.py` in headless and headed modes.
 
-For a dedicated self-hosted runner, `scripts/run-native-e2e-ci.sh` sets the
-exclusivity acknowledgement and calls `run.sh`; it refuses to run unless
-`AGENT_DESKTOP_NATIVE_E2E_RUNNER=1` is set. The `native-e2e.yml` workflow is
-`workflow_dispatch` only.
+For a dedicated self-hosted runner, `.github/workflows/native-e2e.yml` sets
+`AGENT_DESKTOP_NATIVE_E2E_RUNNER=1` and `AGENT_DESKTOP_E2E_EXCLUSIVE=1` before
+running `run.sh`. The workflow is `workflow_dispatch` only.
 
 ## Native menu regression
 
@@ -107,7 +106,7 @@ helper that returns a bare `@eN`.
 | `test_*.py` | Desktop-free unit tests for the harness itself |
 
 Keep every shell file under 400 lines (the repository's file-size convention;
-`scripts/check-rust-file-size.sh` enforces the cap for `.rs` files only) and
+`scripts/check_rust_source.py` enforces the cap for `.rs` files only) and
 Bash 3 compatible (macOS ships Bash 3); `scripts/check-bash3-compat.sh` gates
 the top-level `tests/e2e/*.sh` files.
 
@@ -127,7 +126,7 @@ python3 -m unittest discover -s tests/e2e -p 'test_*.py'
 | AE2 | CLI and native release-FFI consumers wait for a button enabled after 800 ms, dispatch exactly once, and perform one immediate check under timeout zero without a late effect. |
 | AE3 | A permanently disabled button with `--timeout-ms 2000` returns `TIMEOUT`, `details.kind=actionability_timeout`, and `details.last_report` near 2 s. |
 | AE4 | Two windows with the same title receive distinct ids; focusing the second id focuses that exact window. |
-| AE5 | Deterministic tests prove prompt isolation and nonprompting Automation probes; when the runner already has denied Automation TCC, a native headed Notification Center operation must return `PERM_DENIED`. Other TCC states are explicitly logged as unavailable rather than claimed as exercised. |
+| AE5 | Deterministic tests prove prompt isolation and nonprompting Automation probes. |
 | AE6 | One batch captures a pre-action baseline, clicks open a sheet, and reports `surface_appeared` without naming the surface title. |
 | AE7 | The same disabled action with no timeout flag returns the structured timeout near the untouched 5 s default. |
 

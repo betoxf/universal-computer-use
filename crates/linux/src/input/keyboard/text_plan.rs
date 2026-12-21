@@ -16,7 +16,7 @@ const REMAP_SETTLE: Duration = Duration::from_millis(50);
 pub(crate) const REMAP_RESTORE_HOLD: Duration = Duration::from_millis(50);
 
 #[derive(Clone, Copy)]
-enum Typing {
+pub(super) enum Typing {
     Mapped(KeyLookup),
     Unmapped(char),
 }
@@ -26,7 +26,7 @@ struct Slot {
     original: Vec<u32>,
 }
 
-struct Remap {
+pub(super) struct Remap {
     slots: Vec<Slot>,
     width: usize,
 }
@@ -39,7 +39,7 @@ pub(crate) fn plan_text(map: &Keymap, text: &str) -> Result<Vec<Plan>, AdapterEr
     }
     let controls: Vec<_> = text
         .chars()
-        .filter(|character| character.is_control())
+        .filter(|character| character.is_control() && *character != '\n')
         .collect();
     if !controls.is_empty() {
         return Err(refusal(&controls));
@@ -52,10 +52,10 @@ pub(crate) fn plan_text(map: &Keymap, text: &str) -> Result<Vec<Plan>, AdapterEr
             Typing::Mapped(_) => None,
         })
         .collect();
-    let remap = (!unmapped.is_empty())
+    let mut assignments = (!unmapped.is_empty())
         .then(|| remap_for(map, &unmapped))
-        .transpose()?;
-    let mut assignments = remap.as_ref().map(Assignments::new);
+        .transpose()?
+        .map(Assignments::new);
     let chunks: Vec<&[Typing]> = typings.chunks(CHUNK_CHARS).collect();
     let last = chunks.len().saturating_sub(1);
     chunks
@@ -65,7 +65,7 @@ pub(crate) fn plan_text(map: &Keymap, text: &str) -> Result<Vec<Plan>, AdapterEr
         .collect()
 }
 
-fn classify(map: &Keymap, character: char) -> Typing {
+pub(super) fn classify(map: &Keymap, character: char) -> Typing {
     let keysym = keysym_for_char(character);
     match map.lookup(keysym) {
         Some(lookup) => Typing::Mapped(lookup),
@@ -73,7 +73,7 @@ fn classify(map: &Keymap, character: char) -> Typing {
     }
 }
 
-fn remap_for(map: &Keymap, unmapped: &[char]) -> Result<Remap, AdapterError> {
+pub(super) fn remap_for(map: &Keymap, unmapped: &[char]) -> Result<Remap, AdapterError> {
     let distinct_count = unmapped
         .iter()
         .map(|character| keysym_for_char(*character))
@@ -102,17 +102,18 @@ fn remap_for(map: &Keymap, unmapped: &[char]) -> Result<Remap, AdapterError> {
     })
 }
 
-struct Assignments<'a> {
-    remap: &'a Remap,
+pub(super) struct Assignments {
+    remap: Remap,
     holds: Vec<Option<u32>>,
     next: usize,
 }
 
-impl<'a> Assignments<'a> {
-    fn new(remap: &'a Remap) -> Self {
+impl Assignments {
+    pub(super) fn new(remap: Remap) -> Self {
+        let len = remap.slots.len();
         Self {
             remap,
-            holds: vec![None; remap.slots.len()],
+            holds: vec![None; len],
             next: 0,
         }
     }
@@ -153,10 +154,10 @@ impl<'a> Assignments<'a> {
 /// chunk boundary costs no keymap change: a client that is still refreshing
 /// its keymap for one change is not handed the next one, and every spare key
 /// is restored once, after the last character.
-fn chunk_plan(
+pub(super) fn chunk_plan(
     map: &Keymap,
     chunk: &[Typing],
-    mut assignments: Option<&mut Assignments<'_>>,
+    mut assignments: Option<&mut Assignments>,
     last: bool,
 ) -> Result<Plan, AdapterError> {
     let shift = map.modifier_code(&Modifier::Shift);
@@ -183,6 +184,7 @@ fn chunk_plan(
     Ok(Plan {
         steps,
         release_origin: None,
+        receiver: None,
     })
 }
 
@@ -220,7 +222,7 @@ fn mapped_steps(
     Ok(())
 }
 
-fn refusal(unmapped: &[char]) -> AdapterError {
+pub(super) fn refusal(unmapped: &[char]) -> AdapterError {
     let mut classes: Vec<_> = unmapped
         .iter()
         .map(|character| character_class(*character))
@@ -272,6 +274,24 @@ pub(crate) fn plan_text_keysyms(text: &str) -> Vec<Vec<KeysymStep>> {
                     ]
                 })
                 .collect()
+        })
+        .collect()
+}
+
+/// Plans keysym press/release steps for echo-streamed text, normalizing CR LF
+/// pairs to a single Return keysym.
+pub(crate) fn plan_stream_keysyms(text: &str) -> Vec<KeysymStep> {
+    text.replace("\r\n", "\n")
+        .chars()
+        .flat_map(|character| {
+            let keysym = keysym_for_char(character);
+            [
+                KeysymStep { keysym, down: true },
+                KeysymStep {
+                    keysym,
+                    down: false,
+                },
+            ]
         })
         .collect()
 }

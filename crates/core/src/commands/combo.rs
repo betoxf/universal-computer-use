@@ -11,9 +11,12 @@ pub fn ensure_combo_allowed(
     adapter: &dyn PlatformAdapter,
 ) -> Result<(), AppError> {
     if !force && adapter.is_blocked_combo(combo) {
-        return Err(AppError::Adapter(AdapterError::policy_denied(format!(
-            "Key combo '{raw}' is blocked for safety; pass --force to override"
-        ))));
+        return Err(AppError::Adapter(
+            AdapterError::policy_denied(format!(
+                "Key combo '{raw}' is blocked for safety; pass --force to override"
+            ))
+            .with_suggestion("Pass --force only if the user asked for this key combo"),
+        ));
     }
     Ok(())
 }
@@ -46,17 +49,8 @@ pub fn parse_combo(s: &str) -> Result<KeyCombo, AppError> {
     let mut modifiers = Vec::new();
 
     for &part in &parts[..parts.len() - 1] {
-        let modifier = match part {
-            "meta" | "cmd" | "command" | "super" | "win" => Modifier::Meta,
-            "ctrl" | "control" => Modifier::Ctrl,
-            "alt" | "option" => Modifier::Alt,
-            "shift" => Modifier::Shift,
-            other => {
-                return Err(AppError::invalid_input(format!(
-                    "Unknown modifier: '{other}'"
-                )));
-            }
-        };
+        let modifier = Modifier::from_name(part)
+            .ok_or_else(|| AppError::invalid_input(format!("Unknown modifier: '{part}'")))?;
         modifiers.push(modifier);
     }
 

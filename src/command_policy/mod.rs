@@ -1,8 +1,13 @@
 use agent_desktop_core::{
-    AdapterError, AppError, DeliverySemantics, ErrorCode, PermissionReport, refs::validate_ref_id,
+    AdapterError, AppError, DeliverySemantics, ErrorCode, PermissionReport, PermissionScope,
+    refs::validate_ref_id,
 };
 
 use crate::cli::Commands;
+
+mod tool_policy;
+
+pub(crate) use tool_policy::{CommandAccess, command_access, has_mutating_variant, needs_headed};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PermissionNeed {
@@ -19,6 +24,7 @@ pub(crate) fn policy_for(cmd: &Commands) -> PermissionNeed {
         | Commands::Skills(_)
         | Commands::Session(_)
         | Commands::CursorOverlay(_)
+        | Commands::Sandbox(_)
         | Commands::Trace(_) => None,
         Commands::Status | Commands::Permissions(_) => None,
         Commands::ListWindows(_) | Commands::ListDisplays | Commands::ListApps(_) => None,
@@ -28,8 +34,12 @@ pub(crate) fn policy_for(cmd: &Commands) -> PermissionNeed {
         Commands::Snapshot(_)
         | Commands::Find(_)
         | Commands::ListSurfaces(_)
-        | Commands::Wait(_)
         | Commands::ListNotifications(_) => Accessibility,
+
+        Commands::Wait(args) if args.to_core().is_ok_and(|core| !core.needs_accessibility()) => {
+            None
+        }
+        Commands::Wait(_) => Accessibility,
 
         Commands::Screenshot(a) if a.scope.app.is_some() || a.scope.window_id.is_some() => {
             AccessibilityAndScreenRecording
@@ -79,8 +89,73 @@ pub(crate) fn policy_for(cmd: &Commands) -> PermissionNeed {
     }
 }
 
+/// The permissions `cmd` can consume. `status` and `permissions` answer every
+/// permission; a batch asks for the union of its entries.
+pub(crate) fn permission_scope(cmd: &Commands) -> PermissionScope {
+    match cmd {
+        Commands::Status | Commands::Permissions(_) => PermissionScope::ALL,
+        Commands::Batch(args) => crate::batch::parse_and_validate(&args.commands_json)
+            .map_or(PermissionScope::ALL, |parsed| parsed.permission_scope()),
+        other => scope_for(policy_for(other)),
+    }
+}
+
+fn scope_for(need: PermissionNeed) -> PermissionScope {
+    match need {
+        PermissionNeed::None => PermissionScope::NONE,
+        PermissionNeed::Accessibility => PermissionScope::ACCESSIBILITY,
+        PermissionNeed::ScreenRecording => PermissionScope::SCREEN_RECORDING,
+        PermissionNeed::AccessibilityAndScreenRecording => {
+            PermissionScope::ACCESSIBILITY_AND_SCREEN_RECORDING
+        }
+    }
+}
+
+/// `--debug` captures a frame of the target, so it adds screen recording to
+/// whatever the command itself asks for.
+pub(crate) fn debug_scope(scope: PermissionScope, debug: bool) -> PermissionScope {
+    match debug {
+        true => scope.with_screen_recording(),
+        false => scope,
+    }
+}
+
+/// What admission settled for one command: the report it read, plus the batch
+/// entries it parsed when the command is a batch.
+#[derive(Debug)]
+pub(crate) struct Admission {
+    pub(crate) report: PermissionReport,
+    pub(crate) batch: Option<crate::batch::ParsedBatch>,
+}
+
+/// Validates `cmd`, reads only the permissions it can consume, and refuses it
+/// when one is denied. A batch is parsed once here, and the entries travel on
+/// with the report so the run never reads its JSON again.
+pub(crate) fn admit(
+    cmd: &Commands,
+    read_report: impl FnOnce(PermissionScope) -> Result<PermissionReport, AppError>,
+) -> Result<Admission, AppError> {
+    let batch = match cmd {
+        Commands::Batch(args) => Some(crate::batch::parse_and_validate(&args.commands_json)?),
+        _ => {
+            validate_args(cmd)?;
+            None
+        }
+    };
+    let scope = match &batch {
+        Some(parsed) => parsed.permission_scope(),
+        None => permission_scope(cmd),
+    };
+    let report = if scope.is_empty() {
+        PermissionReport::default()
+    } else {
+        read_report(scope)?
+    };
+    preflight(cmd, &report)?;
+    Ok(Admission { report, batch })
+}
+
 pub(crate) fn preflight(cmd: &Commands, report: &PermissionReport) -> Result<(), AppError> {
-    validate_args(cmd)?;
     let permission = policy_for(cmd);
     if requires_accessibility(permission) && report.accessibility_denied() {
         let err = AdapterError::new(
@@ -131,16 +206,11 @@ pub(crate) fn preflight_context(
     Ok(())
 }
 
-pub(crate) fn requires_permission_report(cmd: &Commands) -> bool {
-    policy_for(cmd) != PermissionNeed::None
-        || matches!(
-            cmd,
-            Commands::Status | Commands::Permissions(_) | Commands::Batch(_)
-        )
-}
-
-fn validate_args(cmd: &Commands) -> Result<(), AppError> {
+pub(crate) fn validate_args(cmd: &Commands) -> Result<(), AppError> {
     match cmd {
+        Commands::MouseClick(args) => {
+            args.resolved_point()?;
+        }
         Commands::Snapshot(args) => {
             if let Some(root) = &args.root {
                 if args.surface != crate::cli_args::Surface::Window {
@@ -190,11 +260,8 @@ fn validate_args(cmd: &Commands) -> Result<(), AppError> {
                 validate_ref_id(ref_id)?;
             }
         }
-        Commands::Wait(args) => {
-            if let Some(ref_id) = &args.mode.element {
-                validate_ref_id(ref_id)?;
-            }
-        }
+        Commands::Wait(args) => args.to_core()?.validate_mode()?,
+        Commands::Batch(args) => crate::batch::validate_entries(&args.commands_json)?,
         Commands::DismissNotification(args)
             if args.expected_app.as_deref().is_none_or(str::is_empty)
                 && args.expected_title.as_deref().is_none_or(str::is_empty) =>
@@ -217,7 +284,6 @@ fn validate_args(cmd: &Commands) -> Result<(), AppError> {
         | Commands::KeyDown(_)
         | Commands::KeyUp(_)
         | Commands::MouseMove(_)
-        | Commands::MouseClick(_)
         | Commands::MouseDown(_)
         | Commands::MouseUp(_)
         | Commands::MouseWheel(_)
@@ -244,10 +310,10 @@ fn validate_args(cmd: &Commands) -> Result<(), AppError> {
         | Commands::Status
         | Commands::Permissions(_)
         | Commands::Version
-        | Commands::Batch(_)
         | Commands::Skills(_)
         | Commands::Session(_)
         | Commands::CursorOverlay(_)
+        | Commands::Sandbox(_)
         | Commands::Trace(_) => {}
     }
     Ok(())

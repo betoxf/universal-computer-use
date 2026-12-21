@@ -21,4 +21,17 @@ impl Point {
             "Point coordinates must be finite and within platform geometry bounds",
         ))
     }
+
+    /// The whole pixel this point lands on. Pointer delivery rounds to this
+    /// pixel, so every check on where a point lands reads it through here.
+    pub fn pixel(self) -> Self {
+        Self {
+            x: self.x.round(),
+            y: self.y.round(),
+        }
+    }
 }
+
+#[cfg(test)]
+#[path = "point_tests.rs"]
+mod tests;

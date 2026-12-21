@@ -1,10 +1,18 @@
 use agent_desktop_core::{AdapterError, Deadline, DeliverySemantics, ErrorCode};
-use std::ffi::c_void;
+use std::ffi::{c_char, c_void};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
+use crate::system::launch_target_verifier::{IDENTITY_UNREADABLE, TargetVerifier};
+
 const MAX_ERROR_BYTES: usize = 64 * 1024;
 const MAX_OUTSTANDING_LAUNCHES: usize = 16;
+const TARGET_MISSING: u8 = 6;
+const TARGET_GENERATION_CHANGED: u8 = 7;
+const TARGET_HAS_NO_BUNDLE: u8 = 8;
+const TARGET_BUNDLE_MISMATCH: u8 = 9;
+const TARGET_EXECUTABLE_OUTSIDE_BUNDLE: u8 = 10;
+const TARGET_IDENTITY_UNREADABLE: u8 = 11;
 static OUTSTANDING_LAUNCHES: AtomicUsize = AtomicUsize::new(0);
 
 type LaunchResult = Result<(i32, String), AdapterError>;
@@ -12,13 +20,15 @@ type LaunchResult = Result<(i32, String), AdapterError>;
 struct LaunchCompletion {
     result: Mutex<Option<LaunchResult>>,
     changed: Condvar,
+    target: Option<TargetVerifier>,
 }
 
 impl LaunchCompletion {
-    fn new() -> Self {
+    fn new(target: Option<TargetVerifier>) -> Self {
         Self {
             result: Mutex::new(None),
             changed: Condvar::new(),
+            target,
         }
     }
 
@@ -66,7 +76,7 @@ pub(crate) unsafe fn open_and_wait(request: &[u8], deadline: Deadline) -> Launch
             .with_disposition(DeliverySemantics::not_delivered()));
     }
     reserve_launch()?;
-    let state = Arc::new(LaunchCompletion::new());
+    let state = Arc::new(LaunchCompletion::new(TargetVerifier::from_request(request)));
     let context = Arc::into_raw(Arc::clone(&state)) as *mut c_void;
     let accepted = unsafe {
         agent_desktop_open_application(
@@ -75,6 +85,7 @@ pub(crate) unsafe fn open_and_wait(request: &[u8], deadline: Deadline) -> Launch
             context,
             launch_completed,
             release_context,
+            verify_target,
         )
     };
     if !accepted {
@@ -93,10 +104,11 @@ unsafe extern "C" fn launch_completed(
 ) {
     let _ = std::panic::catch_unwind(|| unsafe {
         let state = &*(context as *const LaunchCompletion);
+        let addressed = state.target.is_some();
         let result = result
             .as_ref()
             .ok_or_else(|| AdapterError::internal("NSWorkspace returned a null launch result"))
-            .and_then(validate_result);
+            .and_then(|result| validate_result(result, addressed));
         state.complete(result);
     });
 }
@@ -108,9 +120,77 @@ unsafe extern "C" fn release_context(context: *mut c_void) {
     });
 }
 
+/// Answers the bridge's pre-dispatch question from the same request the bridge
+/// decoded, so the proof and the send can never describe different processes.
+/// The context is the completion state, which the bridge releases once, so the
+/// proof outlives any callback the bridge can still make.
+unsafe extern "C" fn verify_target(
+    context: *mut c_void,
+    pid: i32,
+    bundle_path: *const c_char,
+    bundle_id: *const c_char,
+) -> u8 {
+    let state = unsafe { &*(context as *const LaunchCompletion) };
+    match state.target.as_ref() {
+        Some(target) => target.check(pid, bundle_path, bundle_id),
+        None => IDENTITY_UNREADABLE,
+    }
+}
+
+/// The bridge refused an addressed launch before dispatch, so nothing was sent
+/// to the application and the failure carries no delivery. These kinds arrive
+/// with no pid, which is why they are classified before the pid check.
+fn target_refusal(error_kind: u8) -> Option<AdapterError> {
+    let (reason, message, suggestion) = match error_kind {
+        TARGET_MISSING => (
+            "instance_not_running",
+            "The addressed application instance is no longer running",
+            "Run the launch again without attaching so it opens the application.",
+        ),
+        TARGET_GENERATION_CHANGED => (
+            "instance_changed",
+            "The addressed application instance changed before the documents were sent",
+            "Run the launch again to address the application instance that is running now.",
+        ),
+        TARGET_HAS_NO_BUNDLE => (
+            "no_bundle",
+            "The addressed application has no bundle to open documents with",
+            "Open the document through the application's own interface instead.",
+        ),
+        TARGET_BUNDLE_MISMATCH => (
+            "bundle_mismatch",
+            "The addressed application does not carry the requested bundle identifier",
+            "Run the launch again so it selects the application from its bundle identifier.",
+        ),
+        TARGET_EXECUTABLE_OUTSIDE_BUNDLE => (
+            "executable_outside_bundle",
+            "The addressed application is not running the bundle the documents would be sent to",
+            "Run the launch again without attaching so it opens the application it selects.",
+        ),
+        TARGET_IDENTITY_UNREADABLE => (
+            "identity_unreadable",
+            "The addressed application instance could not be proved before the send",
+            "Run the launch again without attaching so it opens the application it selects.",
+        ),
+        _ => return None,
+    };
+    Some(
+        AdapterError::new(ErrorCode::AppUnresponsive, message)
+            .with_details(serde_json::json!({
+                "kind": "launch_target_refused",
+                "reason": reason,
+            }))
+            .with_suggestion(suggestion),
+    )
+}
+
 fn validate_result(
     result: &crate::system::launch_callback_result::LaunchCallbackResult,
+    addressed: bool,
 ) -> LaunchResult {
+    if let Some(error) = target_refusal(result.error_kind) {
+        return Err(callback_error(result, error, addressed));
+    }
     if result.pid <= 0 {
         let code = if result.error_kind == 1 {
             ErrorCode::AppNotFound
@@ -124,7 +204,8 @@ fn validate_result(
                 "NSWorkspace failed to launch the requested application",
             )
             .with_platform_detail(error_detail(result.error, result.error_len))
-            .with_suggestion("Verify the app name or bundle identifier and retry"),
+            .with_suggestion(failure_advice(result.delivery_started != 0, addressed)),
+            addressed,
         ));
     }
     if result.terminated != 0 {
@@ -135,17 +216,20 @@ fn validate_result(
                 "Launched application terminated before identity verification",
             )
             .with_details(serde_json::json!({ "pid": result.pid, "complete": false })),
+            addressed,
         ));
     }
     let identity = crate::system::process::process_identity::ProcessIdentity::capture(result.pid)
-        .map_err(|error| callback_error(result, error))?
+        .map_err(|error| callback_error(result, error, addressed))?
         .ok_or_else(|| {
-            callback_error(result, {
+            callback_error(
+                result,
                 AdapterError::new(
                     ErrorCode::AppUnresponsive,
                     "Launched application exited before identity verification",
-                )
-            })
+                ),
+                addressed,
+            )
         })?;
     if identity.conflicts_with_launch_time(result.launch_time) {
         return Err(callback_error(
@@ -159,6 +243,7 @@ fn validate_result(
                 "launch_time": result.launch_time,
                 "complete": false,
             })),
+            addressed,
         ));
     }
     if unsafe { agent_desktop_running_application_is_live(result.application, result.pid) } == 0 {
@@ -169,22 +254,40 @@ fn validate_result(
                 "Launched application changed after libproc identity verification",
             )
             .with_details(serde_json::json!({ "pid": result.pid, "complete": false })),
+            addressed,
         ));
     }
     Ok((result.pid, identity.token()))
 }
 
+/// What to tell the caller about a launch that failed. Retrying is worth
+/// advising only when nothing was sent; once a dispatch has started the request
+/// may already have reached an application, so the caller has to read the
+/// running state before deciding, exactly as the `uncertain` disposition says.
+fn failure_advice(dispatch_started: bool, addressed: bool) -> &'static str {
+    match (dispatch_started, addressed) {
+        (false, _) => "Verify the app name or bundle identifier and retry",
+        (true, true) => {
+            "The forward request may already have reached an application. Inspect running windows before retrying."
+        }
+        (true, false) => {
+            "The launch request may already have been sent to an application. Inspect running windows before retrying."
+        }
+    }
+}
+
 fn callback_error(
     result: &crate::system::launch_callback_result::LaunchCallbackResult,
     error: AdapterError,
+    addressed: bool,
 ) -> AdapterError {
     if result.delivery_started == 0 {
-        error.with_disposition(DeliverySemantics::not_delivered())
-    } else if result.pid <= 0 {
-        error.with_disposition(DeliverySemantics::uncertain())
-    } else {
-        error.with_disposition(DeliverySemantics::delivered_unverified())
+        return error.with_disposition(DeliverySemantics::not_delivered());
     }
+    if addressed || result.pid <= 0 {
+        return error.with_disposition(DeliverySemantics::uncertain());
+    }
+    error.with_disposition(DeliverySemantics::delivered_unverified())
 }
 
 fn reserve_launch() -> Result<(), AdapterError> {
@@ -233,6 +336,7 @@ unsafe extern "C" {
             *const crate::system::launch_callback_result::LaunchCallbackResult,
         ),
         release: unsafe extern "C" fn(*mut c_void),
+        verify_target: unsafe extern "C" fn(*mut c_void, i32, *const c_char, *const c_char) -> u8,
     ) -> bool;
     fn agent_desktop_running_application_is_live(application: *mut c_void, expected_pid: i32)
     -> u8;
@@ -244,7 +348,7 @@ mod tests {
 
     #[test]
     fn late_completion_state_remains_safe_after_timeout() {
-        let state = LaunchCompletion::new();
+        let state = LaunchCompletion::new(None);
         let timeout = state.wait(Deadline::after(1).unwrap()).unwrap_err();
 
         assert_eq!(timeout.code, ErrorCode::Timeout);
@@ -270,3 +374,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "launch_bridge_outcome_tests.rs"]
+mod outcome_tests;

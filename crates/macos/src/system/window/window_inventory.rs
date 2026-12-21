@@ -1,5 +1,4 @@
-use agent_desktop_core::{AdapterError, WindowFilter, WindowInfo};
-use std::time::Instant;
+use agent_desktop_core::{AdapterError, Deadline, WindowFilter, WindowInfo};
 
 use crate::system::window::cg_window;
 
@@ -15,6 +14,7 @@ fn apps_from_window_records(
             continue;
         }
         apps.push(agent_desktop_core::AppInfo {
+            aliases: Vec::new(),
             name: record.app_name.clone(),
             pid: agent_desktop_core::ProcessId::try_from(record.pid)
                 .expect("fixture pid must be positive"),
@@ -29,7 +29,7 @@ fn apps_from_window_records(
 
 pub(crate) fn list_windows_until(
     filter: &WindowFilter,
-    deadline: Instant,
+    deadline: Deadline,
 ) -> Result<Vec<WindowInfo>, AdapterError> {
     let Some(app_filter) = filter.app.as_deref().filter(|name| !name.is_empty()) else {
         return crate::system::window::window_inventory_global::list_windows_until(
@@ -48,13 +48,15 @@ pub(crate) fn list_windows_until(
             |owners| owners.matching_pids(app_filter),
             |pids| {
                 require_running_app(pids, app_filter)?;
-                cg_window::window_records_until(deadline, cg_window::WindowRecordScope::Pids(pids))
+                crate::system::window::cg_window_owner::app_records_until(deadline, pids)
             },
             |records, _| {
                 let mut windows = windows_from_records_with_focus(
                     records,
                     filter.focused_only,
-                    |pid| crate::system::window::window_ax_state::read_until(pid, deadline),
+                    |pid, hidden| {
+                        crate::system::window::window_ax_state::read_until(pid, hidden, deadline)
+                    },
                     crate::system::process::process_identity::matches_instance,
                 )?;
                 narrow_to_real_windows(&mut windows);
@@ -74,8 +76,57 @@ pub(crate) fn list_windows_until(
     })
 }
 
+/// One window by id: scopes to the record's owning app first and falls back to
+/// every window when the record is absent or the scoped read misses a real window.
+pub(crate) fn window_by_id_until(
+    id: &str,
+    deadline: Deadline,
+) -> Result<Option<WindowInfo>, AdapterError> {
+    use crate::system::window::{cg_window_exact, window_inventory_global, window_resolve};
+    let number = window_resolve::parse_window_number(id);
+    let record = match number {
+        Some(number) => cg_window_exact::exact_window_record_until(number, deadline)?,
+        None => None,
+    };
+    let scoped = record
+        .as_ref()
+        .and_then(|r| {
+            list_windows_until(
+                &WindowFilter {
+                    focused_only: false,
+                    app: Some(r.app_name.clone()),
+                },
+                deadline,
+            )
+            .ok()
+        })
+        .and_then(|ws| {
+            ws.into_iter()
+                .find(|w| w.id == id && window_inventory_global::is_real_global_window(w))
+        });
+    if let Some(window) = scoped {
+        return Ok(Some(window));
+    }
+    if let Some(record) = record
+        && record.visible
+        && number
+            .is_some_and(|n| cg_window_exact::window_is_listed(n).ok().flatten() == Some(false))
+        && record.process_instance.as_deref().is_some_and(|instance| {
+            crate::system::process::process_identity::matches_instance(record.pid, instance)
+                .unwrap_or(false)
+        })
+    {
+        return Ok(Some(record.into_window_info(false, Some(false), true)?));
+    }
+    Ok(
+        window_inventory_global::list_windows_until(false, deadline)?
+            .into_iter()
+            .find(|window| window.id == id),
+    )
+}
+
 #[cfg(target_os = "macos")]
-pub(crate) fn focused_window_until(deadline: Instant) -> Result<Option<WindowInfo>, AdapterError> {
+pub(crate) fn focused_window_until(deadline: Deadline) -> Result<Option<WindowInfo>, AdapterError> {
     let Some(pid) = focused_application_pid(deadline)? else {
         return Ok(None);
     };
@@ -84,7 +135,7 @@ pub(crate) fn focused_window_until(deadline: Instant) -> Result<Option<WindowInf
     let windows = windows_from_records_with_focus(
         records,
         true,
-        |owner| crate::system::window::window_ax_state::read_until(owner, deadline),
+        |owner, hidden| crate::system::window::window_ax_state::read_until(owner, hidden, deadline),
         crate::system::process::process_identity::matches_instance,
     )?;
     if focused_application_pid(deadline)? != Some(pid) {
@@ -96,7 +147,7 @@ pub(crate) fn focused_window_until(deadline: Instant) -> Result<Option<WindowInf
 }
 
 #[cfg(target_os = "macos")]
-fn focused_application_pid(deadline: Instant) -> Result<Option<i32>, AdapterError> {
+fn focused_application_pid(deadline: Deadline) -> Result<Option<i32>, AdapterError> {
     let system =
         crate::tree::AXElement(unsafe { accessibility_sys::AXUIElementCreateSystemWide() });
     crate::tree::surface_read::element(&system, "AXFocusedApplication", deadline)?
@@ -106,7 +157,9 @@ fn focused_application_pid(deadline: Instant) -> Result<Option<i32>, AdapterErro
 }
 
 #[cfg(not(target_os = "macos"))]
-pub(crate) fn focused_window_until(_deadline: Instant) -> Result<Option<WindowInfo>, AdapterError> {
+pub(crate) fn focused_window_until(
+    _deadline: Deadline,
+) -> Result<Option<WindowInfo>, AdapterError> {
     Err(AdapterError::not_supported("focused_window"))
 }
 
@@ -128,15 +181,17 @@ fn require_running_app(
 fn focus_state(
     ax_state: &mut impl FnMut(
         i32,
+        &[i64],
     ) -> Result<
         crate::system::window::window_ax_state::WindowAxState,
         AdapterError,
     >,
     pid: i32,
+    hidden: &[i64],
     focused_only: bool,
     has_visible_window: bool,
 ) -> Result<crate::system::window::window_ax_state::WindowAxState, AdapterError> {
-    match ax_state(pid) {
+    match ax_state(pid, hidden) {
         Ok(state) => Ok(state),
         Err(_) if !focused_only && has_visible_window => {
             Ok(crate::system::window::window_ax_state::WindowAxState {
@@ -157,20 +212,35 @@ fn visible_window_pids(records: &[cg_window::WindowRecord]) -> rustc_hash::FxHas
         .collect()
 }
 
+fn hidden_numbers_by_pid(
+    records: &[cg_window::WindowRecord],
+) -> std::collections::HashMap<i32, Vec<i64>> {
+    let mut hidden = std::collections::HashMap::new();
+    for record in records.iter().filter(|record| !record.visible) {
+        hidden
+            .entry(record.pid)
+            .or_insert_with(Vec::new)
+            .push(record.window_number);
+    }
+    hidden
+}
+
 fn narrow_to_real_windows(windows: &mut Vec<WindowInfo>) {
     windows.retain(|window| window.state.visible == Some(true) || window.state.minimized.is_some());
 }
 
 pub(crate) fn exact_window_for_pid_until(
     pid: i32,
-    deadline: Instant,
+    deadline: Deadline,
 ) -> Result<WindowInfo, AdapterError> {
     let records =
         cg_window::window_records_until(deadline, cg_window::WindowRecordScope::Pid(pid))?;
     let mut windows = windows_from_records_with_focus(
         records,
         false,
-        |owner_pid| crate::system::window::window_ax_state::read_until(owner_pid, deadline),
+        |owner_pid, hidden| {
+            crate::system::window::window_ax_state::read_until(owner_pid, hidden, deadline)
+        },
         |owner_pid, instance| {
             crate::system::process::process_identity::matches_instance(owner_pid, instance)
         },
@@ -207,6 +277,7 @@ fn windows_from_records_with_focus(
     focused_only: bool,
     mut ax_state: impl FnMut(
         i32,
+        &[i64],
     ) -> Result<
         crate::system::window::window_ax_state::WindowAxState,
         AdapterError,
@@ -218,6 +289,7 @@ fn windows_from_records_with_focus(
         .filter(|record| record.window_number > 0)
         .collect::<Vec<_>>();
     let visible_pids = visible_window_pids(&candidates);
+    let hidden_by_pid = hidden_numbers_by_pid(&candidates);
     let mut title_counts = std::collections::HashMap::new();
     for record in &candidates {
         *title_counts
@@ -251,6 +323,7 @@ fn windows_from_records_with_focus(
             std::collections::hash_map::Entry::Vacant(entry) => entry.insert(focus_state(
                 &mut ax_state,
                 record.pid,
+                &hidden_by_pid.get(&record.pid).cloned().unwrap_or_default(),
                 focused_only,
                 visible_pids.contains(&record.pid),
             )?),

@@ -74,17 +74,11 @@ impl Drop for Armed {
     }
 }
 
-pub(super) fn release_before(
-    progress: &Progress,
-    slot: &Arc<WorkerSlot>,
-    wait: Duration,
-    then: impl FnOnce(),
-) {
+pub(super) fn release_before(progress: &Progress, slot: &Arc<WorkerSlot>, wait: Duration) {
     progress.cancel();
     if let Ok(deadline) = Deadline::detached_after(u64::try_from(wait.as_millis()).unwrap_or(0)) {
         let _ = slot.claim(deadline);
     }
-    then();
 }
 
 extern "C" fn on_signal(signal: c_int) {
@@ -132,7 +126,7 @@ fn watch(read_end: OwnedFd) {
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         if let Some(target) = target {
-            release_before(&target.progress, &target.slot, RELEASE_WAIT, || {});
+            release_before(&target.progress, &target.slot, RELEASE_WAIT);
         }
         restore();
         unsafe {

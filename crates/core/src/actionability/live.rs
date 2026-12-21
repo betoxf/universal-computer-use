@@ -101,7 +101,7 @@ pub(crate) fn check_live_before_focus(
 fn observe(target: &LiveCheckTarget<'_>) -> Result<ActionabilityEvidence, AdapterError> {
     let live = match target
         .adapter
-        .get_live_element(target.handle, target.deadline)
+        .get_live_element_without_value(target.handle, target.deadline)
     {
         Ok(live) => live,
         Err(err)
@@ -132,7 +132,35 @@ fn observe(target: &LiveCheckTarget<'_>) -> Result<ActionabilityEvidence, Adapte
     })
 }
 
-fn validate_live_identity(entry: &RefEntry, live: &LiveElement) -> Result<(), AdapterError> {
+/// Verifies a resolved grid-cell token against the cell's live text so read
+/// commands such as `get`, `is` and rooted reads refuse a cell whose address
+/// was reused after rows or columns moved.
+pub(crate) fn verify_grid_cell_handle(
+    adapter: &dyn PlatformAdapter,
+    entry: &RefEntry,
+    handle: &NativeHandle,
+    deadline: crate::Deadline,
+) -> Result<(), AdapterError> {
+    if element_token(entry).is_none() || !crate::refs::ref_identity::records_grid_position(entry) {
+        return Ok(());
+    }
+    let live = match adapter.get_live_element_without_value(handle, deadline) {
+        Ok(live) => live,
+        Err(error)
+            if error.is_default_not_supported("get_live_element")
+                || error.is_default_not_supported("get_live_element_without_value") =>
+        {
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    };
+    validate_live_identity(entry, &live)
+}
+
+pub(crate) fn validate_live_identity(
+    entry: &RefEntry,
+    live: &LiveElement,
+) -> Result<(), AdapterError> {
     if live.state.role == "unknown" || live.state.role != entry.identity.role {
         return Err(stale_live_element(
             "Resolved element changed role before dispatch",

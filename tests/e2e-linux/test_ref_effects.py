@@ -116,8 +116,8 @@ class PointerEffectTests(unittest.TestCase):
                     "details": {"delivered_events": 3}, "steps": ["press"]}, None, "{}", 0, argv)
             if refusal_changes:
                 state["effect"] = "unexpected effect"
-            return Envelope(False, None, {"code": "INVALID_ARGS", "details": {
-                "screen_width": 320, "screen_height": 240}, "disposition": {
+            return Envelope(False, None, {"code": "ACTION_FAILED", "details": {
+                "physical_delivery_started": False}, "disposition": {
                 "delivery": "not_delivered"}}, "{}", 0, argv)
         def tool(tier, argv):
             state["pointer"] = tuple(map(int, argv[-2:]))

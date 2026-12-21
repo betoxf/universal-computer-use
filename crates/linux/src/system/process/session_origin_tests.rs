@@ -49,6 +49,18 @@ fn a_child_started_with_the_marker_is_launched_by_the_agent() {
         command.spawn().unwrap()
     };
     let (mut marked, mut plain) = (spawn(true), spawn(false));
+    for child in [&marked, &plain] {
+        let waited = std::time::Instant::now();
+        while std::fs::read(format!("/proc/{}/environ", child.id()))
+            .map_or(true, |env| env.is_empty())
+        {
+            assert!(
+                waited.elapsed() < std::time::Duration::from_secs(60),
+                "the child's environment never became readable"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
     let verdicts = (
         launched_by_agent(marked.id()),
         launched_by_agent(plain.id()),

@@ -12,17 +12,19 @@ struct AtomicEventAdapter {
 }
 
 impl agent_desktop_core::ObservationOps for AtomicEventAdapter {
-    fn list_apps(
+    fn query_app_inventory(
         &self,
+        query: agent_desktop_core::AppInventoryQuery<'_>,
         _deadline: agent_desktop_core::Deadline,
-    ) -> Result<Vec<agent_desktop_core::AppInfo>, agent_desktop_core::AdapterError> {
-        Ok(vec![agent_desktop_core::AppInfo {
+    ) -> Result<agent_desktop_core::AppInventory, agent_desktop_core::AdapterError> {
+        Ok(query.answer(vec![agent_desktop_core::AppInfo {
+            aliases: Vec::new(),
             name: "Fixture".into(),
             pid: agent_desktop_core::ProcessId::new(42),
             bundle_id: Some("com.example.fixture".into()),
             process_instance: Some("fixture-42".into()),
             presentation: None,
-        }])
+        }]))
     }
 }
 
@@ -91,6 +93,7 @@ fn action_then_event_wait_uses_a_pre_action_baseline() {
             }
         ])
         .to_string(),
+        from_stdin: false,
         stop_on_error: true,
         timeout_ms: 60_000,
     };
@@ -102,7 +105,7 @@ fn action_then_event_wait_uses_a_pre_action_baseline() {
         args,
         &adapter,
         &PermissionReport::default(),
-        &agent_desktop_core::CommandContext::default(),
+        &agent_desktop_core::CommandContext::default().with_headed(true),
     )
     .unwrap();
 
@@ -122,6 +125,7 @@ fn wait_as_first_entry_runs_with_event_baseline_none() {
             {"command": "version", "args": {}}
         ])
         .to_string(),
+        from_stdin: false,
         stop_on_error: false,
         timeout_ms: 60_000,
     };

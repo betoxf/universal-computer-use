@@ -4,6 +4,7 @@ use std::time::Duration;
 
 #[test]
 fn normalized_typed_text_is_reported_as_delivered_unverified() {
+    let _clock = VirtualClock::freeze();
     for (before, requested, normalized, selection) in [
         ("", "(7+8)*9", "(7+8)×9", None),
         ("", "200*10%", "200×10%", None),
@@ -123,4 +124,29 @@ fn keys_that_left_the_field_unchanged_are_not_waited_for_until_the_budget_ends()
     );
     assert!(adapter.reads.lock().unwrap().len() <= 12);
     assert!(clock.elapsed() <= Duration::from_millis(400));
+}
+
+#[test]
+fn typed_line_breaks_match_the_carriage_returns_a_native_edit_stores() {
+    let _clock = VirtualClock::freeze();
+    let mut adapter = adapter(
+        element(Some(""), &["focused"]),
+        element(Some("a\r\nb"), &[]),
+    );
+    adapter.execution = Ok(ActionResult::delivered_unverified("type").with_steps(vec![
+        ActionStep::succeeded("Win32.EM_REPLACESEL.insert")
+            .with_mechanism(crate::StepMechanism::PhysicalSynthetic)
+            .with_verified(false),
+    ]));
+    let result = execute_verified_action(
+        &adapter,
+        &NativeHandle::null(),
+        ActionRequest::headless(Action::TypeText("a\nb".into())),
+        &InteractionLease::guarded(Deadline::after(1000).unwrap(), ()).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        result.disposition(),
+        DeliverySemantics::delivered_verified()
+    );
 }

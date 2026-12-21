@@ -1,5 +1,5 @@
+use super::proc_state::ProcState;
 use super::process_facts;
-use crate::system::process::proc_state::ProcState;
 use crate::system::process::process_lookup::Lookup;
 
 const START_TIME_FIELD: usize = 22;
@@ -42,6 +42,13 @@ pub(crate) fn parse(stat: &str) -> Option<ProcStat> {
 /// that has gone, or `Err` for a read that failed for another reason or whose
 /// text holds no start time.
 pub(crate) fn read_stat(pid: u32) -> Result<Option<ProcStat>, ()> {
+    if super::foreign::token(pid).is_some() {
+        return Err(());
+    }
+    read_local_stat(pid)
+}
+
+pub(crate) fn read_local_stat(pid: u32) -> Result<Option<ProcStat>, ()> {
     match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
         Ok(text) => parse(&text).map(Some).ok_or(()),
         Err(error) => match process_facts::lookup_for_error(&error) {

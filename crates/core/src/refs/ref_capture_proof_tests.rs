@@ -4,9 +4,9 @@ use crate::locator::live_locator::{
 };
 use crate::refs::ref_alloc::allocate_refs;
 use crate::refs::ref_alloc_config::RefAllocConfig;
-use crate::refs::ref_alloc_options::RefAllocOptions;
-use crate::refs::ref_alloc_scope::RefAllocScope;
-use crate::refs::ref_alloc_source::RefAllocSource;
+use crate::refs::ref_alloc_config::RefAllocOptions;
+use crate::refs::ref_alloc_config::RefAllocScope;
+use crate::refs::ref_alloc_config::RefAllocSource;
 use crate::refs::ref_capture_proof::CaptureProof;
 use crate::{AccessibilityNode, ElementIdentifier, IdentifierKind, RefMap, WindowInfo};
 
@@ -63,7 +63,7 @@ fn flags(root: AccessibilityNode, observed: &ObservedTree) -> Vec<bool> {
     allocate_refs(root, &mut refmap, &config(&proof)).unwrap();
     (1..=refmap.len())
         .filter_map(|index| refmap.get(&format!("@e{index}")))
-        .map(|entry| entry.identity.unique_at_capture)
+        .map(|entry| entry.identity.proof.is_unique())
         .collect()
 }
 
@@ -164,6 +164,19 @@ fn a_complete_observation_marks_the_entry_it_found_once() {
     let observed = observed_from(root.clone());
 
     assert_eq!(flags(root, &observed), [false, false, true]);
+}
+
+#[test]
+fn a_container_read_by_the_children_in_view_proves_no_ref_unique() {
+    let mut table = named("table", "Orders");
+    table.children = vec![named("button", "Pay")];
+    table.children_count = Some(40);
+    let root = window(vec![table]);
+    let observed = observed_from(root.clone());
+
+    let proven = flags(root, &observed);
+    assert!(!proven.is_empty());
+    assert!(proven.iter().all(|unique| !unique), "{proven:?}");
 }
 
 #[test]
@@ -287,9 +300,10 @@ fn a_published_entry_is_proven_by_its_own_predicate_not_the_preferred_identifier
                 .map(|id| id.value.as_str()),
             Some("shared")
         );
-        assert!(
-            !matched.entry.identity.unique_at_capture,
-            "a predicate both twins carry was not found once"
+        assert_eq!(
+            matched.entry.identity.proof,
+            crate::IdentityProof::Twins,
+            "a predicate both twins carry was read twice"
         );
     }
 
@@ -300,7 +314,7 @@ fn a_published_entry_is_proven_by_its_own_predicate_not_the_preferred_identifier
     )
     .expect("the observation evaluates");
     assert_eq!(named.matches.len(), 1);
-    assert!(named.matches[0].entry.identity.unique_at_capture);
+    assert!(named.matches[0].entry.identity.proof.is_unique());
 }
 
 #[test]
@@ -339,4 +353,31 @@ fn a_skipped_native_sibling_does_not_unprove_the_refs_after_it() {
     let root = window(vec![named("button", "Cancel"), named("button", "Save")]);
 
     assert_eq!(flags(root, &observed), [true, true]);
+}
+
+#[cfg(test)]
+#[path = "ref_unread_value_tests.rs"]
+mod unread_value;
+
+#[test]
+fn hidden_twins_still_make_every_twin_a_refused_identity() {
+    for pattern in 0u8..8 {
+        let buttons: Vec<AccessibilityNode> = (0..3)
+            .map(|index| {
+                let mut button = named("button", "INSERT");
+                if pattern & (1 << index) != 0 {
+                    button.presentation.states = vec!["hidden".into()];
+                }
+                button
+            })
+            .collect();
+        let root = window(buttons);
+        let observed = observed_from(root.clone());
+        let unique: Vec<bool> = flags(root, &observed);
+        assert_eq!(
+            unique,
+            vec![false; unique.len()],
+            "hidden pattern {pattern:03b}: a ref to one of three identical buttons must be refused whichever are hidden, or a view switch could land the act on a twin"
+        );
+    }
 }

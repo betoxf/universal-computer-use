@@ -17,6 +17,51 @@ fn edges(steps: &[Step]) -> Vec<(u8, bool)> {
         .collect()
 }
 
+fn keysym_edges(steps: &[KeysymStep]) -> Vec<(u32, bool)> {
+    steps.iter().map(|step| (step.keysym, step.down)).collect()
+}
+
+#[test]
+fn a_side_modifier_key_is_a_modifier_only_press() {
+    let mut modifier_codes = vec![0u8; 16];
+    modifier_codes[4] = 9;
+    modifier_codes[5] = 13;
+    let map = Keymap::new(8, 1, vec![0x61, 0xffe3, 0, 0, 0, 0xffe4], 2, modifier_codes);
+
+    let plan = plan_combo(&map, &combo("rctrl", &[Modifier::LeftCtrl])).unwrap();
+    assert_eq!(
+        edges(&plan.steps),
+        [(9, true), (13, true), (13, false), (9, false)]
+    );
+
+    let keysyms = plan_keysyms(&combo("rctrl", &[Modifier::LeftCtrl])).unwrap();
+    assert_eq!(
+        keysym_edges(&keysyms),
+        [
+            (0xffe3, true),
+            (0xffe4, true),
+            (0xffe4, false),
+            (0xffe3, false)
+        ]
+    );
+
+    let lone = plan_keysyms(&combo("lctrl", &[])).unwrap();
+    assert_eq!(keysym_edges(&lone), [(0xffe3, true), (0xffe3, false)]);
+}
+
+#[test]
+fn a_generic_and_a_side_name_for_one_keycode_press_it_once() {
+    let mut modifier_codes = vec![0u8; 16];
+    modifier_codes[4] = 9;
+    let map = Keymap::new(8, 1, vec![0x61, 0xffe3], 2, modifier_codes);
+
+    let plan = plan_combo(&map, &combo("a", &[Modifier::Ctrl, Modifier::LeftCtrl])).unwrap();
+    assert_eq!(
+        edges(&plan.steps),
+        [(9, true), (8, true), (8, false), (9, false)]
+    );
+}
+
 #[test]
 fn combo_delivery_and_refusals() {
     let map = Keymap::sample();
@@ -46,6 +91,8 @@ fn combo_delivery_and_refusals() {
             .count(),
         1
     );
+    let side_explicit = plan_combo(&map, &combo("A", &[Modifier::LeftShift])).unwrap();
+    assert_eq!(edges(&inferred.steps), edges(&side_explicit.steps));
     assert_eq!(
         plan_combo(&map, &combo("你", &[])).unwrap_err().code,
         ErrorCode::InvalidArgs

@@ -1,8 +1,10 @@
 //! Stdio MCP server. Every leaf CLI command is one tool, and every call runs that command through the CLI.
 
+mod bound_session;
 mod call;
 mod calls;
 mod catalog;
+mod compact;
 
 use clap::{ArgAction, ArgMatches, Command, CommandFactory, parser::ValueSource};
 use serde_json::{Map, Value, json};
@@ -22,28 +24,55 @@ const MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 const INSTRUCTIONS: &str = "\
 agent-desktop reads native accessibility trees and operates desktop apps. Each tool runs the \
 agent-desktop CLI command of the same name and returns its JSON envelope: ok with data, or ok \
-false with error; a call rejected before the command runs returns plain text. Read \
+false with error; a call rejected before the command runs returns plain text. desktop_sandbox_exec \
+is the exception: its text is the guest command's own stdout, empty included, and isError follows \
+the guest's exit status. Read \
 desktop_skills_get with name \"desktop\" first for the observe-act loop, and with name \
 \"platform\" for what differs on this OS. The skills use CLI syntax: `agent-desktop snapshot \
 --app Finder` is desktop_snapshot with {\"app\": \"Finder\"}, and the input schema replaces \
 --help. Global flags (--session, --agent-id, --headed, --wait-for, --trace) are fixed \
-by how this server was started and cannot be passed per call. Refs such as @s8f3k2p9:e1 come from \
+by how this server was started and cannot be passed per call, except that a tool with a headed \
+argument takes headed: true. A --read-only server always runs calls headless. \
+desktop_sandbox_exec gets none of them, so put the guest command's flags in its args. Refs such as @s8f3k2p9:e1 come from \
 desktop_snapshot and go stale when the UI changes: on STALE_REF or AMBIGUOUS_TARGET, snapshot \
 again. Repeat an action only when its disposition.retry is \"safe\".";
 
 /// The `mcp` subcommand; it lives outside `Commands` because it serves commands rather than being one.
 pub(crate) fn command() -> Command {
-    Command::new("mcp").about(
-        "Serve every command as an MCP tool over stdio; global flags given here apply to every call",
-    )
+    Command::new("mcp")
+        .about(
+            "Serve every command as an MCP tool over stdio; global flags given here apply to every call",
+        )
+        .arg(
+            clap::Arg::new("allow-headed")
+                .long("allow-headed")
+                .action(ArgAction::SetTrue)
+                .help("Let a call pass headed: true; serve the tools that need headed"),
+        )
+        .arg(
+            clap::Arg::new("compact")
+                .long("compact")
+                .action(ArgAction::SetTrue)
+                .help("Serve three grouped tools instead of one per command"),
+        )
+        .arg(
+            clap::Arg::new("read-only")
+                .long("read-only")
+                .action(ArgAction::SetTrue)
+                .help("Serve only commands that can change nothing, and refuse calls that would"),
+        )
 }
 
 /// Serves MCP over stdin and stdout until stdin closes, then finishes the tool calls already running.
 /// At most `MAX_CONCURRENT_CALLS` calls run at once, and a message longer than `MAX_MESSAGE_BYTES` is refused unread.
 pub(crate) fn serve(matches: &ArgMatches) -> ExitCode {
+    let admission = admission(matches);
     let server = Arc::new(Server {
-        tools: catalog::tools(),
+        tools: catalog::admitted(admission),
+        read_only: admission.read_only,
+        compact: matches.get_flag("compact"),
         globals: forwarded_globals(matches),
+        session: bound_session::BoundSession::new(session_pinned(matches)),
         calls: calls::Calls::default(),
     });
     let out = Arc::new(Mutex::new(std::io::stdout()));
@@ -91,6 +120,7 @@ pub(crate) fn serve(matches: &ArgMatches) -> ExitCode {
     for call in running {
         let _ = call.join();
     }
+    server.session.end_on_shutdown();
     ExitCode::SUCCESS
 }
 
@@ -120,7 +150,10 @@ fn read_message(input: &mut impl BufRead) -> Option<Result<Vec<u8>, RpcError>> {
 
 struct Server {
     tools: Vec<catalog::Tool>,
+    read_only: bool,
+    compact: bool,
     globals: Vec<String>,
+    session: bound_session::BoundSession,
     calls: calls::Calls,
 }
 
@@ -177,17 +210,17 @@ impl Server {
             }
         }
         let mut result = match method {
-            "initialize" => initialize(params),
+            "initialize" => initialize(params, self.instructions()),
             "server/discover" => json!({
                 "supportedVersions": supported_versions(),
                 "capabilities": { "tools": {} },
-                "instructions": INSTRUCTIONS,
+                "instructions": self.instructions(),
                 "ttlMs": TOOLS_TTL_MS,
                 "cacheScope": "public",
             }),
             "ping" => json!({}),
             "tools/list" => json!({
-                "tools": self.tools.iter().map(catalog::Tool::definition).collect::<Vec<_>>(),
+                "tools": self.definitions(),
                 "ttlMs": TOOLS_TTL_MS,
                 "cacheScope": "public",
             }),
@@ -203,21 +236,63 @@ impl Server {
         let name = params["name"]
             .as_str()
             .ok_or_else(|| RpcError::new(-32602, "tools/call requires a tool name"))?;
-        let tool = self
-            .tools
-            .iter()
-            .find(|tool| tool.name == name)
-            .ok_or_else(|| RpcError::new(-32602, format!("Unknown tool: {name}")))?;
         let arguments = match params.get("arguments") {
             None | Some(Value::Null) => Map::new(),
             Some(Value::Object(arguments)) => arguments.clone(),
             Some(_) => return Err(RpcError::new(-32602, "Tool arguments must be an object")),
         };
-        Ok(call::call(tool, &arguments, &self.globals, &self.calls, id))
+        let (tool, arguments) = self.resolve(name, arguments)?;
+        if self.read_only && tool.mutates(&arguments) {
+            return Ok(call::error_result(&format!(
+                "{name} would change something, and this server is read-only"
+            )));
+        }
+        let globals = call::interaction_globals(
+            self.session.globals(tool, &self.globals),
+            self.read_only,
+            self.compact,
+            name,
+        );
+        let result = call::call(tool, &arguments, &globals, &self.calls, id);
+        if let Some(id) = self.session.observe(tool, &result["structuredContent"]) {
+            bound_session::end_session(&id);
+        }
+        Ok(result)
     }
 }
 
-fn initialize(params: &Value) -> Value {
+impl Server {
+    fn instructions(&self) -> &'static str {
+        match self.compact {
+            true => compact::INSTRUCTIONS,
+            false => INSTRUCTIONS,
+        }
+    }
+
+    fn definitions(&self) -> Vec<Value> {
+        match self.compact {
+            true => compact::definitions(&self.tools),
+            false => self.tools.iter().map(catalog::Tool::definition).collect(),
+        }
+    }
+
+    fn resolve(
+        &self,
+        name: &str,
+        arguments: Map<String, Value>,
+    ) -> Result<(&catalog::Tool, Map<String, Value>), RpcError> {
+        let unknown = || RpcError::new(-32602, format!("Unknown tool: {name}"));
+        if self.compact {
+            return compact::resolve(name, &arguments, &self.tools)
+                .map_err(|message| RpcError::new(-32602, message))?
+                .ok_or_else(unknown);
+        }
+        let tool = self.tools.iter().find(|tool| tool.name == name);
+        tool.map(|tool| (tool, arguments)).ok_or_else(unknown)
+    }
+}
+
+fn initialize(params: &Value, instructions: &str) -> Value {
     let version = params["protocolVersion"]
         .as_str()
         .and_then(|requested| LEGACY_VERSIONS.iter().find(|known| **known == requested))
@@ -226,7 +301,7 @@ fn initialize(params: &Value) -> Value {
         "protocolVersion": version,
         "capabilities": { "tools": {} },
         "serverInfo": server_info(),
-        "instructions": INSTRUCTIONS,
+        "instructions": instructions,
     })
 }
 
@@ -258,6 +333,23 @@ fn forwarded_globals(matches: &ArgMatches) -> Vec<String> {
     globals
 }
 
+fn admission(matches: &ArgMatches) -> catalog::Admission {
+    let headed = match (matches.get_flag("headed"), matches.get_flag("allow-headed")) {
+        (true, _) => catalog::HeadedMode::Always,
+        (false, true) => catalog::HeadedMode::PerCall,
+        (false, false) => catalog::HeadedMode::Off,
+    };
+    catalog::Admission {
+        read_only: matches.get_flag("read-only"),
+        headed,
+    }
+}
+
+fn session_pinned(matches: &ArgMatches) -> bool {
+    matches.value_source("session") == Some(ValueSource::CommandLine)
+        || std::env::var_os("AGENT_DESKTOP_SESSION").is_some()
+}
+
 fn write_line(out: &Mutex<std::io::Stdout>, message: &Value) {
     let Ok(mut out) = out.lock() else { return };
     let mut line = message.to_string();
@@ -267,7 +359,7 @@ fn write_line(out: &Mutex<std::io::Stdout>, message: &Value) {
         .and_then(|()| out.flush())
         .is_err()
     {
-        eprintln!("agent-desktop mcp: failed to write to stdout");
+        crate::diagnostic::note("agent-desktop mcp: failed to write to stdout");
     }
 }
 

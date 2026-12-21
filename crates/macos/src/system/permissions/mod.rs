@@ -1,13 +1,10 @@
-use agent_desktop_core::{AdapterError, Deadline, PermissionReport, PermissionState};
+use agent_desktop_core::{
+    AdapterError, Deadline, PermissionReport, PermissionScope, PermissionState,
+};
 
 const ACCESSIBILITY_SUGGESTION: &str = "Run agent-desktop permissions --guide. It opens System Settings > Privacy & Security > Accessibility (Device Control and Data Access on macOS 27 and later) with a guide that shows which app to drag into the list: the app that launches agent-desktop, such as Terminal, iTerm, or Codex. If macOS lists the built binary separately, add that binary too.";
 const SCREEN_RECORDING_SUGGESTION: &str = "Run agent-desktop permissions --guide. It opens System Settings > Privacy & Security > Screen Recording with a guide that shows which app to drag into the list: the app that launches agent-desktop, such as Terminal, iTerm, or Codex. If macOS lists the built binary separately, add that binary too.";
 pub(crate) const AUTOMATION_SUGGESTION: &str = "Open System Settings > Privacy & Security > Automation and allow the app that launches agent-desktop, such as Terminal, iTerm, or Codex, to control System Events. If macOS lists the built binary separately, add that binary too.";
-
-const NO_ERR: i32 = 0;
-const PROC_NOT_FOUND: i32 = -600;
-const ERR_AE_EVENT_NOT_PERMITTED: i32 = -1743;
-const ERR_AE_EVENT_WOULD_REQUIRE_USER_CONSENT: i32 = -1744;
 
 #[cfg(target_os = "macos")]
 mod imp {
@@ -107,43 +104,41 @@ mod imp {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
-mod imp {
-    pub fn is_trusted() -> bool {
-        false
+/// Reads only the permissions in `scope`; a permission the command cannot
+/// consume stays `Unknown` instead of paying for its probe.
+pub(crate) fn report_for(
+    scope: PermissionScope,
+    deadline: Deadline,
+) -> Result<PermissionReport, AdapterError> {
+    if scope.is_empty() {
+        return Ok(PermissionReport::default());
     }
-    pub fn request_trust() -> bool {
-        false
-    }
-    pub fn screen_recording_granted() -> bool {
-        false
-    }
-    pub fn request_screen_recording() -> bool {
-        false
-    }
-    pub fn probe_automation_permission() -> i32 {
-        -600
-    }
-    pub fn request_automation_permission() -> bool {
-        false
-    }
-}
-
-pub(crate) fn report(deadline: Deadline) -> Result<PermissionReport, AdapterError> {
     deadline.ensure_remaining()?;
     let report = PermissionReport {
-        accessibility: accessibility_report_state(),
-        screen_recording: screen_recording_report_state(),
-        automation: automation_report_state(),
+        accessibility: scoped_state(accessibility_report_state, scope.accessibility),
+        screen_recording: scoped_state(screen_recording_report_state, scope.screen_recording),
+        automation: scoped_state(automation_report_state, scope.automation),
     };
     deadline.ensure_remaining()?;
     Ok(report)
+}
+
+pub(crate) fn report(deadline: Deadline) -> Result<PermissionReport, AdapterError> {
+    report_for(PermissionScope::ALL, deadline)
+}
+
+fn scoped_state(probe: fn() -> PermissionState, wanted: bool) -> PermissionState {
+    match wanted {
+        true => probe(),
+        false => PermissionState::Unknown,
+    }
 }
 
 pub(crate) fn request_report(deadline: Deadline) -> Result<PermissionReport, AdapterError> {
     request_report_with(
         deadline,
         crate::system::permissions::permission_helper::request,
+        &mut automation_request::SystemAutomation,
         report,
     )
 }
@@ -154,23 +149,20 @@ fn request_report_with(
         crate::system::permissions::permission_operation::PermissionOperation,
         Deadline,
     ) -> Result<bool, AdapterError>,
+    automation: &mut impl automation_request::AutomationEnvironment,
     report: impl FnOnce(Deadline) -> Result<PermissionReport, AdapterError>,
 ) -> Result<PermissionReport, AdapterError> {
+    use crate::system::permissions::permission_operation::PermissionOperation;
     deadline.ensure_remaining()?;
-    let _ = request(
-        crate::system::permissions::permission_operation::PermissionOperation::Accessibility,
-        deadline,
-    )?;
+    let session = automation.session();
+    if !session.is_available() {
+        return Err(session_probe::unavailable_error(session));
+    }
+    let _ = request(PermissionOperation::Accessibility, deadline)?;
     deadline.ensure_remaining()?;
-    let _ = request(
-        crate::system::permissions::permission_operation::PermissionOperation::ScreenRecording,
-        deadline,
-    )?;
+    let _ = request(PermissionOperation::ScreenRecording, deadline)?;
     deadline.ensure_remaining()?;
-    let _ = request(
-        crate::system::permissions::permission_operation::PermissionOperation::Automation,
-        deadline,
-    )?;
+    automation_request::request(automation, deadline)?;
     deadline.ensure_remaining()?;
     report(deadline)
 }
@@ -217,88 +209,23 @@ fn automation_report_state() -> PermissionState {
     map_automation_probe(imp::probe_automation_permission())
 }
 
-pub(crate) fn require_automation_permission() -> Result<(), AdapterError> {
-    let status = imp::probe_automation_permission();
-    match status {
-        NO_ERR => Ok(()),
-        ERR_AE_EVENT_NOT_PERMITTED | ERR_AE_EVENT_WOULD_REQUIRE_USER_CONSENT => {
-            Err(automation_permission_error(status))
-        }
-        _ => Err(AdapterError::new(
-            agent_desktop_core::ErrorCode::AppUnresponsive,
-            "Could not verify Automation permission without prompting",
-        )
-        .with_details(serde_json::json!({
-            "kind": "automation_permission_probe",
-            "os_status": status,
-            "target": "System Events",
-            "prompted": false,
-        }))
-        .with_suggestion("Ensure System Events is running, then retry the command")),
-    }
-}
-
 pub(crate) fn map_automation_probe(status: i32) -> PermissionState {
-    match status {
-        NO_ERR => PermissionState::Granted,
-        ERR_AE_EVENT_NOT_PERMITTED => PermissionState::Denied {
-            suggestion: AUTOMATION_SUGGESTION.into(),
-        },
-        PROC_NOT_FOUND | ERR_AE_EVENT_WOULD_REQUIRE_USER_CONSENT => PermissionState::Unknown,
-        _ => PermissionState::Unknown,
-    }
+    automation_request::AutomationProbe::from_status(status).report_state()
 }
 
-pub(crate) fn map_automation_command_failure(
-    status: std::process::ExitStatus,
-    stderr: &[u8],
-) -> AdapterError {
-    let detail = bounded_platform_text(stderr);
-    if automation_denial_text(&detail) {
-        return automation_permission_error(ERR_AE_EVENT_NOT_PERMITTED)
-            .with_platform_detail(detail);
-    }
-    AdapterError::new(
-        agent_desktop_core::ErrorCode::ActionFailed,
-        "System Events did not complete the requested Automation operation",
-    )
-    .with_platform_detail(detail)
-    .with_details(serde_json::json!({
-        "kind": "automation_command",
-        "exit_code": status.code(),
-        "target": "System Events",
-    }))
+pub(crate) fn session_availability() -> agent_desktop_core::SessionAvailability {
+    session_probe::read()
 }
 
-fn automation_permission_error(status: i32) -> AdapterError {
-    AdapterError::new(
-        agent_desktop_core::ErrorCode::PermDenied,
-        "Automation permission for System Events is required",
-    )
-    .with_suggestion(AUTOMATION_SUGGESTION)
-    .with_details(serde_json::json!({
-        "kind": "automation_permission",
-        "os_status": status,
-        "target": "System Events",
-        "prompted": false,
-    }))
+pub(crate) fn explain_failure(error: AdapterError) -> AdapterError {
+    session_probe::explain(error, session_probe::read)
 }
 
-fn automation_denial_text(value: &str) -> bool {
-    let lower = value.to_ascii_lowercase();
-    lower.contains("-1743")
-        || lower.contains("not authorized to send apple events")
-        || lower.contains("not permitted to send apple events")
-}
-
-fn bounded_platform_text(bytes: &[u8]) -> String {
-    const MAX_BYTES: usize = 4 * 1024;
-    String::from_utf8_lossy(&bytes[..bytes.len().min(MAX_BYTES)]).into_owned()
-}
-
+pub(crate) mod automation_request;
 pub(crate) mod permission_guide;
 pub(crate) mod permission_helper;
 pub(crate) mod permission_operation;
+pub(crate) mod session_probe;
 #[cfg(test)]
 #[path = "permissions_tests.rs"]
 mod tests;

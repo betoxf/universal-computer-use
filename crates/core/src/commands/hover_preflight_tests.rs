@@ -99,8 +99,8 @@ impl SystemOps for OccludedTargetAdapter {
         &self,
         _window: &crate::WindowInfo,
         _lease: &crate::InteractionLease,
-    ) -> Result<(), AdapterError> {
-        Ok(())
+    ) -> Result<crate::DeliverySemantics, AdapterError> {
+        Ok(crate::DeliverySemantics::delivered_unverified())
     }
 }
 
@@ -111,7 +111,7 @@ impl SystemOps for OccludedTargetAdapter {
 #[test]
 fn hover_on_occluded_ref_fails_preflight_before_dispatch() {
     let _guard = HomeGuard::new();
-    let snapshot_id = ref_snapshot(42);
+    let snapshot_id = ref_snapshot(42, None);
     let adapter = OccludedTargetAdapter {
         moved_to: Mutex::new(None),
         occlusions_before_success: usize::MAX,
@@ -153,7 +153,7 @@ fn hover_on_occluded_ref_fails_preflight_before_dispatch() {
 #[test]
 fn headed_hover_retries_transient_post_focus_occlusion_without_holding_lease() {
     let _guard = HomeGuard::new();
-    let snapshot_id = ref_snapshot(42);
+    let snapshot_id = ref_snapshot(42, None);
     let adapter = OccludedTargetAdapter {
         moved_to: Mutex::new(None),
         occlusions_before_success: 1,
@@ -258,17 +258,17 @@ impl SystemOps for BackgroundTargetAdapter {
         &self,
         _window: &crate::WindowInfo,
         _lease: &crate::InteractionLease,
-    ) -> Result<(), AdapterError> {
+    ) -> Result<crate::DeliverySemantics, AdapterError> {
         self.focused
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        Ok(())
+        Ok(crate::DeliverySemantics::delivered_unverified())
     }
 }
 
 #[test]
 fn headed_hover_defers_hit_testing_until_after_focus() {
     let _guard = HomeGuard::new();
-    let snapshot_id = ref_snapshot(42);
+    let snapshot_id = ref_snapshot(42, None);
     let adapter = BackgroundTargetAdapter {
         focused: std::sync::atomic::AtomicBool::new(false),
         hit_tests: std::sync::atomic::AtomicUsize::new(0),
@@ -293,7 +293,7 @@ fn headed_hover_defers_hit_testing_until_after_focus() {
 #[test]
 fn timeout_none_is_single_shot() {
     let _guard = HomeGuard::new();
-    let snapshot_id = ref_snapshot(42);
+    let snapshot_id = ref_snapshot(42, None);
     let adapter = StaleThenOkAdapter::new(1);
 
     let error = execute(

@@ -73,6 +73,8 @@ fn an_expired_deadline_is_a_timeout_not_an_empty_walk() {
     std::thread::sleep(std::time::Duration::from_millis(5));
     let error = walk(&small(), &element("/w"), expired, &|_| false).expect_err("no time");
     assert_eq!(error.code, ErrorCode::Timeout);
+    assert_eq!(error.details.unwrap()["kind"], "shell_tree_unread");
+    assert!(!error.suggestion.unwrap().contains("busy"));
 }
 
 #[test]

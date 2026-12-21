@@ -8,6 +8,8 @@ use crate::{
     actions::capability,
 };
 
+pub(super) const LIVE_OFFSCREEN_REASON: &str = "live offscreen state is true";
+
 pub(super) fn visibility(
     evidence: &ActionabilityEvidence,
     requires_geometry: bool,
@@ -29,7 +31,7 @@ pub(super) fn visibility(
         Some(false) => {}
     }
     match evidence.state.offscreen {
-        Some(true) => return fail("visible", "live offscreen state is true"),
+        Some(true) => return fail("visible", LIVE_OFFSCREEN_REASON),
         None if !evidence.states_complete => {
             return unknown("visible", "live offscreen state unavailable");
         }
@@ -213,6 +215,10 @@ pub(super) fn policy(request: &ActionRequest) -> ActionabilityCheck {
     pass("policy")
 }
 
+/// Whether the target takes a text write. A role that is not a text field is
+/// still editable when the adapter advertises the write itself: `SetValue` for
+/// the value writes, and `TypeText` for typing, which a `TextPattern` control
+/// with no `ValuePattern` advertises even though it exposes no `SetValue`.
 pub(super) fn editable(evidence: &ActionabilityEvidence, action: &Action) -> ActionabilityCheck {
     if !matches!(
         action,
@@ -224,6 +230,11 @@ pub(super) fn editable(evidence: &ActionabilityEvidence, action: &Action) -> Act
         return pass("editable");
     }
     if capability::contains(&evidence.available_actions, capability::SET_VALUE) {
+        return pass("editable");
+    }
+    if matches!(action, Action::TypeText(_))
+        && capability::contains(&evidence.available_actions, capability::TYPE_TEXT)
+    {
         return pass("editable");
     }
     fail_terminal(

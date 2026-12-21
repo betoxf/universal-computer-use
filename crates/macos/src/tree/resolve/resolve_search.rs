@@ -153,6 +153,7 @@ fn read_node(
             stats: &mut context.stats,
             usage: &mut context.usage,
             requirements,
+            value_mode: crate::tree::properties::node_attribute_names::ValueReadMode::RoleFiltered,
             deadline: context.deadline,
             child_plan,
         },

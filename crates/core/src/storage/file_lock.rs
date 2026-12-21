@@ -1,41 +1,92 @@
-use std::fs::File;
+use std::fs::{File, TryLockError};
 use std::path::Path;
-use std::time::Duration;
 
+use crate::storage::file_lock_wait::{
+    LockWaitFailure, PathTurnGuard, abandoned_waiter_epoch, acquire_path_turn,
+    settle_abandoned_waiters, wait_for_lock,
+};
 use crate::{AdapterError, Deadline, ErrorCode};
+
+/// How a lock file is held: by one holder, or by any number of shared holders
+/// at a time and no exclusive one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LockMode {
+    Exclusive,
+    #[cfg(unix)]
+    Shared,
+}
+
+impl LockMode {
+    fn try_lock(self, file: &File) -> Result<(), TryLockError> {
+        match self {
+            Self::Exclusive => file.try_lock(),
+            #[cfg(unix)]
+            Self::Shared => file.try_lock_shared(),
+        }
+    }
+
+    /// Blocks in the kernel until the lock is held.
+    pub(crate) fn lock(self, file: &File) -> std::io::Result<()> {
+        match self {
+            Self::Exclusive => file.lock(),
+            #[cfg(unix)]
+            Self::Shared => file.lock_shared(),
+        }
+    }
+}
 
 /// A private state-file lock held until this guard is dropped.
 ///
 /// Releases by closing rather than unlocking: a duplicated descriptor shares
-/// the lock, so unlocking would release it for the other holder too.
+/// the lock, so unlocking would release it for the other holder too. `_file`
+/// is declared before `_turn` so the OS file lock is released before the next
+/// queued in-process waiter is woken.
 pub struct FileLock {
     _file: File,
+    _turn: Option<PathTurnGuard>,
     #[cfg(unix)]
     contention_count: u64,
 }
 
 impl FileLock {
     pub fn acquire(path: &Path, deadline: Deadline, purpose: &str) -> Result<Self, AdapterError> {
-        Self::acquire_mode(path, deadline, purpose, false)
+        if deadline.is_expired() {
+            return Err(lock_timeout(deadline, purpose, path, 0));
+        }
+        let file = crate::storage::private_file::open_private_lock(path, true).map_err(io_error)?;
+        let (turn, _contended) =
+            acquire_path_turn(path, deadline).map_err(|failure| match failure {
+                LockWaitFailure::TimedOut => lock_timeout(deadline, purpose, path, 1),
+                LockWaitFailure::Failed(message) => acquire_failure(purpose, &message),
+            })?;
+        let (file, _os_contended) = lock_file(file, deadline, purpose, path, LockMode::Exclusive)?;
+        Ok(FileLock {
+            _file: file,
+            _turn: Some(turn),
+            #[cfg(unix)]
+            contention_count: _os_contended.max(u64::from(_contended)),
+        })
     }
 
+    /// Holds the lock together with every other shared holder, and against an
+    /// exclusive one. It takes no turn on the path, because a turn is for one
+    /// holder at a time: callers order themselves before they come here.
     #[cfg(unix)]
     pub(crate) fn acquire_shared(
         path: &Path,
         deadline: Deadline,
         purpose: &str,
     ) -> Result<Self, AdapterError> {
-        Self::acquire_mode(path, deadline, purpose, true)
-    }
-
-    fn acquire_mode(
-        path: &Path,
-        deadline: Deadline,
-        purpose: &str,
-        shared: bool,
-    ) -> Result<Self, AdapterError> {
+        if deadline.is_expired() {
+            return Err(lock_timeout(deadline, purpose, path, 0));
+        }
         let file = crate::storage::private_file::open_private_lock(path, true).map_err(io_error)?;
-        lock_file(file, deadline, purpose, path, shared)
+        let (file, contention_count) = lock_file(file, deadline, purpose, path, LockMode::Shared)?;
+        Ok(FileLock {
+            _file: file,
+            _turn: None,
+            contention_count,
+        })
     }
 
     pub(crate) fn is_held(path: &Path) -> bool {
@@ -47,8 +98,8 @@ impl FileLock {
                 let _ = file.unlock();
                 false
             }
-            Err(std::fs::TryLockError::WouldBlock) => true,
-            Err(std::fs::TryLockError::Error(_)) => true,
+            Err(TryLockError::WouldBlock) => true,
+            Err(TryLockError::Error(_)) => true,
         }
     }
 
@@ -91,7 +142,8 @@ impl FileLock {
         }
         let inherited = File::from(unsafe { OwnedFd::from_raw_fd(duplicated) });
         let inherited_meta =
-            crate::storage::private_file::validate_private_regular(&inherited).map_err(io_error)?;
+            crate::storage::private_file::validate_private_regular(&inherited, canonical_path)
+                .map_err(io_error)?;
         let canonical = crate::storage::private_file::open_private_lock(canonical_path, false)
             .map_err(io_error)?;
         let canonical_meta = canonical.metadata().map_err(io_error)?;
@@ -103,56 +155,73 @@ impl FileLock {
                 "Inherited interaction lease does not identify the canonical lock file",
             ));
         }
-        lock_file(inherited, deadline, purpose, canonical_path, false)
+        let (file, contention_count) = lock_file(
+            inherited,
+            deadline,
+            purpose,
+            canonical_path,
+            LockMode::Exclusive,
+        )?;
+        Ok(FileLock {
+            _file: file,
+            _turn: None,
+            #[cfg(unix)]
+            contention_count,
+        })
     }
 }
 
-/// Drops a contended lock without unlocking: shared file descriptions need drop,
-/// not unlock. On the adopt path, shared descriptions exist and must be left alone.
+/// Takes the lock, blocking in the kernel rather than polling. A poller that
+/// sleeps between tries loses to a process that releases and asks again at once;
+/// a blocked waiter is woken on release and takes its turn. Dropping the file
+/// closes it without unlocking: shared file descriptions need drop, not unlock,
+/// and on the adopt path shared descriptions exist and must be left alone.
 fn lock_file(
     file: File,
     deadline: Deadline,
     purpose: &str,
     path: &Path,
-    shared: bool,
-) -> Result<FileLock, AdapterError> {
-    let mut contention_count = 0_u64;
-    loop {
-        if deadline.is_expired() {
-            return Err(lock_timeout(deadline, purpose, path, contention_count));
-        }
-        let attempt = if shared {
-            file.try_lock_shared()
-        } else {
-            file.try_lock()
-        };
-        match attempt {
-            Ok(()) => {
-                if deadline.is_expired() {
-                    return Err(lock_timeout(deadline, purpose, path, contention_count));
-                }
-                return Ok(FileLock {
-                    _file: file,
-                    #[cfg(unix)]
-                    contention_count,
-                });
-            }
-            Err(std::fs::TryLockError::WouldBlock) => {
-                contention_count = contention_count.saturating_add(1);
-                let remaining = deadline.remaining();
-                if remaining.is_zero() {
-                    return Err(lock_timeout(deadline, purpose, path, contention_count));
-                }
-                crate::wait::deadline::sleep(remaining.min(Duration::from_millis(10)));
-            }
-            Err(std::fs::TryLockError::Error(error)) => {
-                return Err(AdapterError::new(
-                    ErrorCode::Internal,
-                    format!("Failed to acquire {purpose}: {error}"),
-                ));
-            }
-        }
+    mode: LockMode,
+) -> Result<(File, u64), AdapterError> {
+    if deadline.is_expired() {
+        return Err(lock_timeout(deadline, purpose, path, 0));
     }
+    let mut contention_count = 0_u64;
+    let file = loop {
+        let before_epoch = abandoned_waiter_epoch(path);
+        match mode.try_lock(&file) {
+            Ok(()) => break file,
+            Err(TryLockError::Error(error)) => {
+                return Err(acquire_failure(purpose, &error.to_string()));
+            }
+            Err(TryLockError::WouldBlock) => {
+                contention_count = 1;
+                if settle_abandoned_waiters(path, deadline, before_epoch) {
+                    if deadline.is_expired() {
+                        return Err(lock_timeout(deadline, purpose, path, contention_count));
+                    }
+                    continue;
+                }
+                break wait_for_lock(file, deadline, path, mode).map_err(
+                    |failure| match failure {
+                        LockWaitFailure::TimedOut => lock_timeout(deadline, purpose, path, 1),
+                        LockWaitFailure::Failed(message) => acquire_failure(purpose, &message),
+                    },
+                )?;
+            }
+        }
+    };
+    if deadline.is_expired() {
+        return Err(lock_timeout(deadline, purpose, path, contention_count));
+    }
+    Ok((file, contention_count))
+}
+
+fn acquire_failure(purpose: &str, message: &str) -> AdapterError {
+    AdapterError::new(
+        ErrorCode::Internal,
+        format!("Failed to acquire {purpose}: {message}"),
+    )
 }
 
 fn lock_timeout(
@@ -161,14 +230,40 @@ fn lock_timeout(
     path: &Path,
     contention_count: u64,
 ) -> AdapterError {
-    deadline.timeout_error().with_details(serde_json::json!({
-        "kind": "lock_timeout",
-        "purpose": purpose,
-        "path": path.file_name().map(|name| name.to_string_lossy().into_owned()),
-        "contention_count": contention_count,
+    lock_wait_timeout(
+        deadline,
+        purpose,
+        serde_json::json!({
+            "kind": "lock_timeout",
+            "purpose": purpose,
+            "path": path.file_name().map(|name| name.to_string_lossy().into_owned()),
+            "contention_count": contention_count,
+        }),
+    )
+}
+
+/// The `TIMEOUT` error for a lock that another agent-desktop command held for
+/// the whole wait. The disposition stays unknown: only a caller that takes the
+/// lock before any delivery can claim `not_delivered`.
+pub fn lock_wait_timeout(
+    deadline: Deadline,
+    purpose: &str,
+    details: serde_json::Value,
+) -> AdapterError {
+    AdapterError::timeout(format!(
+        "Another agent-desktop command held the {purpose} for the whole {}ms wait",
+        deadline.timeout_ms()
+    ))
+    .with_suggestion("Retry the command, or wait for the other agent-desktop command to finish")
+    .with_details(serde_json::json!({
+        "timeout_ms": deadline.timeout_ms(),
+        "elapsed_ms": deadline.elapsed().as_millis(),
     }))
+    .with_details(details)
 }
 
 fn io_error(error: std::io::Error) -> AdapterError {
-    AdapterError::new(ErrorCode::Internal, error.to_string())
+    AdapterError::from_io(&error)
+        .cloned()
+        .unwrap_or_else(|| AdapterError::new(ErrorCode::Internal, error.to_string()))
 }

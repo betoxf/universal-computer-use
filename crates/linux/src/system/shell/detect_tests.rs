@@ -1,8 +1,8 @@
-use agent_desktop_core::ErrorCode;
+use agent_desktop_core::{DeliverySemantics, ErrorCode};
 
 use super::requirements::check_owners;
 use super::{Fact, classify_daemon, classify_tree, daemon_fact_error};
-use crate::system::shell::call_failure::CallFailure;
+use crate::system::shell::kinds::CallFailure;
 
 #[test]
 fn daemon_requirement_uses_protocol_presence_instead_of_server_branding() {
@@ -13,12 +13,21 @@ fn daemon_requirement_uses_protocol_presence_instead_of_server_branding() {
     let (daemon, server) = classify_daemon(Err(CallFailure::NoService));
     let absent = daemon_fact_error(&daemon, server.as_deref()).expect_err("service absent");
     assert_eq!(absent.code, ErrorCode::PlatformNotSupported);
+    assert_eq!(absent.disposition, DeliverySemantics::not_delivered());
     assert_eq!(absent.details.unwrap()["daemon"], "absent");
 
     let (daemon, server) = classify_daemon(Err(CallFailure::Transport("bus stalled".into())));
     let unreadable = daemon_fact_error(&daemon, server.as_deref()).expect_err("failed read");
     assert_eq!(unreadable.code, ErrorCode::Timeout);
     assert_eq!(unreadable.details.unwrap()["retryable"], true);
+}
+
+#[test]
+fn another_servers_daemon_is_a_refusal_before_any_delivery() {
+    let unsupported = daemon_fact_error(&Fact::Absent("x".into()), Some("other"))
+        .expect_err("a foreign service is refused");
+    assert_eq!(unsupported.disposition, DeliverySemantics::not_delivered());
+    assert_eq!(unsupported.details.unwrap()["daemon"], "unsupported");
 }
 
 #[test]

@@ -59,6 +59,10 @@ name = "mcp_process"
 path = "tests/mcp_process.rs"
 
 [[test]]
+name = "mcp_policy_process"
+path = "tests/mcp_policy_process.rs"
+
+[[test]]
 name = "command_host_absent"
 path = "tests/command_host_absent.rs"
 

@@ -1,6 +1,6 @@
 import time
 
-from oracle import atspi_raw as raw, proc, x11
+from oracle import atspi_raw as raw, proc, wlroots, x11
 from oracle.gsettings import tool
 from runner.session import TierUnavailable
 
@@ -34,6 +34,9 @@ def close_overview(tier):
 
 
 def probe(tier, app):
+    if tier.name == "wayland-wlr":
+        wlroots.outputs(tier)
+        return
     if tier.name in ("x11-mutter", "wayland"):
         active = x11.overview_active(tier)
         if type(active) is not bool:

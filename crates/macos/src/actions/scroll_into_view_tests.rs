@@ -29,7 +29,7 @@ fn offscreen_direction_uses_global_viewport_edges() {
         Some(Direction::Down)
     ));
     assert!(matches!(
-        direction_for_visibility(rect(2030.0, 80.0, 73.0, 24.0), viewport),
+        direction_for_visibility(rect(2030.0, 60.0, 73.0, 24.0), viewport),
         Some(Direction::Up)
     ));
     assert!(direction_for_visibility(rect(1500.0, 100.0, 73.0, 24.0), viewport).is_none());
@@ -89,4 +89,41 @@ fn acknowledged_scroll_without_geometry_change_is_not_delivery() {
         Some(before),
         Some(rect(2622.0, 900.0, 177.0, 24.0))
     ));
+}
+
+#[test]
+fn row_wider_than_viewport_with_centre_inside_is_visible() {
+    let viewport = rect(100.0, 100.0, 400.0, 300.0);
+    assert!(direction_for_visibility(rect(-100.0, 150.0, 900.0, 20.0), viewport).is_none());
+    assert!(direction_for_visibility(rect(100.0, 90.0, 400.0, 30.0), viewport).is_none());
+    assert!(direction_for_visibility(rect(100.0, 385.0, 400.0, 30.0), viewport).is_none());
+}
+
+#[test]
+fn row_with_centre_outside_viewport_scrolls_toward_it() {
+    let viewport = rect(100.0, 100.0, 400.0, 300.0);
+    assert!(matches!(
+        direction_for_visibility(rect(100.0, 395.0, 400.0, 30.0), viewport),
+        Some(Direction::Down)
+    ));
+    assert!(matches!(
+        direction_for_visibility(rect(100.0, 80.0, 400.0, 30.0), viewport),
+        Some(Direction::Up)
+    ));
+    assert!(matches!(
+        direction_for_visibility(rect(480.0, 150.0, 100.0, 20.0), viewport),
+        Some(Direction::Right)
+    ));
+    assert!(matches!(
+        direction_for_visibility(rect(0.0, 150.0, 100.0, 20.0), viewport),
+        Some(Direction::Left)
+    ));
+}
+
+#[test]
+fn the_last_scroll_is_always_followed_by_a_visibility_check() {
+    let scrolls = (0..=super::imp::MAX_ANCESTOR_SCROLLS)
+        .filter(|attempt| super::imp::scroll_budget_left(*attempt))
+        .count();
+    assert_eq!(scrolls, super::imp::MAX_ANCESTOR_SCROLLS);
 }

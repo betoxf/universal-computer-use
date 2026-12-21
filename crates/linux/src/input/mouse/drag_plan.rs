@@ -48,6 +48,7 @@ pub(crate) fn plan_drag(params: &DragParams, deadline: Deadline) -> Result<Plan,
     Ok(Plan {
         steps,
         release_origin: Some(origin),
+        receiver: None,
     })
 }
 

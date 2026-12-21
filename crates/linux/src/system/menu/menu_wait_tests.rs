@@ -5,6 +5,7 @@ use std::time::Duration;
 use super::{MenuWorld, app_label, run};
 use crate::system::process::liveness::Liveness;
 use crate::system::process::process_facts::ProcessFacts;
+use crate::tree::test_support::helpers::deadline;
 use agent_desktop_core::{AdapterError, Deadline, DeliverySemantics, ErrorCode, ProcessIdentity};
 
 struct Fake {
@@ -20,7 +21,7 @@ struct Fake {
 impl Fake {
     fn new(reads: Vec<Result<bool, AdapterError>>) -> Self {
         Self {
-            process: ProcessIdentity::new(7u32, "boot:1"),
+            process: ProcessIdentity::new(7u32, "0123456789abcdef0123456789abcdef:1"),
             reads: RefCell::new(reads.into()),
             lives: RefCell::new(VecDeque::new()),
             read_count: Cell::new(0),
@@ -84,10 +85,6 @@ impl MenuWorld for Fake {
     }
 }
 
-fn deadline(ms: u64) -> Deadline {
-    Deadline::after(ms).expect("deadline")
-}
-
 #[test]
 fn a_read_that_flips_on_the_third_returns_on_the_third_at_the_fifty_millisecond_cadence() {
     let world = Fake::new(vec![Ok(false), Ok(false), Ok(true)]);
@@ -139,7 +136,10 @@ fn a_target_that_dies_between_the_read_and_the_return_is_stale_and_never_ok() {
     assert_eq!(error.code, ErrorCode::StaleRef);
     let details = error.details.expect("details");
     assert_eq!(details["pid"], 7);
-    assert_eq!(details["process_instance"], "boot:1");
+    assert_eq!(
+        details["process_instance"],
+        "0123456789abcdef0123456789abcdef:1"
+    );
     assert_eq!(error.disposition, DeliverySemantics::not_delivered());
 }
 
@@ -200,7 +200,7 @@ fn facts(comm: &str, exe: Option<&str>) -> ProcessFacts {
         executable: None,
         comm: comm.to_owned(),
         exe_basename: exe.map(str::to_owned),
-        instance: "boot:1".to_owned(),
+        instance: "0123456789abcdef0123456789abcdef:1".to_owned(),
     }
 }
 

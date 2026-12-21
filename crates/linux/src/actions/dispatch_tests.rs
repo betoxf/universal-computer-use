@@ -13,6 +13,7 @@ fn a_foreign_handle_is_invalid_args_before_any_arm_runs() {
     let foreign = NativeHandle::new(5u32);
     let error = execute_action(
         adapter.bus(),
+        crate::actions::call::test_caps(),
         &foreign,
         ActionRequest::headless(Action::Click),
         &lease,
@@ -226,4 +227,31 @@ fn typing_with_no_semantic_verb_reaches_the_physical_keys_and_toggle_and_set_val
 fn a_focus_has_no_verb_to_fall_back_from_because_it_calls_the_component() {
     use super::reaches_physical_without_verb;
     assert!(!reaches_physical_without_verb(&Action::SetFocus));
+}
+
+fn grabbed() -> Result<agent_desktop_core::ActionResult, agent_desktop_core::AdapterError> {
+    Ok(done("grab_focus"))
+}
+
+#[test]
+fn the_focus_fallback_policy_reaches_the_focus_grab() {
+    let mut sent = 0;
+    let result = super::grab_focus_if_allowed(InteractionPolicy::focus_fallback(), || {
+        sent += 1;
+        grabbed()
+    });
+    assert!(result.is_ok());
+    assert_eq!(sent, 1);
+}
+
+#[test]
+fn the_headless_policy_is_denied_and_sends_nothing() {
+    let mut sent = 0;
+    let error = super::grab_focus_if_allowed(InteractionPolicy::headless(), || {
+        sent += 1;
+        grabbed()
+    })
+    .expect_err("headless may not take the focus");
+    assert_eq!(error.code, ErrorCode::PolicyDenied);
+    assert_eq!(sent, 0);
 }

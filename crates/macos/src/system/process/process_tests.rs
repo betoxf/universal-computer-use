@@ -1,4 +1,6 @@
 use super::*;
+use agent_desktop_core::Deadline;
+use std::time::Instant;
 
 const PROCESS_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -56,7 +58,7 @@ fn injected_group_kill_failure_is_reported_without_blocking_wait() {
     configure_process_group(&mut command);
     let mut child = command.spawn().unwrap();
     let process_group = i32::try_from(child.id()).expect("child pid fits macOS pid_t");
-    let deadline = Instant::now() + Duration::from_millis(30);
+    let deadline = Deadline::after(30).unwrap();
     let failures = terminate_process_group_with(&mut child, process_group, deadline, |_, _| {
         Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
@@ -72,15 +74,34 @@ fn injected_group_kill_failure_is_reported_without_blocking_wait() {
     );
 }
 
+fn wait_for_unreaped_exit(pid: u32) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let flags = libc::WEXITED | libc::WNOWAIT | libc::WNOHANG;
+        let result = unsafe { libc::waitid(libc::P_PID, pid, &mut info, flags) };
+        let error = std::io::Error::last_os_error();
+        if result == 0 && u32::try_from(info.si_pid) == Ok(pid) {
+            return;
+        }
+        assert!(
+            result == 0 || error.kind() == std::io::ErrorKind::Interrupted,
+            "waitid failed: {error}"
+        );
+        assert!(Instant::now() < deadline, "fixture did not exit in time");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 #[test]
 fn zombie_only_group_does_not_turn_sigkill_eperm_into_cleanup_failure() {
     let mut command = Command::new("/usr/bin/true");
     configure_process_group(&mut command);
     let mut child = command.spawn().unwrap();
     let process_group = i32::try_from(child.id()).expect("child pid fits macOS pid_t");
-    std::thread::sleep(Duration::from_millis(25));
+    wait_for_unreaped_exit(child.id());
     let mut signals = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Deadline::after(5000).unwrap();
     let failures =
         terminate_process_group_with(&mut child, process_group, deadline, |group, signal| {
             signals.push(signal);

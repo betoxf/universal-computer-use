@@ -1,11 +1,11 @@
-use agent_desktop_core::AdapterError;
+use agent_desktop_core::{AdapterError, Deadline};
 use std::ffi::{CString, c_char};
 use std::fs::File;
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const STEPS_ENV: &str = "AGENT_DESKTOP_PERMISSION_GUIDE";
 const HOST_ENV: &str = "AGENT_DESKTOP_PERMISSION_GUIDE_HOST";
@@ -35,7 +35,7 @@ pub(crate) fn start() -> Result<&'static str, AdapterError> {
             );
         }
     };
-    let executable = std::env::current_exe().map_err(|error| {
+    let executable = guide_executable().map_err(|error| {
         AdapterError::internal("Could not locate the agent-desktop executable")
             .with_platform_detail(error.to_string())
     })?;
@@ -83,6 +83,16 @@ fn run_child(steps: &str) -> bool {
     unsafe { agent_desktop_permission_guide_run(steps, host.as_ptr(), granted) == 0 }
 }
 
+/// The real executable, never an npm symlink: TCC records a grant against
+/// the file it resolves to, so a symlink path in the list never matches.
+fn guide_executable() -> std::io::Result<PathBuf> {
+    resolve_executable(&std::env::current_exe()?)
+}
+
+fn resolve_executable(path: &Path) -> std::io::Result<PathBuf> {
+    std::fs::canonicalize(path)
+}
+
 /// Each poll runs in a fresh process, because a long-lived process keeps the
 /// Screen Recording answer it read at launch.
 extern "C" fn granted(step: u8) -> bool {
@@ -93,12 +103,14 @@ extern "C" fn granted(step: u8) -> bool {
     command
         .env_remove(STEPS_ENV)
         .env(PROBE_ENV, step.to_string());
-    crate::system::process::run_with_deadline(
-        &mut command,
-        "macOS permission guide probe",
-        Instant::now() + PROBE_TIMEOUT,
-    )
-    .is_ok_and(|output| output.status.success())
+    Deadline::from_duration(PROBE_TIMEOUT).is_ok_and(|deadline| {
+        crate::system::process::run_with_deadline(
+            &mut command,
+            "macOS permission guide probe",
+            deadline,
+        )
+        .is_ok_and(|output| output.status.success())
+    })
 }
 
 fn probe(step: &str) -> bool {
@@ -127,25 +139,59 @@ fn parse_steps(value: &str) -> Option<u8> {
         .filter(|steps| (1..=(ACCESSIBILITY | SCREEN_RECORDING)).contains(steps))
 }
 
-/// TCC charges a command-line tool to the app that launched its process
-/// tree, so the guide shows the nearest ancestor that runs from an app
-/// bundle. Terminal servers such as Rex Server are not registered with
-/// LaunchServices, so the bundle comes from the executable path.
+/// TCC charges a command-line tool to its responsible process, which stays the
+/// app that launched it even when a terminal multiplexer server detaches and is
+/// reparented to launchd. The ancestor walk is the fallback. Terminal servers
+/// such as Rex Server are not registered with LaunchServices, so the bundle
+/// comes from the executable path.
 fn host_app() -> Option<PathBuf> {
-    let mut pid = i32::try_from(std::process::id()).ok()?;
+    host_app_of(i32::try_from(std::process::id()).ok()?, responsible_pid)
+}
+
+fn host_app_of(pid: i32, responsible: impl Fn(i32) -> Option<i32>) -> Option<PathBuf> {
+    responsible(pid)
+        .and_then(app_of)
+        .or_else(|| ancestor_app(pid))
+}
+
+fn app_of(pid: i32) -> Option<PathBuf> {
+    crate::system::renderer_kind::executable_path(pid)
+        .as_deref()
+        .and_then(outermost_app)
+}
+
+/// The nearest ancestor that runs from an app bundle, used when the
+/// responsible process is unknown or runs outside an app bundle.
+fn ancestor_app(mut pid: i32) -> Option<PathBuf> {
     for _ in 0..MAX_ANCESTORS {
         if pid <= 1 {
             return None;
         }
-        let app = crate::system::renderer_kind::executable_path(pid)
-            .as_deref()
-            .and_then(outermost_app);
+        let app = app_of(pid);
         if app.is_some() {
             return app;
         }
         pid = parent_pid(pid)?;
     }
     None
+}
+
+/// Resolves the private libSystem symbol at runtime, so a macOS that drops it
+/// leaves the binary launching instead of failing to link.
+fn responsible_pid(pid: i32) -> Option<i32> {
+    let symbol = unsafe {
+        libc::dlsym(
+            libc::RTLD_DEFAULT,
+            c"responsibility_get_pid_responsible_for_pid".as_ptr(),
+        )
+    };
+    if symbol.is_null() {
+        return None;
+    }
+    let responsible: unsafe extern "C" fn(libc::pid_t) -> libc::pid_t =
+        unsafe { std::mem::transmute(symbol) };
+    let responsible = unsafe { responsible(pid) };
+    (responsible > 0).then_some(responsible)
 }
 
 /// A helper such as `Code Helper (Plugin).app` sits inside the app that TCC
@@ -228,103 +274,5 @@ unsafe extern "C" {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn guide_covers_only_missing_permissions() {
-        assert_eq!(missing_steps(true, true), 0);
-        assert_eq!(missing_steps(false, true), ACCESSIBILITY);
-        assert_eq!(missing_steps(true, false), SCREEN_RECORDING);
-        assert_eq!(
-            missing_steps(false, false),
-            ACCESSIBILITY | SCREEN_RECORDING
-        );
-        assert_eq!(parse_steps("3"), Some(3));
-        assert_eq!(parse_steps("0"), None);
-        assert_eq!(parse_steps("4"), None);
-    }
-
-    #[test]
-    fn the_guide_lock_stays_held_from_the_check_through_the_child() {
-        let path = std::env::temp_dir().join(format!("{LOCK_NAME}.{}.test", std::process::id()));
-        let lock = lock_file(&path).unwrap().unwrap();
-        let mut command = Command::new("/bin/sleep");
-        command.arg("30");
-        hand_over(&mut command, &lock);
-        let mut child = command.spawn().unwrap();
-        drop(lock);
-        assert!(lock_file(&path).unwrap().is_none());
-        child.kill().unwrap();
-        child.wait().unwrap();
-        assert!(lock_released_within(&path, Duration::from_secs(10)));
-        std::fs::remove_file(&path).unwrap();
-    }
-
-    fn lock_released_within(path: &Path, limit: Duration) -> bool {
-        let give_up = Instant::now() + limit;
-        loop {
-            if lock_file(path).unwrap().is_some() {
-                return true;
-            }
-            if Instant::now() >= give_up {
-                return false;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    }
-
-    #[test]
-    fn the_guide_offers_the_outermost_app_bundle_of_the_launching_process() {
-        let rex = Path::new(
-            "/Users/me/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex",
-        );
-        assert_eq!(
-            outermost_app(rex),
-            Some(PathBuf::from(
-                "/Users/me/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app"
-            ))
-        );
-        let code_helper = Path::new(
-            "/Applications/Visual Studio Code.app/Contents/Frameworks/Code Helper (Plugin).app/Contents/MacOS/Code Helper (Plugin)",
-        );
-        assert_eq!(
-            outermost_app(code_helper),
-            Some(PathBuf::from("/Applications/Visual Studio Code.app"))
-        );
-        assert_eq!(
-            outermost_app(Path::new(
-                "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal"
-            )),
-            Some(PathBuf::from("/System/Applications/Utilities/Terminal.app"))
-        );
-        assert_eq!(
-            outermost_app(Path::new("/usr/local/bin/agent-desktop")),
-            None
-        );
-    }
-
-    #[test]
-    fn the_host_walk_passes_through_a_process_of_another_user() {
-        let parent = parent_pid(i32::try_from(std::process::id()).unwrap());
-        assert_eq!(parent, Some(unsafe { libc::getppid() }));
-        let launchd_child = std::process::Command::new("/bin/ps")
-            .args(["-axo", "pid=,ppid=,uid="])
-            .output()
-            .unwrap();
-        let root_child = String::from_utf8(launchd_child.stdout)
-            .unwrap()
-            .lines()
-            .filter_map(|line| {
-                let fields: Vec<i32> = line
-                    .split_whitespace()
-                    .filter_map(|field| field.parse().ok())
-                    .collect();
-                (fields.len() == 3 && fields[0] > 1 && fields[1] == 1 && fields[2] == 0)
-                    .then_some(fields[0])
-            })
-            .next()
-            .unwrap();
-        assert_eq!(parent_pid(root_child), Some(1));
-    }
-}
+#[path = "permission_guide_tests.rs"]
+mod tests;

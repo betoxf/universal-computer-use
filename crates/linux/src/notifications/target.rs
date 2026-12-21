@@ -1,12 +1,19 @@
+use std::time::Duration;
+
 use agent_desktop_core::{
-    AdapterError, Deadline, DeliverySemantics, ErrorCode, NotificationIdentity,
+    AdapterError, Deadline, DeliverySemantics, ErrorCode, NotificationIdentity, NotificationInfo,
 };
 
-use super::extract::Entry;
-use super::list::{matches_app, read_listing};
-use super::verify::same_identity;
-use super::world::ShellWorld;
+use super::list::{Entry, matches_app, read_listing};
+use super::session::Shell;
 use crate::system::shell::light::{Light, same_object};
+use crate::tree::AtspiElement;
+
+const POLL_INTERVAL: Duration = Duration::from_millis(100);
+#[cfg(not(test))]
+pub(crate) const REMOVAL_SETTLE: Duration = Duration::from_millis(6_000);
+#[cfg(test)]
+pub(crate) const REMOVAL_SETTLE: Duration = Duration::from_millis(400);
 
 /// The entry a mutation aims at: its position, the app scope it was counted
 /// in, and the identity the caller expects there.
@@ -33,11 +40,11 @@ impl Located {
 /// never the identity: the app filter and the expected identity are checked
 /// against what the read found, and a mismatch means the list moved.
 pub(crate) fn locate(
-    world: &dyn ShellWorld,
+    shell: &Shell<'_>,
     wanted: Wanted<'_>,
     deadline: Deadline,
 ) -> Result<Located, AdapterError> {
-    let all = read_listing(world, deadline)?;
+    let all = read_listing(shell, deadline)?;
     let at = all
         .iter()
         .position(|entry| entry.info.index == wanted.index)
@@ -63,12 +70,12 @@ pub(crate) fn moved(index: usize) -> AdapterError {
 /// index is no longer the one the first read found: the same words on the
 /// same accessibility object.
 pub(crate) fn reconfirm(
-    world: &dyn ShellWorld,
+    shell: &Shell<'_>,
     wanted: Wanted<'_>,
     first: &Entry,
     deadline: Deadline,
 ) -> Result<Located, AdapterError> {
-    let again = locate(world, wanted, deadline)?;
+    let again = locate(shell, wanted, deadline)?;
     let entry = again.entry();
     if !same_identity(&first.info, &entry.info) || !same_object(&first.node, &entry.node) {
         return Err(moved(wanted.index));
@@ -91,6 +98,68 @@ pub(crate) fn require(
     index: usize,
 ) -> Result<Light, AdapterError> {
     control.cloned().ok_or_else(|| missing_control(what, index))
+}
+
+/// Whether the object still stands in a reading of the list.
+pub(crate) fn holds(list: &[Entry], node: &AtspiElement) -> bool {
+    list.iter().any(|entry| same_object(&entry.node, node))
+}
+
+fn same_identity(left: &NotificationInfo, right: &NotificationInfo) -> bool {
+    left.app_name == right.app_name && left.title == right.title && left.body == right.body
+}
+
+/// The entries of `before`, other than the target, that `after` no longer
+/// holds: notifications that left while only the target should have.
+pub(crate) fn bystanders<'a>(
+    before: &'a [Entry],
+    after: &[Entry],
+    target: &Entry,
+) -> Vec<&'a Entry> {
+    before
+        .iter()
+        .filter(|entry| !same_object(&entry.node, &target.node) && !holds(after, &entry.node))
+        .collect()
+}
+
+/// Re-reads the list until `done` holds or the settle window closes. The window
+/// bounds the wait for a change, not the first read: a slow daemon still answers.
+pub(crate) fn settle_read(
+    shell: &Shell<'_>,
+    deadline: Deadline,
+    window: Duration,
+    done: impl Fn(&[Entry]) -> bool,
+) -> Result<Vec<Entry>, AdapterError> {
+    let settle = deadline.capped(window);
+    let mut current = read_listing(shell, deadline).map_err(unconfirmed_read)?;
+    loop {
+        if done(&current) || settle.is_expired() {
+            return Ok(current);
+        }
+        std::thread::sleep(settle.remaining_slice(POLL_INTERVAL)?);
+        current = match read_listing(shell, settle) {
+            Ok(listing) => listing,
+            Err(error) if error.code == ErrorCode::Timeout => return Ok(current),
+            Err(error) => return Err(unconfirmed_read(error)),
+        };
+    }
+}
+
+/// A press went out and its effect did not show as required.
+pub(crate) fn pressed_without_effect(message: impl Into<String>, suggestion: &str) -> AdapterError {
+    AdapterError::new(ErrorCode::ActionFailed, message)
+        .with_suggestion(suggestion)
+        .with_disposition(DeliverySemantics::delivered_unverified())
+}
+
+/// The press went out, so a list that cannot be read afterwards leaves the
+/// delivery in doubt and never turns it into a bare failure of the read.
+pub(crate) fn unconfirmed_read(error: AdapterError) -> AdapterError {
+    pressed_without_effect(
+        "The click was delivered but the message list could not be read afterwards",
+        "Run list-notifications to see what the message list holds now",
+    )
+    .with_platform_detail(error.message)
 }
 
 #[cfg(test)]

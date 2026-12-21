@@ -10,6 +10,14 @@ fn click(count: u32, mods: &[Modifier]) -> Result<Plan, AdapterError> {
 }
 
 #[test]
+fn a_point_is_dispatched_at_the_pixel_it_lands_on() {
+    for (given, pixel) in [(99.4, 99), (99.5, 100), (1919.5, 1920), (-0.5, -1)] {
+        let at = Point { x: given, y: 0.25 };
+        assert_eq!(point_xy(&at).unwrap(), (pixel, 0), "{given}");
+    }
+}
+
+#[test]
 fn click_safety_and_refusals() {
     let plan = click(2, &[Modifier::Ctrl, Modifier::Shift]).unwrap();
     let key = |code, down| Step::Key { code, down };

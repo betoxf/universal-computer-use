@@ -10,6 +10,7 @@ description: Reference for batch, with the input format, limits, validation, sto
 
 ```bash
 agent-desktop batch JSON [--stop-on-error] [--timeout-ms MS]
+printf '%s' "$json" | agent-desktop batch - --stop-on-error
 agent-desktop batch '[{"command":"version"},{"command":"wait","args":{"ms":100}}]' --stop-on-error
 ```
 
@@ -18,11 +19,28 @@ agent-desktop batch '[{"command":"version"},{"command":"wait","args":{"ms":100}}
     <tr><th>Flag or argument</th><th>Default</th><th>Meaning</th></tr>
   </thead>
   <tbody>
-    <tr><td><code>JSON</code></td><td>required</td><td>A JSON array of entries.</td></tr>
+    <tr><td><code>JSON</code></td><td>required</td><td>A JSON array of entries, or <code>-</code> to read the array from stdin until end of input. Use stdin for values that should not appear in the process list, such as text for <code>set-value</code> or <code>type</code>. A leading UTF-8 byte order mark is skipped.</td></tr>
     <tr><td><code>--stop-on-error</code></td><td>off</td><td>Halt after the first entry that fails. Without it, later entries still run.</td></tr>
     <tr><td><code>--timeout-ms MS</code></td><td><code>60000</code></td><td>Wall-clock budget for the whole batch, at most 86400000. Each entry's own deadlines are capped by what remains.</td></tr>
   </tbody>
 </table>
+
+In Windows PowerShell 5.1 the double quotes inside the JSON argument are dropped, and `batch` fails with `INVALID_ARGS` ("key must be a string"). Escape each quote with a backslash. `batch` reads stdin only when `JSON` is `-`. A literal `-` inside the JSON is an ordinary string and is not read from stdin.
+
+```powershell
+$json = @'
+[{"command":"version"},{"command":"wait","args":{"ms":100}}]
+'@
+agent-desktop batch ($json -replace '"','\"') --stop-on-error
+```
+
+PowerShell 5.1 pipes to native commands as ASCII, which turns non-ASCII text into `?`. Set `$OutputEncoding` to UTF-8 before piping to `-`, and save a redirected `batch.json` as UTF-8; a leading byte order mark on stdin is skipped.
+
+```powershell
+$OutputEncoding = [System.Text.UTF8Encoding]::new()
+$json | agent-desktop batch - --stop-on-error
+cmd /c "agent-desktop batch - < batch.json"
+```
 
 ### Entry format
 
@@ -37,7 +55,7 @@ agent-desktop batch '[{"command":"version"},{"command":"wait","args":{"ms":100}}
   </tbody>
 </table>
 
-`args` keys are the CLI flag names with hyphens turned into underscores (`window_id`, `timeout_ms`). A positional argument is named after its placeholder in lowercase (`ref_id`, `text`, `combo`, `app`). Repeatable flags take arrays. `wait` uses flat keys: `ms`, `element`, `predicate`, `value`, `action`, `window`, `text`, `count`, `menu`, `menu_closed`, `notification`, `event`, `window_id`, `app`, `timeout`. `skills`, `session`, and `trace` take their subcommand as `action`, as in `{"command":"session","args":{"action":"list"}}`. Unknown keys anywhere are rejected.
+`args` keys are the CLI flag names with hyphens turned into underscores (`window_id`, `timeout_ms`). A positional argument is named after its placeholder in lowercase (`ref_id`, `text`, `combo`, `app`). Repeatable flags take arrays. `launch` is the exception for `--arg`: its values go in the array `args` inside the entry's `args`, as in `{"command":"launch","args":{"app":"<app>","args":["--flag"]}}`; `arg` is rejected. `wait` uses flat keys: `ms`, `element`, `predicate`, `value`, `action`, `window`, `text`, `count`, `menu`, `menu_closed`, `notification`, `event`, `window_id`, `app`, `timeout`. `skills`, `session`, and `trace` take their subcommand as `action`, as in `{"command":"session","args":{"action":"list"}}`. Unknown keys anywhere are rejected.
 
 `--headed` and the agent id apply to every entry. A global `--wait-for` does not; put a `wait` entry where you need one.
 
@@ -72,7 +90,7 @@ Entries run one at a time through the same dispatch as the CLI, so each entry's 
 
 ```json
 {
-  "version": "2.6",
+  "version": "2.7",
   "ok": true,
   "command": "batch",
   "data": {
@@ -81,8 +99,8 @@ Entries run one at a time through the same dispatch as the CLI, so each entry's 
     "limits": { "max_entries": 64, "max_input_bytes": 1048576, "max_output_bytes": 4194304 },
     "not_started_entries": 0,
     "results": [
-      { "command": "version", "data": { "os": "linux", "target": "x86_64", "version": "1.0.1" }, "execution": "completed", "index": 0, "ok": true, "version": "2.6" },
-      { "command": "wait", "data": { "waited_ms": 100 }, "execution": "completed", "index": 1, "ok": true, "version": "2.6" }
+      { "command": "version", "data": { "os": "linux", "target": "x86_64", "version": "1.0.1" }, "execution": "completed", "index": 0, "ok": true, "version": "2.7" },
+      { "command": "wait", "data": { "waited_ms": 100 }, "execution": "completed", "index": 1, "ok": true, "version": "2.7" }
     ],
     "semantics": {
       "atomic": false,

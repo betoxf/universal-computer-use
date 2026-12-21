@@ -1,7 +1,7 @@
 use agent_desktop_core::ErrorCode;
 
 use crate::system::shell::fake_tree::{BUS, FakeTree, gnome_shell};
-use crate::system::shell::window_gate::check;
+use crate::system::shell::hit::check;
 
 #[test]
 fn a_live_container_of_the_current_shell_passes() {

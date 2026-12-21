@@ -1,10 +1,10 @@
-use super::hit_guard::admits;
-use crate::system::x11::stacking::stacked_window::StackedWindow;
-use crate::system::x11::stacking::stacking_decode::frame_rectangle;
-use crate::system::x11::stacking::stacking_snapshot::StackingSnapshot;
-use crate::system::x11::window::desktop_placement::DesktopPlacement;
-use crate::system::x11::window::window_kind::WindowKind;
+use crate::system::x11::protocol::DesktopPlacement;
+use crate::system::x11::protocol::WindowKind;
+use crate::system::x11::stacking::decode::frame_rectangle;
+use crate::system::x11::stacking::types::StackingSnapshot;
+use crate::system::x11::stacking::types::{Layer, StackedWindow};
 use crate::tree::Extents;
+use crate::tree::placement::extents::admits;
 
 /// What the stacking order says about a point of the target's window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,9 +35,13 @@ fn on_screen_now(window: &StackedWindow, current: Option<u32>) -> Option<bool> {
 }
 
 /// Whether anything above the target in `snapshot` covers `point`, a point in
-/// root coordinates. Windows that are hidden, unmapped, on another desktop or
-/// of the desktop type are not above anything the user sees. A window whose
-/// desktop cannot be read and that contains the point is `Unknown`.
+/// root coordinates, read in the one order the display server picks input in:
+/// from the top down, the first window that proves it takes the point is the
+/// cover, and a window above it that might take the point but proves nothing
+/// leaves the receiver unknown. Windows that are hidden, unmapped, on another
+/// desktop or of the desktop type are not above anything the user sees. With
+/// no order read, a managed cover and an override-redirect window that both
+/// might hold the point cannot be told apart and the answer is unknown.
 pub(crate) fn occlusion(snapshot: &StackingSnapshot, target: u32, point: (i32, i32)) -> Occlusion {
     let Some(position) = snapshot.stack.iter().position(|window| window.id == target) else {
         return Occlusion::Unknown;
@@ -49,50 +53,121 @@ pub(crate) fn occlusion(snapshot: &StackingSnapshot, target: u32, point: (i32, i
     {
         return Occlusion::Unknown;
     }
-    let mut unreadable = false;
-    for window in snapshot.stack[position + 1..].iter().rev() {
-        if window.flags.hidden || !window.flags.mapped || window.kind == WindowKind::Desktop {
-            continue;
-        }
-        let frame = frame_rectangle(window.client, Some(window.extents));
-        if !admits(frame, point) {
-            continue;
-        }
-        match on_screen_now(window, snapshot.current_desktop) {
-            Some(true) => {
-                return Occlusion::CoveredBy {
-                    window: window.id,
-                    frame,
+    if snapshot.layers.is_empty() {
+        return unordered(snapshot, position, point);
+    }
+    let mut verdict = Occlusion::Clear;
+    for layer in snapshot.layers.iter().rev() {
+        let (receiver, doubt) = match layer {
+            Layer::Managed(id) => {
+                let Some(window) = snapshot.stack.iter().find(|window| window.id == *id) else {
+                    continue;
                 };
+                managed_layer(snapshot, window, point)
             }
-            Some(false) => {}
-            None => unreadable = true,
+            Layer::OverrideRedirect { id, bounds } => override_layer(snapshot, *id, *bounds, point),
+        };
+        match (receiver, doubt, verdict) {
+            (Some(cover), _, Occlusion::Clear) => return cover,
+            (Some(_), _, doubtful) => return doubtful,
+            (None, Some(doubt), Occlusion::Clear) => verdict = doubt,
+            _ => {}
         }
     }
-    if unreadable {
-        return Occlusion::Unknown;
+    verdict
+}
+
+fn managed_layer(
+    snapshot: &StackingSnapshot,
+    window: &StackedWindow,
+    point: (i32, i32),
+) -> (Option<Occlusion>, Option<Occlusion>) {
+    if window.flags.hidden || !window.flags.mapped || window.kind == WindowKind::Desktop {
+        return (None, None);
     }
-    if let Some((window, frame)) = snapshot
+    let frame = frame_rectangle(window.client, Some(window.extents));
+    if !admits(frame, point) {
+        return (None, None);
+    }
+    match on_screen_now(window, snapshot.current_desktop) {
+        Some(true) => (
+            Some(Occlusion::CoveredBy {
+                window: window.id,
+                frame,
+            }),
+            None,
+        ),
+        Some(false) => (None, None),
+        None => (None, Some(Occlusion::Unknown)),
+    }
+}
+
+fn override_layer(
+    snapshot: &StackingSnapshot,
+    id: u32,
+    bounds: Extents,
+    point: (i32, i32),
+) -> (Option<Occlusion>, Option<Occlusion>) {
+    if !admits(bounds, point) {
+        return (None, None);
+    }
+    match snapshot
         .override_redirect_receiving
         .iter()
-        .find(|(_, rect)| admits(*rect, point))
+        .find(|(window, rect)| *window == id && admits(*rect, point))
     {
-        return Occlusion::CoveredBy {
-            window: *window,
-            frame: *frame,
-        };
+        Some((window, frame)) => (
+            Some(Occlusion::CoveredBy {
+                window: *window,
+                frame: *frame,
+            }),
+            None,
+        ),
+        None => (None, Some(Occlusion::OverrideRedirectOver)),
     }
-    if snapshot
+}
+
+fn unordered(snapshot: &StackingSnapshot, position: usize, point: (i32, i32)) -> Occlusion {
+    let managed = snapshot.stack[position + 1..]
+        .iter()
+        .rev()
+        .map(|window| managed_layer(snapshot, window, point))
+        .fold(
+            (None, None),
+            |found: (Option<Occlusion>, Option<Occlusion>), next| {
+                (found.0.or(next.0), found.1.or(next.1))
+            },
+        );
+    let overlay_holds = snapshot
         .override_redirect_above
         .iter()
-        .any(|rect| admits(*rect, point))
-    {
-        Occlusion::OverrideRedirectOver
-    } else {
-        Occlusion::Clear
+        .any(|rect| admits(*rect, point));
+    match (managed, overlay_holds) {
+        ((Some(_), _), true) | ((None, Some(_)), true) => Occlusion::Unknown,
+        ((Some(cover), _), false) => cover,
+        ((None, Some(doubt)), false) => doubt,
+        ((None, None), true) => snapshot
+            .override_redirect_receiving
+            .iter()
+            .find(|(_, rect)| admits(*rect, point))
+            .map_or(Occlusion::OverrideRedirectOver, |(window, frame)| {
+                Occlusion::CoveredBy {
+                    window: *window,
+                    frame: *frame,
+                }
+            }),
+        ((None, None), false) => Occlusion::Clear,
     }
 }
 
 #[cfg(test)]
 #[path = "hit_occlusion_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "hit_occlusion_proof_tests.rs"]
+mod proof_tests;
+
+#[cfg(test)]
+#[path = "hit_occlusion_seam_tests.rs"]
+mod seam_tests;

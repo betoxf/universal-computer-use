@@ -26,6 +26,7 @@ use agent_desktop_core::{
 use clap::{CommandFactory, FromArgMatches};
 use cli::{Cli, Commands};
 use cli_args::skills::SkillsAction;
+use diagnostic::report_output_failure;
 use std::io::{BufWriter, Write};
 use std::process::ExitCode;
 
@@ -39,6 +40,10 @@ fn main() -> ExitCode {
 }
 
 fn run_command() -> ExitCode {
+    #[cfg(target_os = "windows")]
+    let _ = agent_desktop_core::install_private_file_ops(Box::new(
+        agent_desktop_windows::WindowsPrivateFile,
+    ));
     if let Some(result) = build_adapter().run_cursor_overlay_child() {
         return if result.is_ok() {
             ExitCode::SUCCESS
@@ -54,8 +59,6 @@ fn run_command() -> ExitCode {
     if let Some(exit_code) = agent_desktop_macos::permission_guide_from_env() {
         return ExitCode::from(exit_code);
     }
-    #[cfg(target_os = "macos")]
-    agent_desktop_macos::stop_legacy_command_hosts();
     run()
 }
 
@@ -75,11 +78,6 @@ fn run_permission_prompt_helper() -> Option<ExitCode> {
 }
 
 fn run() -> ExitCode {
-    #[cfg(target_os = "windows")]
-    let _ = agent_desktop_core::install_private_file_ops(Box::new(
-        agent_desktop_windows::WindowsPrivateFile,
-    ));
-
     let matches = match root_command().try_get_matches() {
         Ok(matches) => matches,
         Err(e) => return report_parse_failure(e),
@@ -105,6 +103,11 @@ fn run() -> ExitCode {
     };
 
     let cmd_name = cmd.name();
+    if let Commands::Sandbox(args) = &cmd
+        && let cli_args::sandbox::SandboxActionCli::Exec(exec) = &args.action
+    {
+        return dispatch::sandbox::run_exec(&cli, exec, cmd_name, &build_adapter());
+    }
     let stdin = cli_args::stdin::input(&mut cmd).is_some();
     if let Err(error) = cli_args::stdin::resolve_stdin_text(&mut cmd, std::io::stdin().lock()) {
         return finish(cmd_name, Err(error));
@@ -130,9 +133,17 @@ fn report_parse_failure(e: clap::Error) -> ExitCode {
             Err(write_err) => report_output_failure(write_err),
         };
     }
-    let summary = diagnostic::clap_error_summary(&e.to_string());
-    let error = AppError::invalid_input(diagnostic::bounded_text(&summary, 512));
+    let rendered = e.to_string();
+    let summary = diagnostic::clap_error_summary(&rendered);
     let command_name = diagnostic::clap_command_name(std::env::args().skip(1));
+    let message = diagnostic::bounded_text(&summary, 512);
+    let error = match diagnostic::clap_error_suggestion(&rendered, &command_name) {
+        Some(suggestion) => AppError::invalid_input_with_suggestion(
+            message,
+            diagnostic::bounded_text(&suggestion, 512),
+        ),
+        None => AppError::invalid_input(message),
+    };
     if let Err(write_err) = emit_response(&Response::err(
         &command_name,
         ErrorPayload::from_app_error(&error),
@@ -262,19 +273,18 @@ fn execute_with_adapter(
 
     let adapter = build_adapter();
     let adapter: &dyn agent_desktop_core::PlatformAdapter = &adapter;
-    let report = if command_policy::requires_permission_report(&cmd) {
-        match deadline
+    let command_policy::Admission { report, batch } = command_policy::admit(&cmd, |scope| {
+        let scope = command_policy::debug_scope(scope, debug.debug);
+        deadline
             .map_or_else(agent_desktop_core::Deadline::standard, Ok)
             .map_err(AppError::from)
-            .and_then(|deadline| adapter.permission_report(deadline).map_err(AppError::from))
-        {
-            Ok(report) => report,
-            Err(err) => return Err(pre_dispatch_error(err)),
-        }
-    } else {
-        agent_desktop_core::PermissionReport::default()
-    };
-    command_policy::preflight(&cmd, &report)?;
+            .and_then(|deadline| {
+                adapter
+                    .permission_report_for(scope, deadline)
+                    .map_err(AppError::from)
+            })
+            .map_err(pre_dispatch_error)
+    })?;
     command_policy::preflight_context(&cmd, context)?;
 
     if debug.debug && report.screen_recording_denied() {
@@ -298,7 +308,7 @@ fn execute_with_adapter(
     if let Some(deadline) = deadline.filter(|deadline| deadline.is_expired()) {
         return Err(pre_dispatch_error(deadline.timeout_error().into()));
     }
-    let mut result = dispatch::dispatch(cmd, adapter, &report, context);
+    let mut result = dispatch::dispatch_with_batch(cmd, batch, adapter, &report, context);
     if let Some(capture) = capture {
         capture.finish(&mut result, adapter, context);
     }
@@ -334,11 +344,6 @@ fn response(cmd_name: &str, result: Result<serde_json::Value, AppError>) -> Resp
         Ok(data) => Response::ok(cmd_name, data),
         Err(error) => Response::err(cmd_name, ErrorPayload::from_app_error(&error)),
     }
-}
-
-fn report_output_failure(write_err: std::io::Error) -> ExitCode {
-    eprintln!("agent-desktop: failed to write response to stdout: {write_err}");
-    ExitCode::FAILURE
 }
 
 fn emit_response(response: &impl serde::Serialize) -> std::io::Result<()> {

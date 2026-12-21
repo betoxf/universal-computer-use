@@ -64,3 +64,79 @@ fn get_value_does_not_resurrect_snapshot_text_when_live_value_is_absent() {
         "old text"
     );
 }
+
+struct RecordsBudget(std::sync::Mutex<Vec<u64>>);
+
+impl ObservationOps for RecordsBudget {
+    fn resolve_element_strict(
+        &self,
+        _entry: &RefEntry,
+        deadline: crate::Deadline,
+    ) -> Result<NativeHandle, AdapterError> {
+        self.0.lock().unwrap().push(deadline.timeout_ms());
+        Ok(NativeHandle::null())
+    }
+
+    fn get_live_value(
+        &self,
+        _handle: &NativeHandle,
+        deadline: crate::Deadline,
+    ) -> Result<Option<String>, AdapterError> {
+        self.0.lock().unwrap().push(deadline.timeout_ms());
+        Ok(None)
+    }
+
+    fn get_live_state(
+        &self,
+        _handle: &NativeHandle,
+        deadline: crate::Deadline,
+    ) -> Result<Option<crate::tree::element_state::ElementState>, AdapterError> {
+        self.0.lock().unwrap().push(deadline.timeout_ms());
+        Ok(None)
+    }
+    crate::adapter::saved_ref_scope!(nodes: &[("checkbox", Some("Target"), None)]);
+}
+
+impl ActionOps for RecordsBudget {}
+impl InputOps for RecordsBudget {}
+impl SystemOps for RecordsBudget {}
+
+#[test]
+fn get_and_is_spend_the_timeout_ms_they_are_given_and_the_standard_budget_otherwise() {
+    let _guard = HomeGuard::new();
+    let snapshot = save_entry(entry(vec![], None, vec![]));
+    for (given, spent) in [(Some(1_234), 1_234), (None, 5_000)] {
+        let adapter = RecordsBudget(Default::default());
+        get::execute(
+            GetArgs {
+                timeout_ms: given,
+                ref_id: format!("@{snapshot}:e1"),
+                property: GetProperty::Value,
+            },
+            &adapter,
+            &CommandContext::default(),
+        )
+        .unwrap();
+        let seen = adapter.0.lock().unwrap().clone();
+        assert!(!seen.is_empty(), "the adapter was never called");
+        assert!(
+            seen.iter().all(|ms| *ms == spent),
+            "get {given:?}: {seen:?}"
+        );
+
+        let adapter = RecordsBudget(Default::default());
+        execute(
+            IsArgs {
+                timeout_ms: given,
+                ref_id: format!("@{snapshot}:e1"),
+                property: IsProperty::Enabled,
+            },
+            &adapter,
+            &CommandContext::default(),
+        )
+        .unwrap();
+        let seen = adapter.0.lock().unwrap().clone();
+        assert!(!seen.is_empty(), "the adapter was never called");
+        assert!(seen.iter().all(|ms| *ms == spent), "is {given:?}: {seen:?}");
+    }
+}

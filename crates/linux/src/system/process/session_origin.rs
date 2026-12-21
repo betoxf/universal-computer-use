@@ -1,3 +1,4 @@
+use super::ownership::Ownership;
 use std::path::Path;
 
 use agent_desktop_core::{AdapterError, DeliverySemantics, ErrorCode};
@@ -13,7 +14,7 @@ const SERVICE_SUFFIX: &str = ".service";
 /// reaper once the starter exits.
 pub(crate) const LAUNCH_MARKER: &str = "AGENT_DESKTOP_LAUNCHED";
 
-fn unknown() -> AdapterError {
+pub(super) fn unknown() -> AdapterError {
     AdapterError::new(
         ErrorCode::ActionNotSupported,
         "The session process ownership could not be proven",
@@ -94,11 +95,30 @@ pub(super) fn on_display_owner_side(
     Ok(is_display_owner(pid)? || child_of_display_owner(pid, &is_display_owner)?)
 }
 
-/// Whether an application that answers on the accessibility bus is really
-/// part of the session: it owns a name on the session bus, runs as a user
-/// service unit, or is on the display owner's side. An application the
-/// caller launched, or one that has a window of its own, is never one. A
-/// fact that cannot be read refuses.
+/// What the evidence says about whose process this is. A launch of this tool
+/// or a window of the process proves it is the caller's. A user service, the
+/// display owner's side or a session bus name makes it the session's. With
+/// none of these nothing is proven, and the process is neither. A fact that
+/// cannot be read refuses.
+pub(super) fn classify(
+    launched: impl FnOnce() -> Result<bool, AdapterError>,
+    windowed: impl FnOnce() -> bool,
+    service: impl FnOnce() -> Result<bool, AdapterError>,
+    compositor_side: impl FnOnce() -> Result<bool, AdapterError>,
+    named: impl FnOnce() -> Result<bool, AdapterError>,
+) -> Result<Ownership, AdapterError> {
+    if launched()? || windowed() {
+        return Ok(Ownership::Proven);
+    }
+    if service()? || compositor_side()? || named()? {
+        return Ok(Ownership::Protected);
+    }
+    Ok(Ownership::Unproven)
+}
+
+/// Whether the process is part of the session: it owns a name on the session
+/// bus, runs as a user service unit, or is on the display owner's side. One
+/// the caller launched, or one with a window of its own, is never.
 pub(super) fn is_session_service(
     launched: impl FnOnce() -> Result<bool, AdapterError>,
     windowed: impl FnOnce() -> bool,
@@ -106,10 +126,7 @@ pub(super) fn is_session_service(
     compositor_side: impl FnOnce() -> Result<bool, AdapterError>,
     named: impl FnOnce() -> Result<bool, AdapterError>,
 ) -> Result<bool, AdapterError> {
-    if launched()? || windowed() {
-        return Ok(false);
-    }
-    Ok(service()? || compositor_side()? || named()?)
+    Ok(classify(launched, windowed, service, compositor_side, named)? == Ownership::Protected)
 }
 
 #[cfg(test)]

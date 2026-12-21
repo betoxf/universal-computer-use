@@ -3,8 +3,8 @@ use std::os::fd::IntoRawFd;
 use std::os::unix::fs::MetadataExt;
 
 use super::*;
+use crate::input::clipboard::formats::Target;
 use crate::input::clipboard::payload::frame;
-use crate::input::clipboard::target::Target;
 
 fn framed() -> Vec<u8> {
     frame(&Payload {
@@ -23,11 +23,8 @@ fn descriptor_holding(bytes: &[u8]) -> i32 {
 }
 
 fn tempfile_in_memory() -> File {
-    let path = std::env::temp_dir().join(format!(
-        "owner-payload-{}-{:?}",
-        std::process::id(),
-        std::thread::current().id()
-    ));
+    let workspace = crate::system::test_support::scratch_dir::ScratchDir::new("owner-payload");
+    let path = workspace.join("payload");
     let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)

@@ -3,7 +3,7 @@
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use super::{Deadline, ErrorCode, acquire_scoped_at};
+use super::{Deadline, ErrorCode, acquire_unix_interaction_lease_for as acquire_scoped_at};
 use crate::ProcessId;
 use crate::session::lease_scope::InteractionLeaseScope;
 

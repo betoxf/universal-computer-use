@@ -4,7 +4,7 @@ navTitle: App and window
 description: Reference for launch, close-app, list-apps, list-windows, focus-window, resize-window, move-window, minimize, maximize, and restore.
 ---
 
-These commands start and stop apps and manage their windows. `--app` takes the name that `list-apps` prints. A window id from `list-windows` is the exact selector when an app has several windows.
+These commands start and stop apps and manage their windows. `launch`, `close-app`, `minimize`, `maximize` and `restore` take the app as `APP` or `--app APP`; naming it both ways is an error. The name is the one `list-apps` prints. A window id from `list-windows` is the exact selector when an app has several windows.
 
 The window commands (`resize-window`, `move-window`, `minimize`, `maximize`, `restore`) pick their target the same way:
 
@@ -18,8 +18,10 @@ The window commands (`resize-window`, `move-window`, `minimize`, `maximize`, `re
 
 Starts an app, or attaches to a running instance, and returns once its process is running. A running process and a visible window are separate facts, so `window` appears in the result only when the app already has one.
 
+A launch without `--activate` runs under the front guard, headless or headed, on every platform whose adapter reads the front: macOS, Windows, and Linux on X11. The guard reads the focused window and the topmost window before the launch, watches while the launch runs and for 500 ms after, and treats a window as an intruder only when it is new and belongs to the launched program: any process that runs the launched executable (an application that forks and detaches opens its window from a new process, and a single-instance application forwards the launch to its running instance). A window the user opens or switches to is never touched. If the guard cannot read the front, the command fails with `POLICY_DENIED` (`details.kind: focus_unreadable`) before anything is sent; an adapter with no way to read the front, such as Wayland, runs it unguarded. If an intruder takes the focus or the top of the window order, the guard places it below the user's window where the platform can, activates the user's window again, and reads the front back. `focus_returned` is `true` when the read shows the user's front again. If it cannot be restored after 3 tries, `focus_returned` is `false` and `suggestion` names `focus-window`. A window the user switched to is never touched. The same guard runs on a headless `close-app`, `minimize`, `maximize`, `restore`, and on a headless click, toggle, select or key press that can open a window; there `details.focus_returned` carries the result.
+
 ```bash
-agent-desktop launch <APP> [--timeout MS] [--arg VALUE]... [--env KEY=VALUE]... [--cwd PATH] \
+agent-desktop launch <APP | --app APP> [--timeout MS] [--arg VALUE]... [--env KEY=VALUE]... [--cwd PATH] \
                            [--no-attach] [--activate] [--cdp [PORT]]
 ```
 
@@ -29,11 +31,11 @@ agent-desktop launch <APP> [--timeout MS] [--arg VALUE]... [--env KEY=VALUE]... 
   </thead>
   <tbody>
     <tr><td><code>APP</code></td><td>required</td><td>Application name, bundle ID, or path. The accepted forms depend on the platform.</td></tr>
-    <tr><td><code>--timeout MS</code></td><td><code>30000</code></td><td>Upper bound for the whole launch.</td></tr>
-    <tr><td><code>--arg VALUE</code></td><td>none</td><td>Command-line argument for the app. Repeatable, order preserved. Write <code>--arg=-x</code> for a value that starts with a hyphen.</td></tr>
-    <tr><td><code>--env KEY=VALUE</code></td><td>none</td><td>Environment variable for the launched process. Repeatable. A repeated key is <code>INVALID_ARGS</code>.</td></tr>
+    <tr><td><code>--timeout MS</code></td><td><code>30000</code></td><td>Upper bound for the whole launch. <code>0</code> uses the 5000 ms standard deadline instead of zero.</td></tr>
+    <tr><td><code>--arg VALUE</code></td><td>none</td><td>Command-line argument for the app. Repeatable, order preserved. Write <code>--arg=-x</code> for a value that starts with a hyphen. On a running app, Windows and Linux hand the argument to the instance through the program (<code>delivered_unverified</code>). On macOS an explicit path to an existing file (absolute, <code>./</code>, <code>~/</code>, or a <code>file://</code> URL) opens as a document, and any other argument refuses with <code>not_delivered</code>.</td></tr>
+    <tr><td><code>--env KEY=VALUE</code></td><td>none</td><td>Environment variable for the launched process. Repeatable. A repeated key is <code>INVALID_ARGS</code>. On a running app on macOS, it refuses with <code>not_delivered</code>, because only a new process receives it.</td></tr>
     <tr><td><code>--cwd PATH</code></td><td>none</td><td>Working directory for the launched process.</td></tr>
-    <tr><td><code>--no-attach</code></td><td>off</td><td>Start a fresh instance instead of attaching to a running one.</td></tr>
+    <tr><td><code>--no-attach</code></td><td>off</td><td>Require a fresh instance. When the app already runs, the launch returns <code>ACTION_FAILED</code> with <code>not_delivered</code> and the running pids, before anything is sent, on every platform.</td></tr>
     <tr><td><code>--activate</code></td><td>off</td><td>Bring the app forward so it presents a window, and wait for one up to <code>--timeout</code>. This takes the foreground.</td></tr>
     <tr><td><code>--cdp [PORT]</code></td><td>off</td><td>Launch with a loopback-only Chrome DevTools Protocol endpoint and verify that it answers. Omit <code>PORT</code>, or pass <code>0</code>, to pick a free port.</td></tr>
   </tbody>
@@ -45,13 +47,14 @@ agent-desktop launch gtk3-demo
 
 ```json
 {
-  "version": "2.6",
+  "version": "2.7",
   "ok": true,
   "command": "launch",
   "data": {
     "app": "gtk3-demo",
     "pid": 21766,
     "process_instance": "6d91df60:120710",
+    "disposition": { "delivery": "delivered_verified", "retry": "unsafe" },
     "window": {
       "accessible": true,
       "app_name": "gtk3-demo",
@@ -68,7 +71,7 @@ agent-desktop launch gtk3-demo
 }
 ```
 
-The result also carries `cdp` when `--cdp` was verified, `renderer: "chromium"` for a detected Chromium or Electron app, and sometimes a `suggestion`. A missing `window` is not a failure. With `--cdp`, `data.cdp` holds `http_endpoint`, `port`, `product`, and `websocket_url` for a CDP client such as agent-browser; [Chromium and Electron apps](/desktop/guides/chromium-and-electron) walks through the handoff.
+The result also carries `cdp` when `--cdp` was verified, `renderer: "chromium"` for a detected Chromium or Electron app, and sometimes a `suggestion`. A missing `window` is not a failure. `disposition` says what the launch proved: `not_delivered` when it attached to a running app and sent nothing — `--activate` was not passed, or its target was already active so no request was needed (`retry: "safe"`); `delivered_verified` when the adapter read back the process it started, or confirmed the attached app came forward after `--activate`; and `delivered_unverified` when it cannot prove either, including a spawned process that never reached the accessibility bus, a launcher that exited without a window after it handed its work to another process, and arguments handed to a running instance. With `--cdp`, `data.cdp` holds `http_endpoint`, `port`, `product`, and `websocket_url` for a CDP client such as agent-browser; [Chromium and Electron apps](/desktop/guides/chromium-and-electron) walks through the handoff.
 
 Errors specific to `launch`:
 
@@ -93,7 +96,7 @@ Platform limits: the accepted `APP` forms differ by OS. See [macOS](/desktop/pla
 Quits an app and all its windows, and succeeds only after the process is seen gone. No command closes a single window: click that window's Close button instead.
 
 ```bash
-agent-desktop close-app <APP> [--force]
+agent-desktop close-app <APP | --app APP> [--window-id ID] [--force]
 ```
 
 <table>
@@ -102,13 +105,14 @@ agent-desktop close-app <APP> [--force]
   </thead>
   <tbody>
     <tr><td><code>APP</code></td><td>required</td><td>Application name as <code>list-apps</code> prints it.</td></tr>
+    <tr><td><code>--window-id</code></td><td>none</td><td>Window ID from <code>list-windows</code>. With several running copies of <code>APP</code>, closes the copy that owns the window; without it the command returns <code>AMBIGUOUS_TARGET</code>.</td></tr>
     <tr><td><code>--force</code></td><td>off</td><td>Terminate the process instead of quitting gracefully.</td></tr>
   </tbody>
 </table>
 
 ```json
 {
-  "version": "2.6",
+  "version": "2.7",
   "ok": true,
   "command": "close-app",
   "data": {
@@ -135,6 +139,10 @@ agent-desktop close-app <APP> [--force]
 - `APP_NOT_FOUND` when no running app matches, `AMBIGUOUS_TARGET` when several instances share the name.
 - `INVALID_ARGS` for a protected system process, with or without `--force`.
 - A save prompt keeps the app open. Read it with `snapshot --surface sheet`, answer it, then close again.
+- On macOS a graceful close returns `ACTION_FAILED` with `details.cause: modal_pending` and names the prompt when an alert or sheet is open before the request (`not_delivered`, nothing sent) or when the request raises one (`delivered_unverified`). Answer the prompt, or use `--force`.
+- On Linux a headless graceful close runs. On a native Wayland client it returns `ACTION_NOT_SUPPORTED` (`details.cause: wayland_session`), because the compositor has no close request for another client's window. Where the focused window cannot be read, it fails with `POLICY_DENIED` (`details.kind: focus_unreadable`) before any close request is sent. Report it to the user, or use `--force` (it discards unsaved work). If the app answers with a save prompt, the command fails with `ACTION_FAILED` (`details.cause: dialog_pending`), the app stays open, and the focus goes back to the window that had it (`details.focus_returned: true`). With `--headed` the focus is left where the prompt put it. Answer the prompt, or use `--force` (it discards unsaved work).
+
+On macOS a headless graceful close sends the quit request, and a save prompt opens in the app's own window behind the window in front. On Windows the close is posted to the app's windows, and if a window of the app takes the foreground, as a save prompt can, the command gives the foreground back to the window that had it. Linux checks focus first, as described above.
 
 Platform limits: graceful close needs an X11 client on Linux, and the protected processes differ by OS. See [macOS](/desktop/platforms/macos), [Windows](/desktop/platforms/windows), and [Linux](/desktop/platforms/linux).
 
@@ -158,7 +166,7 @@ agent-desktop list-apps [--app NAME] [--timeout-ms MS]
 
 ```json
 {
-  "version": "2.6",
+  "version": "2.7",
   "ok": true,
   "command": "list-apps",
   "data": {
@@ -199,7 +207,7 @@ agent-desktop list-windows [--app NAME] [--timeout-ms MS]
 
 ```json
 {
-  "version": "2.6",
+  "version": "2.7",
   "ok": true,
   "command": "list-windows",
   "data": [
@@ -219,14 +227,16 @@ agent-desktop list-windows [--app NAME] [--timeout-ms MS]
 }
 ```
 
+On macOS, a window on another Space or in full screen is listed when the window server places it on a Space other than the active one, so it does not need the Space to be active. A window that no Space holds is a hidden helper and is not listed.
+
 `accessible: false` means semantic commands cannot reach that window; it still accepts screenshots and coordinate input. Errors: `APP_NOT_FOUND` for an unknown `--app`, `APP_UNRESPONSIVE` for a stopped app, and `TIMEOUT` when a busy app left every window unanswered. A timeout is not an empty list.
 
 ## focus-window
 
-Brings a window to the front and succeeds only when the OS reports that window as focused on two consecutive reads.
+Brings a window to the front and succeeds only when the OS reports that window as focused on two consecutive reads. A window that is already focused gets no request, and the command reports `not_delivered`. It needs `--headed`, because raising a window takes focus; without it the command returns `POLICY_DENIED` and sends nothing.
 
 ```bash
-agent-desktop focus-window [--window-id ID] [--app NAME] [--title TEXT]
+agent-desktop --headed focus-window [--window-id ID] [--app NAME] [--title TEXT]
 ```
 
 <table>
@@ -240,14 +250,15 @@ agent-desktop focus-window [--window-id ID] [--app NAME] [--title TEXT]
   </tbody>
 </table>
 
-Pass at least one flag; with none the command fails with `INVALID_ARGS`. `data.focused` is the window that holds focus afterward, with the same fields as a `list-windows` entry. When a modal dialog holds the focus, `focused` is the dialog, so read `focused.title` before you act.
+Pass at least one flag; with none the command fails with `INVALID_ARGS`. `data.focused` is the window that holds focus afterward, with the same fields as a `list-windows` entry. When a modal dialog holds the focus, `focused` is the dialog, so read `focused.title` before you act. `data.disposition` is `delivered_verified`, because the command returns only after the OS reports that window focused on two consecutive reads.
 
 ```json
 {
-  "version": "2.6",
+  "version": "2.7",
   "ok": true,
   "command": "focus-window",
   "data": {
+    "disposition": { "delivery": "delivered_verified", "retry": "unsafe" },
     "focused": {
       "app_name": "gedit",
       "id": "w-1.10-org-a11y-atspi-accessible-162",
@@ -258,7 +269,7 @@ Pass at least one flag; with none the command fails with `INVALID_ARGS`. `data.f
 }
 ```
 
-The example above is trimmed to four fields. Errors: `WINDOW_NOT_FOUND` when nothing matches, `AMBIGUOUS_TARGET` when several windows still match, and `ACTION_FAILED` when the OS never reports the window focused. The command takes the foreground but does not need `--headed`.
+The example above is trimmed to four fields. Errors: `WINDOW_NOT_FOUND` when nothing matches, `AMBIGUOUS_TARGET` when several windows still match, and `ACTION_FAILED` when the OS never reports the window focused.
 
 Platform limits: Linux needs X11. See [Linux](/desktop/platforms/linux) and [Windows](/desktop/platforms/windows).
 
@@ -267,7 +278,7 @@ Platform limits: Linux needs X11. See [Linux](/desktop/platforms/linux) and [Win
 Sets a window's width and height.
 
 ```bash
-agent-desktop resize-window --width PX --height PX [--app NAME] [--window-id ID]
+agent-desktop resize-window --width WIDTH --height HEIGHT [--app NAME] [--window-id ID]
 ```
 
 <table>
@@ -275,7 +286,7 @@ agent-desktop resize-window --width PX --height PX [--app NAME] [--window-id ID]
     <tr><th>Flag</th><th>Default</th><th>Meaning</th></tr>
   </thead>
   <tbody>
-    <tr><td><code>--width PX</code>, <code>--height PX</code></td><td>required</td><td>New window size.</td></tr>
+    <tr><td><code>--width WIDTH</code>, <code>--height HEIGHT</code></td><td>required</td><td>New window size, in points on macOS and pixels on Windows and Linux.</td></tr>
     <tr><td><code>--app NAME</code></td><td>focused app</td><td>Application name.</td></tr>
     <tr><td><code>--window-id ID</code></td><td>none</td><td>Window id from <code>list-windows</code>.</td></tr>
   </tbody>
@@ -287,7 +298,7 @@ agent-desktop resize-window --app gedit --width 800 --height 600
 
 ```json
 {
-  "version": "2.6",
+  "version": "2.7",
   "ok": true,
   "command": "resize-window",
   "data": {
@@ -315,7 +326,7 @@ agent-desktop resize-window --app gedit --width 800 --height 600
 }
 ```
 
-`delivered_verified` means the adapter read the size back within `details.tolerance`. `details.observed` is a Linux addition. Errors: `INVALID_ARGS` for a non-finite or out-of-range size, `STALE_REF` when the window identity changed before the write, and `ACTION_FAILED` when the window manager clamped or ignored the request. After a failed write, read the bounds before you retry.
+`delivered_verified` means the adapter read the size back within `details.tolerance`. `details.units` names the unit the platform accepts and reports: `points` on macOS, `px` on Windows, and `pixels` on Linux. `details.observed` is a Linux addition. Errors: `INVALID_ARGS` for a non-finite or out-of-range size, `STALE_REF` when the window identity changed before the write, and `ACTION_FAILED` when the window manager clamped or ignored the request. After a failed write, read the bounds before you retry.
 
 Platform limits: the tolerance differs by OS, and on Linux window control uses an X11 client, so Wayland-native windows are refused. See [Linux](/desktop/platforms/linux).
 
@@ -340,12 +351,14 @@ agent-desktop move-window --x=X --y=Y [--app NAME] [--window-id ID]
 
 The result has the same shape as [`resize-window`](#resize-window), with step label `window_move`, request fields `x` and `y`, and `details.verification_scope: "window_position"`. Errors and platform limits are the same as `resize-window`.
 
+On macOS, a window cannot pass the edge of its display or the menu bar. When the system stops the window short of the requested position and it stays there, the move returns `delivered_unverified` with `details.position_held: true` and the position it reached in `details.observed_position`. A window already at that edge, asked to go past it, reports the position it never left the same way. `resize-window` reports a held size the same way, with `details.size_held` and `details.observed_size`, including a window already at its size limit. The hold is reported once a live reading stays put, so a request the system refuses at the window's current geometry returns this report instead of `TIMEOUT`.
+
 ## minimize
 
 Minimizes a window.
 
 ```bash
-agent-desktop minimize [--app NAME] [--window-id ID]
+agent-desktop minimize [APP | --app APP] [--window-id ID]
 ```
 
 <table>
@@ -360,7 +373,7 @@ agent-desktop minimize [--app NAME] [--window-id ID]
 
 ```json
 {
-  "version": "2.6",
+  "version": "2.7",
   "ok": true,
   "command": "minimize",
   "data": {
@@ -378,29 +391,29 @@ agent-desktop minimize [--app NAME] [--window-id ID]
 }
 ```
 
-A minimized window reports its elements as offscreen, so ref actions on it fail until you [`restore`](#restore) it. A window manager can ignore a minimize sent within about 250 ms of a restore, so read the window state before you retry. Platform limits are the same as `resize-window`.
+Headless `minimize` of the window that has the focus fails with `POLICY_DENIED`, because the system moves the focus when that window minimizes. Pass `--headed` to allow it. A minimized window reports its elements as offscreen, so ref actions on it fail until you [`restore`](#restore) it. A window manager can ignore a minimize sent within about 250 ms of a restore, so read the window state before you retry. Platform limits are the same as `resize-window`.
 
 ## maximize
 
-Maximizes a window, or zooms it on macOS. Flags are the same as [`minimize`](#minimize). The step label is `window_maximize`, and a verified report names `details.verification_scope: "window_maximized_state"`.
+Maximizes a window. On macOS it moves and resizes the window to the display work area and records the frame it replaced in the state root. Flags are the same as [`minimize`](#minimize). The step label is `window_maximize`, and a verified report names `details.verification_scope: "window_maximized_state"`.
 
 ```bash
-agent-desktop maximize [--app NAME] [--window-id ID]
+agent-desktop maximize [APP | --app APP] [--window-id ID]
 ```
 
 ## restore
 
-Restores a minimized or maximized window. Flags are the same as [`minimize`](#minimize).
+Restores a minimized or maximized window. Flags are the same as [`minimize`](#minimize). Un-minimizing a window raises it, and no platform has a quiet way to do it: applications such as the Windows Management Console activate themselves while they come back. Headless `restore` of a minimized window therefore fails with `POLICY_DENIED` and nothing is sent on macOS, Windows and Linux; pass `--headed`. Restoring a maximized window stays headless.
 
 ```bash
-agent-desktop restore [--app NAME] [--window-id ID]
+agent-desktop restore [APP | --app APP] [--window-id ID]
 ```
 
-`restore` has no single read-back across its cases, so a successful report is `delivered_unverified`:
+On Linux, `restore` has no single read-back across its cases, so a successful report is `delivered_unverified`:
 
 ```json
 {
-  "version": "2.6",
+  "version": "2.7",
   "ok": true,
   "command": "restore",
   "data": {
@@ -416,5 +429,7 @@ agent-desktop restore [--app NAME] [--window-id ID]
   }
 }
 ```
+
+On macOS, `restore` un-minimizes a minimized window and verifies the minimized state. For a window that `maximize` moved, it sets the recorded frame back and verifies the size (`details.verification_scope: "window_size"`). This also undoes a maximize or a restore that only half landed, such as a move on a window that cannot be resized. A window that someone moved or resized since is already normal: the report is `not_delivered` and nothing is written. A window that fills its display with no recorded frame fails with `ACTION_FAILED` (`details.cause: "no_recorded_frame"`); set its frame with `resize-window` and `move-window`.
 
 Check the window with `list-windows` afterward. Platform limits are the same as `resize-window`.

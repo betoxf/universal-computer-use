@@ -2,7 +2,14 @@ use crate::tree::renderer_probe;
 use agent_desktop_core::{AdapterError, Deadline, DeliverySemantics, ErrorCode, ProcessIdentity};
 use std::time::Duration;
 
-const ENHANCED_ACTIVATION_DELAY: Duration = Duration::from_secs(2);
+#[path = "renderer_readiness.rs"]
+mod renderer_readiness;
+
+#[path = "renderer_web_surface.rs"]
+mod renderer_web_surface;
+
+const ENHANCED_SETTLE_CAP: Duration = Duration::from_secs(2);
+const ENHANCED_MIN_BUDGET: Duration = Duration::from_millis(50);
 
 pub(crate) fn activate(process: ProcessIdentity, deadline: Deadline) -> Result<(), AdapterError> {
     let identity =
@@ -10,7 +17,7 @@ pub(crate) fn activate(process: ProcessIdentity, deadline: Deadline) -> Result<(
     let application = crate::tree::element_for_pid(identity.pid());
     let attribute = renderer_probe::activation_attribute(
         &application,
-        instant(deadline).map_err(not_delivered)?,
+        deadline.capped(std::time::Duration::from_millis(250)),
     )
     .map_err(not_delivered)?
     .ok_or_else(|| {
@@ -21,7 +28,7 @@ pub(crate) fn activate(process: ProcessIdentity, deadline: Deadline) -> Result<(
     let current = crate::tree::surface_read::boolean(
         &application,
         attribute,
-        instant(deadline).map_err(not_delivered)?,
+        deadline.capped(std::time::Duration::from_millis(250)),
     )
     .map_err(not_delivered)?;
     if current == Some(true) {
@@ -37,12 +44,7 @@ fn enable_attribute(
 ) -> Result<(), AdapterError> {
     use core_foundation::{base::TCFType, boolean::CFBoolean, string::CFString};
 
-    let settle_delay = if attribute_name == renderer_probe::ENHANCED {
-        ENHANCED_ACTIVATION_DELAY
-    } else {
-        Duration::ZERO
-    };
-    if deadline.remaining() <= settle_delay {
+    if deadline.remaining() <= minimum_budget(attribute_name) {
         return Err(not_delivered(deadline.timeout_error()));
     }
     let attribute = CFString::new(attribute_name);
@@ -55,7 +57,7 @@ fn enable_attribute(
     let readback = crate::tree::surface_read::boolean(
         application,
         attribute_name,
-        instant(deadline).map_err(uncertain)?,
+        deadline.capped(std::time::Duration::from_millis(250)),
     )
     .map_err(uncertain)?;
     let delivered = activation_delivered(application, attribute_name, error, readback)?;
@@ -66,13 +68,26 @@ fn enable_attribute(
         )
         .with_disposition(DeliverySemantics::not_delivered()));
     }
-    std::thread::sleep(deadline.remaining().min(settle_delay));
+    if attribute_name == renderer_probe::ENHANCED {
+        renderer_readiness::wait_for_enhanced_readiness(application, deadline);
+    }
     if deadline.is_expired() {
         return Err(deadline
             .timeout_error()
             .with_disposition(DeliverySemantics::delivered_unverified()));
     }
     Ok(())
+}
+
+/// The budget a write must have left before it is attempted. Only the enhanced
+/// attribute settles afterwards, so only it reserves a minimum; every other
+/// attribute needs only an unexpired deadline.
+fn minimum_budget(attribute_name: &str) -> Duration {
+    if attribute_name == renderer_probe::ENHANCED {
+        ENHANCED_MIN_BUDGET
+    } else {
+        Duration::ZERO
+    }
 }
 
 fn activation_delivered(
@@ -102,12 +117,6 @@ fn activation_delivered(
 
 fn uncertain(error: AdapterError) -> AdapterError {
     error.with_disposition(DeliverySemantics::uncertain())
-}
-
-fn instant(deadline: Deadline) -> Result<std::time::Instant, AdapterError> {
-    std::time::Instant::now()
-        .checked_add(deadline.remaining_slice(std::time::Duration::from_millis(250))?)
-        .ok_or_else(|| AdapterError::new(ErrorCode::InvalidArgs, "Deadline is out of range"))
 }
 
 fn not_delivered(error: AdapterError) -> AdapterError {
@@ -144,10 +153,37 @@ mod tests {
     #[test]
     fn enhanced_activation_with_insufficient_budget_never_touches_native_handle() {
         let application = crate::tree::AXElement(std::ptr::null_mut());
-        let deadline = Deadline::after(1_000).unwrap();
+        let deadline = Deadline::after(20).unwrap();
         let error = enable_attribute(&application, renderer_probe::ENHANCED, deadline).unwrap_err();
         assert_eq!(error.code, ErrorCode::Timeout);
         assert_eq!(error.disposition, DeliverySemantics::not_delivered());
+    }
+
+    #[test]
+    fn manual_activation_with_expired_deadline_never_touches_native_handle() {
+        let application = crate::tree::AXElement(std::ptr::null_mut());
+        let deadline = Deadline::after(0).unwrap();
+        let error = enable_attribute(&application, renderer_probe::MANUAL, deadline).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Timeout);
+        assert_eq!(error.disposition, DeliverySemantics::not_delivered());
+    }
+
+    #[test]
+    fn only_enhanced_activation_reserves_a_minimum_budget() {
+        assert_eq!(
+            minimum_budget(renderer_probe::ENHANCED),
+            ENHANCED_MIN_BUDGET
+        );
+        assert_eq!(minimum_budget(renderer_probe::MANUAL), Duration::ZERO);
+        let twenty_ms = Duration::from_millis(20);
+        assert!(
+            twenty_ms > minimum_budget(renderer_probe::MANUAL),
+            "a manual write needs time left, not the enhanced minimum"
+        );
+        assert!(
+            twenty_ms <= minimum_budget(renderer_probe::ENHANCED),
+            "an enhanced write needs the budget its settle follows it with"
+        );
     }
 
     #[test]

@@ -30,7 +30,8 @@ pub(crate) fn outside_scroll_viewports(
 ) -> Result<bool, agent_desktop_core::AdapterError> {
     use crate::tree::automation::uia_error;
     use crate::tree::properties::read_one;
-    use crate::tree::walk::walker_source::{parent_step, viewport_bounds};
+    use crate::tree::walk::viewport_bounds::viewport_bounds;
+    use crate::tree::walk::walker_source::parent_step;
     let Some(mut visible) = read_one(element, TreeProperty::BoundingRectangle)
         .bounds()
         .known()
@@ -85,7 +86,3 @@ pub(crate) fn stamp_minimized_offscreen(properties: &mut ElementProperties) {
         PropertyOutcome::Known(PropertyValue::Flag(true)),
     );
 }
-
-#[cfg(test)]
-#[path = "minimized_tests.rs"]
-mod tests;

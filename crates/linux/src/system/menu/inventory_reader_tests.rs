@@ -26,25 +26,6 @@ fn a_cut_short_read_that_shows_other_content_hides_no_menu() {
 }
 
 #[test]
-fn a_structural_inventory_reads_every_walk_structurally_and_keeps_the_pruning() {
-    use super::{BULK_CHILDREN, ScanKind, scan_kind};
-    assert_eq!(
-        scan_kind(true, false),
-        ScanKind::Structural {
-            bulk_children: None
-        }
-    );
-    assert_eq!(
-        scan_kind(true, true),
-        ScanKind::Structural {
-            bulk_children: Some(BULK_CHILDREN)
-        }
-    );
-    assert_eq!(scan_kind(false, true), ScanKind::Pruned);
-    assert_eq!(scan_kind(false, false), ScanKind::Ordinary);
-}
-
-#[test]
 fn measured_top_level_menu_shapes_remain_inventory_candidates() {
     use super::is_popup_candidate;
     assert!(is_popup_candidate(&gtk3_context_window()));

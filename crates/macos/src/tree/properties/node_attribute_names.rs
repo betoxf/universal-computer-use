@@ -81,7 +81,7 @@ mod imp {
     pub(crate) fn copy_node_attribute_values(
         element: &crate::tree::AXElement,
         mask: u32,
-        deadline: std::time::Instant,
+        deadline: agent_desktop_core::Deadline,
     ) -> (i32, CFTypeRef) {
         ATTRIBUTE_NAMES.with(|names| {
             names.with_array(mask, |array| {
@@ -139,27 +139,94 @@ mod imp {
         attribute_mask(requirements) & !attribute_bit(VALUE)
     }
 
+    /// How a caller treats roles known to carry no `AXValue`. Bulk traversal
+    /// skips them to save a round trip per node; a single-element read keeps
+    /// reading, because a custom control can publish a value under any role.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(crate) enum ValueReadMode {
+        RoleFiltered,
+        Explicit,
+    }
+
+    /// Whether `AXValue` may be read. The secure-field and incomplete
+    /// role/subrole guards apply in every mode, so a value is never read from a
+    /// secure field or before the role and subrole are known.
     pub(crate) fn should_read_value(
         requirements: EvidenceRequirements,
         role: Option<&str>,
         subrole: Option<&str>,
         role_complete: bool,
         subrole_complete: bool,
+        mode: ValueReadMode,
     ) -> bool {
-        if !role_complete || !subrole_complete || role.is_none() {
+        if !role_complete || !subrole_complete {
             return false;
         }
-        let secure = role == Some("AXSecureTextField") || subrole == Some("AXSecureTextField");
-        if secure {
+        let Some(role) = role else {
+            return false;
+        };
+        if role == "AXSecureTextField" || subrole == Some("AXSecureTextField") {
             return false;
         }
-        requirements.value
-            || (requirements.name && role == Some("AXStaticText"))
-            || (requirements.states
-                && role.is_some_and(|role| {
-                    let canonical = crate::tree::roles::ax_role_and_subrole_to_str(role, subrole);
-                    crate::tree::roles::is_toggleable_role(canonical) || canonical == "button"
-                }))
+        let wanted = requirements.value
+            || (requirements.name && role == "AXStaticText")
+            || (requirements.states && wants_state_value(role, subrole));
+        if !wanted {
+            return false;
+        }
+        match mode {
+            ValueReadMode::Explicit => true,
+            ValueReadMode::RoleFiltered => !is_non_value_role(
+                crate::tree::roles::ax_role_and_subrole_to_str(role, subrole),
+            ),
+        }
+    }
+
+    /// Pure structural container, chrome, and landmark roles that never carry a
+    /// scalar `AXValue`, so reading one is a wasted round trip. Generic groups,
+    /// rows, cells, and treeitems are intentionally kept because SwiftUI,
+    /// WebKit, and spreadsheet tables can surface values on them. Only a
+    /// role-filtered read skips these; an explicit read still asks.
+    fn is_non_value_role(canonical: &str) -> bool {
+        matches!(
+            canonical,
+            "application"
+                | "window"
+                | "scrollarea"
+                | "toolbar"
+                | "menu"
+                | "sheet"
+                | "drawer"
+                | "popover"
+                | "webarea"
+                | "image"
+                | "link"
+                | "list"
+                | "table"
+                | "outline"
+                | "column"
+                | "tablist"
+                | "radiogroup"
+                | "ruler"
+                | "matte"
+                | "layoutitem"
+                | "banner"
+                | "complementary"
+                | "contentinfo"
+                | "form"
+                | "main"
+                | "navigation"
+                | "search"
+                | "region"
+                | "article"
+                | "tabpanel"
+                | "separator"
+        )
+    }
+
+    fn wants_state_value(role: &str, subrole: Option<&str>) -> bool {
+        let canonical = crate::tree::roles::ax_role_and_subrole_to_str(role, subrole);
+        crate::tree::roles::is_toggleable_role(canonical) || canonical == "button"
     }
 
     pub(crate) fn requested_indices(mask: u32) -> impl Iterator<Item = usize> {
@@ -173,111 +240,10 @@ pub(crate) use imp::NODE_ATTRIBUTE_COUNT;
 #[cfg(test)]
 pub(crate) use imp::attribute_mask;
 pub(crate) use imp::{
-    copy_node_attribute_values, requested_indices, safe_attribute_mask, should_read_value,
+    ValueReadMode, copy_node_attribute_values, requested_indices, safe_attribute_mask,
+    should_read_value,
 };
 
 #[cfg(all(test, target_os = "macos"))]
-mod tests {
-    use super::*;
-    use crate::tree::properties::node_attribute_status::{
-        AX_DOM_IDENTIFIER, AX_IDENTIFIER, DESCRIPTION, LABEL, PLACEHOLDER, POSITION, ROLE, SIZE,
-        SUBROLE, TITLE, TITLE_ELEMENT, VALUE,
-    };
-    use agent_desktop_core::EvidenceRequirements;
-
-    #[test]
-    fn role_plan_requests_role_and_subrole_instead_of_every_attribute() {
-        let requirements = EvidenceRequirements {
-            role: true,
-            ..EvidenceRequirements::default()
-        };
-
-        assert_eq!(attribute_mask(requirements).count_ones(), 2);
-        assert_eq!(
-            attribute_mask(EvidenceRequirements::snapshot()).count_ones(),
-            NODE_ATTRIBUTE_COUNT as u32
-        );
-    }
-
-    #[test]
-    fn name_plan_avoids_actions_bounds_states_and_identifiers() {
-        let requirements = EvidenceRequirements {
-            role: true,
-            name: true,
-            ..EvidenceRequirements::default()
-        };
-        let requested = requested_indices(attribute_mask(requirements)).collect::<Vec<_>>();
-
-        assert_eq!(
-            requested,
-            [
-                ROLE,
-                TITLE,
-                DESCRIPTION,
-                VALUE,
-                LABEL,
-                PLACEHOLDER,
-                TITLE_ELEMENT,
-                SUBROLE
-            ]
-        );
-    }
-
-    #[test]
-    fn role_only_selected_anchor_plan_is_exactly_six_cheap_attributes() {
-        let mut requirements = EvidenceRequirements {
-            role: true,
-            identifiers: true,
-            ..EvidenceRequirements::default()
-        };
-        requirements.ref_evidence.bounds = true;
-        let requested = requested_indices(attribute_mask(requirements)).collect::<Vec<_>>();
-
-        assert_eq!(
-            requested,
-            [
-                ROLE,
-                AX_IDENTIFIER,
-                AX_DOM_IDENTIFIER,
-                POSITION,
-                SIZE,
-                SUBROLE
-            ]
-        );
-    }
-
-    #[test]
-    fn value_plan_never_fetches_secure_text_content() {
-        let requirements = EvidenceRequirements::snapshot();
-
-        assert!(!should_read_value(
-            requirements,
-            Some("AXTextField"),
-            Some("AXSecureTextField"),
-            true,
-            true,
-        ));
-        assert!(should_read_value(
-            requirements,
-            Some("AXTextField"),
-            None,
-            true,
-            true,
-        ));
-        assert!(!should_read_value(requirements, None, None, false, true,));
-        assert!(!should_read_value(
-            requirements,
-            Some("AXTextField"),
-            None,
-            true,
-            false,
-        ));
-        assert_eq!(
-            safe_attribute_mask(requirements)
-                & crate::tree::properties::node_attribute_status::attribute_bit(
-                    crate::tree::properties::node_attribute_status::VALUE
-                ),
-            0
-        );
-    }
-}
+#[path = "node_attribute_names_tests.rs"]
+mod tests;

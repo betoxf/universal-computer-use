@@ -8,6 +8,7 @@ fn get_property(
 ) -> Result<Value, AppError> {
     get::execute(
         GetArgs {
+            timeout_ms: None,
             ref_id: format!("@{snapshot}:e1"),
             property,
         },
@@ -28,6 +29,7 @@ fn get_states_and_is_checked_agree_after_both_live_transitions() {
         let observed = get_property(&snapshot, &adapter, GetProperty::States).unwrap();
         let checked = execute(
             IsArgs {
+                timeout_ms: None,
                 ref_id: format!("@{}:e1", snapshot),
                 property: IsProperty::Checked,
             },
@@ -82,6 +84,14 @@ impl ObservationOps for FailedLiveRead {
         Err(AdapterError::timeout("live read failed"))
     }
 
+    fn get_element_url(
+        &self,
+        _handle: &NativeHandle,
+        _deadline: crate::Deadline,
+    ) -> Result<Option<String>, AdapterError> {
+        Err(AdapterError::timeout("live read failed"))
+    }
+
     fn resolve_element_strict(
         &self,
         _entry: &RefEntry,
@@ -121,6 +131,7 @@ fn failed_live_reads_never_become_successful_cached_answers() {
         GetProperty::Bounds,
         GetProperty::Text,
         GetProperty::Value,
+        GetProperty::Url,
     ] {
         let error = get_property(&snapshot, &FailedLiveRead, property).unwrap_err();
         assert!(
@@ -139,6 +150,7 @@ fn is_enabled_and_wait_enabled_agree_on_live_evidence() {
         adapter.state.lock().unwrap().as_mut().unwrap().enabled = enabled;
         let result = execute(
             IsArgs {
+                timeout_ms: None,
                 ref_id: format!("@{}:e1", snapshot.clone()),
                 property: IsProperty::Enabled,
             },

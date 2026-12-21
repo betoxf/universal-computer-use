@@ -6,8 +6,8 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import json
 
-from scenarios.ref_contract import expected_outcomes, row_verdict, fresh, prepare, named, selected, effect, closes_fixture, close_fixture, unsupported, refs
-from scenarios.ref_contract_windows import chooser, window_state
+from scenarios.ref_contract import token_problem, expected_outcomes, row_verdict, fresh, prepare, named, selected, effect, closes_fixture, close_fixture, unsupported, refs, documented_refusal, SetupRefused
+from scenarios.ref_contract_windows import DialogNotMapped, await_x_client, chooser, verdict_after, window_state
 from scenarios.ref_contract_identity import identify, raw_target
 from oracle.atspi_raw import RawNode
 
@@ -68,11 +68,30 @@ class RefContractTests(unittest.TestCase):
             self.assertEqual(row_verdict("refuse", succeeded=False, refused=unsupported(error), log_effect=False,
                                          raw_effect=False, log_unchanged=log, raw_unchanged=raw), "fail")
 
+    def test_a_ref_that_names_one_of_several_identical_elements_is_a_safe_refusal(self):
+        error = {"code": "AMBIGUOUS_TARGET", "details": {"kind": "identity_not_unique", "role": "group"},
+                 "disposition": {"delivery": "not_delivered", "retry": "safe"}}
+        self.assertTrue(unsupported(error))
+        self.assertFalse(unsupported(dict(error, details={"kind": "other"})))
+        self.assertFalse(unsupported(dict(error, details={})))
+        self.assertFalse(unsupported(dict(error, disposition={"delivery": "delivery_uncertain"})))
+        self.assertFalse(unsupported(dict(error, disposition={"delivery": "delivered_unverified"})))
+        self.assertFalse(unsupported(None))
+        delivered = row_verdict("refuse", succeeded=True, refused=unsupported(None), log_effect=True,
+                                raw_effect=True, log_unchanged=False, raw_unchanged=False)
+        self.assertEqual(delivered, "fail")
+        refused = row_verdict("refuse", succeeded=False, refused=unsupported(error), log_effect=False,
+                              raw_effect=False, log_unchanged=True, raw_unchanged=True)
+        self.assertEqual(refused, "pass")
+        leaked = row_verdict("refuse", succeeded=False, refused=unsupported(error), log_effect=False,
+                             raw_effect=False, log_unchanged=False, raw_unchanged=True)
+        self.assertEqual(leaked, "fail")
+
     def test_advertised_action_refusal_cannot_rewrite_the_snapshot_promise(self):
         node = {"name": "Alpha", "role": "combobox", "available_actions": ["Expand"]}
         error = {"code": "ACTION_NOT_SUPPORTED", "details": {"kind": "native_popup_requires_input"},
                  "disposition": {"delivery": "not_delivered"}}
-        ctx = SimpleNamespace(reads={}, before=Mock(), after=Mock())
+        ctx = SimpleNamespace(reads={}, before=Mock(), after=Mock(), leg=SimpleNamespace(id="ref_contract.zoo_gtk3"))
         with patch("scenarios.ref_contract.zoo", return_value=nullcontext((None, None))), \
                 patch("scenarios.ref_contract.root"), \
                 patch("scenarios.ref_contract.snapshot", return_value={"ref_id": "e1", **node}), \
@@ -91,6 +110,35 @@ class RefContractTests(unittest.TestCase):
         row = report.call_args.args[1][0]
         self.assertEqual(row["expected"], ["land"])
         self.assertEqual(row["verdict"], "fail")
+        self.assertFalse(row["token"])
+
+    def test_only_gtk_zoo_refs_carry_element_tokens(self):
+        for leg in ("ref_contract.zoo_gtk3", "ref_contract.zoo_gtk4"):
+            self.assertIsNone(self.run_passing_click(leg, token=True))
+            with self.assertRaisesRegex(AssertionError, "element token"):
+                self.run_passing_click(leg, token=False)
+        self.assertIsNone(self.run_passing_click("ref_contract.zoo_qt", token=False))
+        with self.assertRaisesRegex(AssertionError, "capture proof"):
+            self.run_passing_click("ref_contract.zoo_qt", token=True)
+
+    def run_passing_click(self, leg_id, *, token):
+        node = {"name": "Alpha", "role": "button", "available_actions": ["Click"], "_token": token}
+        ctx = SimpleNamespace(reads={}, before=Mock(), after=Mock(), leg=SimpleNamespace(id=leg_id))
+        ok = SimpleNamespace(ok=True, error=None, exit_code=0)
+        with patch("scenarios.ref_contract.zoo", return_value=nullcontext((None, None))), \
+                patch("scenarios.ref_contract.root"), \
+                patch("scenarios.ref_contract.snapshot", return_value={"ref_id": "e1", **node}), \
+                patch("scenarios.ref_contract.fresh", return_value=node), \
+                patch("scenarios.ref_contract.prepare", return_value=node), \
+                patch("scenarios.ref_contract.raw_state", return_value=()), \
+                patch("scenarios.ref_contract.events", return_value=[]), \
+                patch("scenarios.ref_contract.since_reset", return_value=[]), \
+                patch("scenarios.ref_contract.reset"), \
+                patch("scenarios.ref_contract.effect", return_value=(True, True)), \
+                patch("scenarios.ref_contract.poll", side_effect=lambda read, *a, **kw: read()), \
+                patch("scenarios.ref_contract.act", return_value=ok), \
+                patch("scenarios.ref_contract.print_rows"):
+            return refs(ctx)
 
     def test_close_runs_last_and_restores_a_new_fixture_after_observed_exit(self):
         close = {"name": "Close", "role": "button"}
@@ -189,6 +237,21 @@ class RefContractTests(unittest.TestCase):
                         with self.assertRaises(AssertionError):
                             chooser(None, None, None, None, {"tree": field}, saved)
                     self.assertEqual(act.call_args_list[-1].args, (None, button, "click"))
+
+    def test_the_chooser_waits_for_its_x_client_and_a_dialog_that_never_maps_is_not_a_product_failure(self):
+        ctx = SimpleNamespace(tier=object())
+        app = SimpleNamespace(pid=42)
+        with patch("scenarios.ref_contract_windows.client_ids_named", return_value=["0x600011"]) as read, \
+                patch("scenarios.ref_contract_windows.poll", side_effect=lambda predicate, seconds: predicate()):
+            await_x_client(ctx, app, "Zoo Save")
+            read.assert_called_once_with(ctx.tier, 42, "Zoo Save")
+        with patch("scenarios.ref_contract_windows.client_ids_named", return_value=[]), \
+                patch("scenarios.ref_contract_windows.poll", side_effect=lambda predicate, seconds: predicate()):
+            with self.assertRaisesRegex(DialogNotMapped, "dialog never mapped as an X client"):
+                await_x_client(ctx, app, "Zoo Save")
+        self.assertEqual(verdict_after(DialogNotMapped("dialog never mapped as an X client")), "not-exercised")
+        self.assertEqual(verdict_after(AssertionError("chooser name field did not receive the runtime path")), "fail")
+        self.assertEqual(verdict_after(RuntimeError("anything else")), "fail")
 
     def test_chooser_uses_the_visible_name_field_when_a_hidden_pane_has_another(self):
         field = {"name": "Name:", "available_actions": ["TypeText"], "ref_id": "@s1:e1"}
@@ -315,3 +378,71 @@ class RefContractTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TokenPathTests(unittest.TestCase):
+    def rows(self, *tokens):
+        return [dict(name=f"n{i}", role="button", action="click", token=token) for i, token in enumerate(tokens)]
+
+    def test_gtk3_and_gtk4_need_an_acted_ref_with_a_token(self):
+        for toolkit in ("gtk3", "gtk4"):
+            self.assertIsNone(token_problem(toolkit, self.rows("", "tok")))
+            self.assertIn("not exercised", token_problem(toolkit, self.rows("", "")))
+
+    def test_qt_refs_carry_no_token(self):
+        self.assertIsNone(token_problem("qt", self.rows("", "")))
+        self.assertIn("capture proof", token_problem("qt", self.rows("", "tok")))
+
+    def test_rows_without_an_action_are_ignored(self):
+        unacted = [dict(name="x", role="label", action="", token="tok")]
+        self.assertIsNone(token_problem("gtk3", self.rows("tok") + unacted))
+        self.assertIn("not exercised", token_problem("gtk3", self.rows("") + unacted))
+        self.assertIn("capture proof", token_problem("qt", self.rows("") + [dict(unacted[0], token="")] + self.rows("tok")))
+
+
+
+class DocumentedRefusalTests(unittest.TestCase):
+    def refusal(self, code, kind, delivery="not_delivered"):
+        return {"code": code, "details": {"kind": kind}, "disposition": {"delivery": delivery}}
+
+    def test_only_named_headless_refusals_that_sent_nothing_are_documented(self):
+        for code, kind in (("POLICY_DENIED", "opens_popup"), ("POLICY_DENIED", "shows_menu"),
+                           ("POLICY_DENIED", "pointer_required"), ("ACTION_NOT_SUPPORTED", "selection_index_unproven")):
+            self.assertTrue(documented_refusal(self.refusal(code, kind)), kind)
+            self.assertTrue(unsupported(self.refusal(code, kind)), kind)
+            self.assertFalse(documented_refusal(self.refusal(code, kind, "delivered_unverified")), kind)
+        for code, kind in (("ACTION_NOT_SUPPORTED", "native_popup_requires_input"), ("ACTION_FAILED", None),
+                           ("POLICY_DENIED", "opens_dialog")):
+            self.assertFalse(documented_refusal(self.refusal(code, kind)), kind)
+        self.assertFalse(documented_refusal(None))
+
+    def test_a_clean_documented_refusal_of_an_advertised_action_is_refused_not_failed(self):
+        clean = dict(succeeded=False, refused=True, log_effect=False, raw_effect=False)
+        self.assertEqual(row_verdict("land", **clean, log_unchanged=True, raw_unchanged=True, documented=True), "refused")
+        self.assertEqual(row_verdict("land", **clean, log_unchanged=False, raw_unchanged=True, documented=True), "fail")
+        self.assertEqual(row_verdict("land", **clean, log_unchanged=True, raw_unchanged=False, documented=True), "fail")
+        self.assertEqual(row_verdict("land", **clean, log_unchanged=True, raw_unchanged=True), "fail")
+
+    def test_a_setup_the_policy_refuses_marks_the_row_refused(self):
+        node = {"name": "zoo-menubutton", "role": "menubutton", "available_actions": ["Expand", "Collapse"]}
+        error = self.refusal("POLICY_DENIED", "opens_popup")
+        with patch("scenarios.ref_contract.act", return_value=SimpleNamespace(error=error)):
+            with self.assertRaises(SetupRefused):
+                prepare(None, None, None, node, "collapse")
+        ctx = SimpleNamespace(reads={}, before=Mock(), after=Mock(), leg=SimpleNamespace(id="ref_contract.zoo_qt"))
+        with patch("scenarios.ref_contract.zoo", return_value=nullcontext((None, None))), \
+                patch("scenarios.ref_contract.root"), \
+                patch("scenarios.ref_contract.snapshot", return_value={"ref_id": "e1", **node}), \
+                patch("scenarios.ref_contract.fresh", return_value=node), \
+                patch("scenarios.ref_contract.raw_state", return_value=()), \
+                patch("scenarios.ref_contract.events", return_value=[]), \
+                patch("scenarios.ref_contract.since_reset", return_value=[]), \
+                patch("scenarios.ref_contract.reset"), \
+                patch("scenarios.ref_contract.effect", return_value=(False, False)), \
+                patch("scenarios.ref_contract.poll", side_effect=lambda read, *a, **kw: read()), \
+                patch("scenarios.ref_contract.act", return_value=SimpleNamespace(ok=False, error=error, exit_code=1)), \
+                patch("scenarios.ref_contract.print_rows") as report:
+            refs(ctx)
+        row = report.call_args.args[1][0]
+        self.assertEqual(row["verdict"], "refused")
+        self.assertEqual([o["action"] for o in row["observed"]], ["expand", "collapse"])

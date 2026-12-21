@@ -1,5 +1,5 @@
 use super::*;
-use crate::tree::capabilities::text_units::LengthUnit;
+use crate::tree::capabilities::text_selection::LengthUnit;
 
 #[test]
 fn toolkit_policy_matrix() {
@@ -55,6 +55,7 @@ fn toolkit_policy_matrix() {
         let toolkit = ToolkitId {
             name: name.map(str::to_owned),
             version: version.map(str::to_owned),
+            ..Default::default()
         };
         let actual = [
             reports_global_position(&toolkit),
@@ -66,5 +67,22 @@ fn toolkit_policy_matrix() {
             combo_name_is_value(&toolkit),
         ];
         assert_eq!(actual, expected, "toolkit {name:?} {version:?}");
+    }
+}
+
+#[test]
+fn desktop_frames_make_any_toolkit_global_and_nothing_else_changes() {
+    for name in [Some("unlisted"), Some("GTK"), None] {
+        let observed = ToolkitId {
+            name: name.map(str::to_owned),
+            version: Some("4.12".to_owned()),
+            calibration: CoordinateCalibration::DesktopFrames,
+        };
+        let unobserved = ToolkitId {
+            calibration: CoordinateCalibration::ByToolkit,
+            ..observed.clone()
+        };
+        assert!(reports_global_position(&observed), "{name:?}");
+        assert!(!reports_global_position(&unobserved), "{name:?} unobserved");
     }
 }

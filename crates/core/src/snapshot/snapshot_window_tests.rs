@@ -1,6 +1,6 @@
 use super::*;
-use crate::WindowFilter;
 use crate::adapter::{ActionOps, InputOps, ObservationOps, SystemOps};
+use crate::{WindowFilter, WindowInfo};
 
 struct WindowAdapter {
     windows: Vec<WindowInfo>,
@@ -123,11 +123,12 @@ impl ObservationOps for AppInventoryAdapter {
         Ok(Vec::new())
     }
 
-    fn list_apps(
+    fn query_app_inventory(
         &self,
+        query: crate::AppInventoryQuery<'_>,
         _deadline: crate::Deadline,
-    ) -> Result<Vec<crate::AppInfo>, crate::AdapterError> {
-        Ok(self.running_apps.clone())
+    ) -> Result<crate::AppInventory, crate::AdapterError> {
+        Ok(query.answer(self.running_apps.clone()))
     }
 }
 
@@ -137,6 +138,7 @@ impl SystemOps for AppInventoryAdapter {}
 
 fn running_app(name: &str) -> crate::AppInfo {
     crate::AppInfo {
+        aliases: Vec::new(),
         name: name.into(),
         pid: crate::ProcessId::new(7),
         bundle_id: None,
@@ -179,6 +181,7 @@ fn a_windowless_app_is_a_process_owner_only_when_it_is_background() {
     use crate::AppPresentation::{Background, Foreground};
     use crate::SnapshotSurface::{MenuBarExtras, Menubar, Window};
     let app = |presentation| crate::AppInfo {
+        aliases: Vec::new(),
         presentation: Some(presentation),
         ..running_app("Helper")
     };
@@ -337,4 +340,46 @@ fn a_window_owned_surface_kind_is_not_routed_to_the_seam() {
         .unwrap();
         assert_eq!(resolved.id, "w-1");
     }
+}
+
+struct ByIdAdapter(WindowInfo);
+
+impl ObservationOps for ByIdAdapter {
+    fn list_windows(
+        &self,
+        filter: &WindowFilter,
+        _deadline: crate::Deadline,
+    ) -> Result<Vec<WindowInfo>, crate::AdapterError> {
+        assert!(
+            filter.app.is_some(),
+            "an id alone must not list every window"
+        );
+        Ok(vec![self.0.clone()])
+    }
+
+    fn window_by_id(
+        &self,
+        id: &str,
+        _deadline: crate::Deadline,
+    ) -> Result<Option<WindowInfo>, crate::AdapterError> {
+        Ok((id == self.0.id).then(|| self.0.clone()))
+    }
+}
+
+impl ActionOps for ByIdAdapter {}
+impl InputOps for ByIdAdapter {}
+impl SystemOps for ByIdAdapter {}
+
+#[test]
+fn a_window_id_without_an_app_asks_the_adapter_for_that_window_only() {
+    let adapter = ByIdAdapter(window("Fixture"));
+    let deadline = crate::Deadline::after(1_000).unwrap();
+
+    let found = resolve_window(&adapter, None, Some("w-1"), deadline).unwrap();
+    let missing = resolve_window(&adapter, None, Some("w-2"), deadline).unwrap_err();
+    let scoped = resolve_window(&adapter, Some("Fixture"), Some("w-1"), deadline).unwrap();
+
+    assert_eq!(found.app, "Fixture");
+    assert_eq!(missing.code(), crate::ErrorCode::WindowNotFound.as_str());
+    assert_eq!(scoped.id, "w-1");
 }

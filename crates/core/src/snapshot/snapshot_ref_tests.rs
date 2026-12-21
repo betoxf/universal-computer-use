@@ -1,11 +1,9 @@
 use super::*;
-use crate::AccessibilityNode;
-use crate::AdapterError;
 use crate::actions::action_request::ActionRequest;
 use crate::adapter::{ActionOps, InputOps, NativeHandle, ObservationOps, SystemOps};
 use crate::refs::ref_alloc::ref_entry_from_node;
 use crate::refs::refs_test_support::HomeGuard;
-use crate::{refs::RefMap, refs::refs_store::RefStore};
+use crate::{AccessibilityNode, AdapterError, refs::RefMap, refs::refs_store::RefStore};
 
 fn node(role: &str) -> AccessibilityNode {
     AccessibilityNode {
@@ -25,14 +23,19 @@ fn named(role: &str, name: &str) -> AccessibilityNode {
     n
 }
 
+fn with_child(mut parent: AccessibilityNode, child: AccessibilityNode) -> AccessibilityNode {
+    parent.children = vec![child];
+    parent
+}
+
 fn drilled(role: &str, name: &str) -> AccessibilityNode {
     let mut n = named(role, name);
-    n.identity.retained_object = Some(format!("axtok1:{role}-{name}"));
+    n.identity.retained_object = Some(format!("token:axtok1:{role}-{name}"));
     n
 }
 
-fn source(app: &'static str) -> crate::refs::ref_alloc_source::RefAllocSource<'static> {
-    crate::refs::ref_alloc_source::RefAllocSource {
+fn source(app: &'static str) -> crate::refs::ref_alloc_config::RefAllocSource<'static> {
+    crate::refs::ref_alloc_config::RefAllocSource {
         pid: crate::ProcessId::new(42),
         app: Some(app),
         window_id: None,
@@ -60,7 +63,7 @@ impl StubAdapter {
         Self {
             subtree,
             subtree_error: None,
-            token: "axtok1:group-Sidebar".into(),
+            token: "token:axtok1:group-Sidebar".into(),
             windows,
             expected_app: None,
         }
@@ -103,10 +106,7 @@ impl ObservationOps for StubAdapter {
         if let Some(error) = &self.subtree_error {
             return Err(error.clone());
         }
-        if matches!(
-            root,
-            crate::locator::live_locator::ObservationRoot::Element { .. }
-        ) {
+        if let crate::locator::live_locator::ObservationRoot::Element { .. } = root {
             return crate::adapter::observed_tree(&root, self.subtree.clone());
         }
         let mut drilled = self.subtree.clone();
@@ -116,14 +116,19 @@ impl ObservationOps for StubAdapter {
         crate::adapter::observed_tree(&root, window)
     }
 
-    fn list_apps(&self, _deadline: crate::Deadline) -> Result<Vec<crate::AppInfo>, AdapterError> {
-        Ok(vec![crate::AppInfo {
+    fn query_app_inventory(
+        &self,
+        query: crate::AppInventoryQuery<'_>,
+        _deadline: crate::Deadline,
+    ) -> Result<crate::AppInventory, AdapterError> {
+        Ok(query.answer(vec![crate::AppInfo {
+            aliases: Vec::new(),
             name: "TestApp".into(),
             pid: crate::ProcessId::new(42),
             bundle_id: None,
             process_instance: Some("test-instance".into()),
             presentation: Some(crate::AppPresentation::Background),
-        }])
+        }]))
     }
 
     fn list_windows(
@@ -252,7 +257,7 @@ fn test_run_from_ref_returns_subtree_and_persists_refs() {
         "drilled refs must retain an absolute path for fast, scoped resolution"
     );
     assert_eq!(drill_entry.scope.path.as_slice(), [0, 0]);
-    assert!(drill_entry.identity.unique_at_capture);
+    assert!(drill_entry.identity.proof.is_unique());
 }
 
 #[test]
@@ -260,7 +265,10 @@ fn test_run_from_ref_explicit_session_snapshot_with_matching_context() {
     let _guard = HomeGuard::new();
     let snapshot_id = save_session("agent-a", seed_skeleton_refmap());
 
-    let adapter = StubAdapter::new(named("button", "Save"));
+    let adapter = StubAdapter::new(with_child(
+        named("group", "Sidebar"),
+        named("button", "Save"),
+    ));
     let context = crate::CommandContext::new(Some("agent-a".into()), None, false).unwrap();
     let result = run_from_ref_with_context(
         &adapter,
@@ -274,7 +282,10 @@ fn test_run_from_ref_explicit_session_snapshot_with_matching_context() {
     assert_eq!(result.snapshot_id.as_deref(), Some(snapshot_id.as_str()));
     let on_disk = load_session_snapshot("agent-a", &snapshot_id);
     assert!(on_disk.get("@e1").is_some(), "skeleton anchor preserved");
-    let drill_ref = result.tree.ref_id.as_deref().expect("drill ref");
+    let drill_ref = result.tree.children[0]
+        .ref_id
+        .as_deref()
+        .expect("drill ref");
     let drill_entry = on_disk
         .get(&local_ref(drill_ref))
         .expect("drill ref persisted");
@@ -332,39 +343,6 @@ fn test_run_from_ref_stale_root_returns_stale_ref() {
 }
 
 #[test]
-fn test_run_from_ref_re_drill_replaces_drill_refs_only() {
-    let _guard = HomeGuard::new();
-    let snapshot_id = save_latest(seed_skeleton_refmap());
-
-    let subtree = named("button", "Save");
-    let adapter = StubAdapter::new(subtree);
-
-    let first = run_from_ref(&adapter, &drill_opts(), "@e1", Some(&snapshot_id)).unwrap();
-    let first_count = first.refmap.len();
-    let first_button_ref = first.tree.ref_id.clone().expect("button should get a ref");
-
-    let second = run_from_ref(&adapter, &drill_opts(), "@e1", Some(&snapshot_id)).unwrap();
-    let second_count = second.refmap.len();
-    let second_button_ref = second.tree.ref_id.clone().expect("button should get a ref");
-
-    assert_eq!(
-        first_count, second_count,
-        "ref count stable across re-drill"
-    );
-    assert_ne!(
-        first_button_ref, second_button_ref,
-        "re-drill should issue a fresh ref id (counter continues)"
-    );
-    let on_disk = load_latest();
-    assert!(on_disk.get("@e1").is_some(), "skeleton anchor preserved");
-    assert!(on_disk.get(&local_ref(&second_button_ref)).is_some());
-    assert!(
-        on_disk.get(&local_ref(&first_button_ref)).is_none(),
-        "first drill ref must be invalidated by remove_by_root_ref"
-    );
-}
-
-#[test]
 fn a_tokenless_drill_refuses_a_depth_no_walk_supports() {
     use crate::snapshot::tokenless_capture_support as tokenless;
 
@@ -374,7 +352,7 @@ fn a_tokenless_drill_refuses_a_depth_no_walk_supports() {
     let (anchor_ref, _) = tokenless::named(&captured.refmap, "Sidebar");
     let snapshot_id = tokenless::save(&captured.refmap);
     let too_deep = TreeOptions {
-        max_depth: 51,
+        max_depth: crate::ObservationRequest::MAX_RAW_DEPTH + 1,
         ..drill_opts()
     };
     let walks_before = adapter.captures();

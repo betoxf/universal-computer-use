@@ -34,7 +34,7 @@ function cliArchive({ omit = [], extra = {}, modes = {} } = {}) {
 }
 
 function ffiReadme({ drop = [] } = {}) {
-  let text = `# agent-desktop FFI\n${readFileSync(join(root, 'scripts', 'ffi-archive-readme-linux.md'), 'utf8')}`;
+  let text = `# agent-desktop FFI\n${readFileSync(join(root, 'crates', 'ffi', 'archive-readme-linux.md'), 'utf8')}`;
   text += `- \`lib/${HELPER}\` - helper\n`;
   for (const phrase of drop) text = text.split(phrase).join('removed');
   return text;

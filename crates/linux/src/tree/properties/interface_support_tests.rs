@@ -131,7 +131,7 @@ fn unadvertised_optional_interfaces_receive_no_methods_or_properties() {
     );
     assert_eq!(
         zbus::block_on(super::super::toolkit_trust::read_toolkit(&client, &node)).unwrap(),
-        crate::system::process::toolkit_id::ToolkitId::default()
+        crate::tree::properties::toolkit_id::ToolkitId::default()
     );
     assert_eq!(
         zbus::block_on(crate::tree::vocabulary::label_read::read_label(

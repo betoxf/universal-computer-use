@@ -66,7 +66,6 @@ impl FakeTree {
                 name: name.to_owned(),
                 extents: Some(extents),
                 showing: extents != SENTINEL,
-                visible: true,
                 children: Vec::new(),
             },
         );

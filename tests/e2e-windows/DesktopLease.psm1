@@ -22,47 +22,35 @@ function Get-CanonicalDesktopLockPath {
     <#
     .SYNOPSIS
         Resolves the canonical lock path the same way
-        crates/windows/src/system/interaction_lease's canonical_lock_path()
-        does: GetSystemWindowsDirectoryW's drive, then
-        ProgramData\agent-desktop\<token user SID>\interaction.lock, with
-        the SID read through GetTokenInformation(TokenUser) - never from
-        %LOCALAPPDATA%, %TEMP%, %TMP% or %HOME%, all of which this harness's
-        own isolated environment has already redirected.
+        crates/windows/src/system/interaction_lease's canonical_root() does:
+        the process token's profile directory, then
+        .agent-desktop-lease-<token user SID>\interaction.lock, with both the
+        profile and the SID read through the token - never from
+        %USERPROFILE%, %LOCALAPPDATA%, %TEMP%, %TMP% or %HOME%, all of which
+        this harness's own isolated environment has already redirected.
     #>
     [CmdletBinding()]
     param()
-    $windowsDirectory = Get-NativeSystemWindowsDirectory
-    $separatorIndex = $windowsDirectory.IndexOf('\')
-    if ($separatorIndex -lt 0) {
-        throw 'Get-CanonicalDesktopLockPath: the system Windows directory has no root separator'
-    }
-    $driveRoot = $windowsDirectory.Substring(0, $separatorIndex + 1)
-    $programData = Join-Path $driveRoot 'ProgramData'
+    $profileDirectory = Get-NativeProcessUserProfileDirectory
     $sid = Get-NativeProcessTokenUserSid
-    return Join-Path (Join-Path (Join-Path $programData 'agent-desktop') $sid) $script:LockFileName
+    return Join-Path (Join-Path $profileDirectory ".agent-desktop-lease-$sid") $script:LockFileName
 }
 
 function New-PrivateLeaseDirectory {
     <#
     .SYNOPSIS
-        Creates the lock file's immediate parent directory - the per-SID
-        leaf, never the shared `agent-desktop` root above it - with a
-        protected three-principal DACL (SYSTEM, BUILTIN\Administrators, the
-        token user) on first creation only, mirroring
-        crates/windows/src/system/interaction_lease/directory.rs's
-        ensure_private closely enough that the product's own directory
-        validation (R16b/R16c) accepts a directory this harness created
-        first. An already-existing directory is left exactly as it is -
-        the product validates it for real on its own next acquisition, and
-        this harness does not repair or re-author what it did not create.
+        Creates the per-user lease directory (when absent) with a protected
+        three-principal DACL (SYSTEM, BUILTIN\Administrators, the token user),
+        matching crates/windows/src/system/interaction_lease/directory.rs and
+        dacl.rs so product validation accepts a directory this harness created
+        first. The profile directory above it is the OS's own and is never
+        created or re-authored here; an existing lease directory is left
+        untouched so the product validates it for real on acquisition.
     #>
     [CmdletBinding()]
     param([Parameter(Mandatory = $true)][string]$LeafDirectory)
-    $rootDirectory = Split-Path -Parent $LeafDirectory
-    New-Item -ItemType Directory -Path $rootDirectory -Force | Out-Null
     if (Test-Path -LiteralPath $LeafDirectory) { return }
 
-    New-Item -ItemType Directory -Path $LeafDirectory -Force | Out-Null
     $security = New-Object System.Security.AccessControl.DirectorySecurity
     $security.SetAccessRuleProtection($true, $false)
     $principals = @(
@@ -71,10 +59,16 @@ function New-PrivateLeaseDirectory {
         ([System.Security.Principal.WindowsIdentity]::GetCurrent().User)
     )
     foreach ($sid in $principals) {
-        $rule = New-Object System.Security.AccessControl.FileSystemAccessRule($sid, 'FullControl', 'Allow')
+        $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
+            $sid,
+            'FullControl',
+            'ContainerInherit, ObjectInherit',
+            'None',
+            'Allow'
+        )
         $security.AddAccessRule($rule) | Out-Null
     }
-    [System.IO.Directory]::SetAccessControl($LeafDirectory, $security)
+    [System.IO.Directory]::CreateDirectory($LeafDirectory, $security) | Out-Null
 }
 
 function Enter-DesktopLease {

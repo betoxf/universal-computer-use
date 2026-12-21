@@ -116,14 +116,6 @@ impl ObservationOps for PredicateAdapter {
         Ok(self.bounds)
     }
 
-    fn get_live_actions(
-        &self,
-        _handle: &NativeHandle,
-        _deadline: crate::Deadline,
-    ) -> Result<Option<Vec<String>>, AdapterError> {
-        Ok(Some(vec![crate::actions::capability::CLICK.into()]))
-    }
-
     fn hit_test(
         &self,
         _handle: &NativeHandle,
@@ -171,7 +163,7 @@ fn save_ref_in_store(store: RefStore, states: Vec<String>) -> String {
             value: None,
             description: None,
             native_id: None,
-            unique_at_capture: true,
+            proof: crate::IdentityProof::Unique,
         },
         geometry: crate::RefGeometry {
             bounds_space: None,
@@ -194,6 +186,7 @@ fn save_ref_in_store(store: RefStore, states: Vec<String>) -> String {
             root_ref: None,
             path_is_absolute: false,
             path: smallvec::SmallVec::new(),
+            chain: Default::default(),
         },
     });
     store.save_new_snapshot(&refmap).unwrap()

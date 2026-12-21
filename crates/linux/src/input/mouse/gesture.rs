@@ -35,6 +35,7 @@ fn split_presses(plan: Plan) -> Vec<Plan> {
     let Plan {
         steps,
         release_origin,
+        receiver,
     } = plan;
     let mut plans = Vec::new();
     let mut current = Vec::new();
@@ -46,6 +47,7 @@ fn split_presses(plan: Plan) -> Vec<Plan> {
                 plans.push(Plan {
                     steps: std::mem::take(&mut current),
                     release_origin,
+                    receiver,
                 });
             }
         }
@@ -54,6 +56,7 @@ fn split_presses(plan: Plan) -> Vec<Plan> {
     plans.push(Plan {
         steps: current,
         release_origin,
+        receiver,
     });
     plans
 }

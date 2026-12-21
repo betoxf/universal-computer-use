@@ -35,7 +35,9 @@ use std::fs::File;
 use std::io::ErrorKind;
 use std::sync::OnceLock;
 
-use windows_sys::Win32::Security::{SID_AND_ATTRIBUTES, TOKEN_GROUPS, TokenGroups};
+use windows_sys::Win32::Security::{
+    SID_AND_ATTRIBUTES, TOKEN_GROUPS, TokenGroups, WinBuiltinAdministratorsSid,
+};
 
 use super::permission_denied;
 use crate::system::runtime::token_sid::{
@@ -51,18 +53,23 @@ use crate::system::runtime::token_sid::{
 /// in every token's groups.
 const SE_GROUP_OWNER: u32 = 0x0000_0008;
 
+/// `SE_GROUP_USE_FOR_DENY_ONLY`. A UAC-filtered token carries `Administrators`
+/// with this flag in place of `SE_GROUP_OWNER`, so a directory the same human
+/// created while elevated is owned by a group the filtered token still names.
+const SE_GROUP_USE_FOR_DENY_ONLY: u32 = 0x0000_0010;
+
 /// The set of SIDs this process's token could legitimately have produced as
 /// a file owner: its `TokenUser`, its `TokenOwner`, and every `TokenGroups`
 /// entry carrying `SE_GROUP_OWNER`. Deliberately not "every group the token
 /// belongs to" — a token holds many groups (`Everyone`, `Users`, ...) that
 /// Windows never allows as an owner, and accepting those would make the
 /// foreign-principal check meaningless.
-pub(super) struct OwnerEligibleSids {
+pub(crate) struct OwnerEligibleSids {
     entries: Vec<SidBuffer>,
 }
 
 impl OwnerEligibleSids {
-    pub(super) fn contains(&self, candidate: &SidBuffer) -> bool {
+    pub(crate) fn contains(&self, candidate: &SidBuffer) -> bool {
         self.entries.iter().any(|sid| sid.matches(candidate))
     }
 
@@ -86,6 +93,12 @@ pub(super) fn require_actual_owner_by_eligible_principal(
     require_owner_in_set(&actual, eligible, what)
 }
 
+pub(crate) fn directory_owner_is_eligible(directory: &File) -> std::io::Result<bool> {
+    let eligible = process_owner_eligible_sids()?;
+    let actual = actual_owner_for_comparison(directory)?;
+    Ok(eligible.contains(&actual))
+}
+
 fn require_owner_in_set(
     actual: &SidBuffer,
     eligible: &OwnerEligibleSids,
@@ -101,7 +114,7 @@ fn require_owner_in_set(
     Ok(())
 }
 
-pub(super) fn process_owner_eligible_sids() -> std::io::Result<&'static OwnerEligibleSids> {
+pub(crate) fn process_owner_eligible_sids() -> std::io::Result<&'static OwnerEligibleSids> {
     static OWNER_ELIGIBLE_SIDS: OnceLock<Result<OwnerEligibleSids, String>> = OnceLock::new();
     OWNER_ELIGIBLE_SIDS
         .get_or_init(|| read_owner_eligible_sids().map_err(|error| error.to_string()))
@@ -145,15 +158,27 @@ fn read_owner_flagged_group_sids() -> std::io::Result<Vec<SidBuffer>> {
             "the process token reported more groups than its payload holds",
         ));
     }
+    let administrators = SidBuffer::well_known(WinBuiltinAdministratorsSid)?;
     let mut owner_flagged = Vec::new();
     for index in 0..group_count {
         let entry_ptr = unsafe { bytes.add(groups_offset + index * entry_size) };
         let entry: SID_AND_ATTRIBUTES = unsafe { std::ptr::read_unaligned(entry_ptr.cast()) };
-        if entry.Attributes & SE_GROUP_OWNER != 0 {
-            owner_flagged.push(SidBuffer::copied_from_valid(entry.Sid)?);
+        let sid = unsafe { SidBuffer::copied_from_valid(entry.Sid) }?;
+        let is_administrators = sid.matches(&administrators);
+        if group_can_own(entry.Attributes, is_administrators) {
+            owner_flagged.push(sid);
         }
     }
     Ok(owner_flagged)
+}
+
+/// Whether a token group may be the owner of a file the same human created.
+/// A group owns files when it carries `SE_GROUP_OWNER`; a filtered token also
+/// holds `Administrators` as deny-only, and the elevated token of that human
+/// owned files through it.
+pub(super) fn group_can_own(attributes: u32, is_administrators: bool) -> bool {
+    attributes & SE_GROUP_OWNER != 0
+        || (attributes & SE_GROUP_USE_FOR_DENY_ONLY != 0 && is_administrators)
 }
 
 fn actual_owner_for_comparison(file: &File) -> std::io::Result<SidBuffer> {
@@ -214,6 +239,6 @@ pub(super) mod forced_foreign_owner {
     }
 
     pub(in super::super) fn with_forced_foreign_owner<R>(run: impl FnOnce() -> R) -> R {
-        crate::system::fixture::test_support::with_flag(&FORCE_FOREIGN_OWNER, true, run)
+        crate::system::test_support::helpers::with_flag(&FORCE_FOREIGN_OWNER, true, run)
     }
 }

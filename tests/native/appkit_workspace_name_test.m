@@ -15,6 +15,7 @@ static void require(bool condition, const char *message) {
 @property(nonatomic) pid_t testPID;
 @property(nonatomic) NSApplicationActivationPolicy testPolicy;
 @property(nonatomic, copy) NSDate *testLaunchDate;
+@property(nonatomic) BOOL testTerminated;
 @end
 
 @implementation InventoryTestApplication
@@ -24,6 +25,7 @@ static void require(bool condition, const char *message) {
 - (pid_t)processIdentifier { return self.testPID; }
 - (NSApplicationActivationPolicy)activationPolicy { return self.testPolicy; }
 - (NSDate *)launchDate { return self.testLaunchDate; }
+- (BOOL)isTerminated { return self.testTerminated; }
 @end
 
 static NSArray *testApplications;
@@ -112,6 +114,15 @@ int main(void) {
             require([skipped[0][@"field"] isEqualToString:fields[index]], "skip field");
             require([skipped[0][@"pid"] isEqual:pids[index]], "skip pid");
         }
+        InventoryTestApplication *processless = application(@"Orphan", @"/Applications/Orphan.app/Contents/MacOS/Orphan", @"com.example.Orphan", -1);
+        testApplications = @[valid, processless];
+        NSArray *processlessSkipped = snapshot()[@"skipped"];
+        require(processlessSkipped.count == 1, "live processless record is skipped");
+        require([processlessSkipped[0][@"name"] isEqualToString:@"Orphan"], "processless record keeps its name");
+        require([processlessSkipped[0][@"bundle_id"] isEqualToString:@"com.example.Orphan"], "processless record keeps its bundle");
+        require([processlessSkipped[0][@"executable"] isEqualToString:@"Orphan"], "processless record keeps its executable");
+        processless.testTerminated = YES;
+        require(snapshot()[@"skipped"] == nil, "terminated processless record is not skipped");
         testApplications = @[valid, valid, application(@"Conflicting", nil, nil, 10)];
         NSDictionary *duplicates = snapshot();
         NSArray *duplicateRecords = duplicates[@"applications"];

@@ -3,8 +3,9 @@ use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use super::{Builder, Deadline, ErrorCode, SharedBus};
-use crate::system::registry::read_registry;
+use super::{Deadline, ErrorCode, SharedBus};
+use crate::system::registry::read_registry_for;
+use zbus::connection::Builder;
 
 struct Registry;
 
@@ -92,7 +93,7 @@ fn peer(disconnect: bool) -> (SharedBus, zbus::Connection, Arc<AtomicUsize>) {
 fn pid_lookup_bus_loss_is_not_a_complete_empty_inventory() {
     for disconnect in [true, false] {
         let (bus, _server, calls) = peer(disconnect);
-        let result = read_registry(&bus, Deadline::after(5_000).expect("budget"));
+        let result = read_registry_for(&bus, None, Deadline::after(5_000).expect("budget"));
         assert_eq!(
             calls.load(Ordering::SeqCst),
             1,
@@ -113,56 +114,5 @@ fn pid_lookup_bus_loss_is_not_a_complete_empty_inventory() {
                 "departure keeps a healthy connection"
             );
         }
-    }
-}
-
-#[test]
-#[ignore = "observes an owned app across injected bus loss; run inside scripts/private-session.sh --wm"]
-fn pid_lookup_live_bus_loss_never_closes_a_running_apps_windows() {
-    use crate::system::focus::focus_window::lift_live_tests::{xid_of, xprop};
-    use crate::system::signal::signal_capture::capture_signal_baseline;
-    use crate::tree::live::live_launch::Launched;
-    use agent_desktop_core::{ProcessIdentity, SignalFilter};
-
-    for _ in 0..2 {
-        let mut launched = Launched::new();
-        let pid = launched.spawn("zenity", &["--info", "--text=still running"]);
-        let xid = xid_of(pid);
-        let instance = crate::system::process::process_facts::read(pid)
-            .expect("running process")
-            .instance;
-        let filter = SignalFilter {
-            process: Some(ProcessIdentity::new(pid, instance)),
-            ..SignalFilter::default()
-        };
-        let healthy = SharedBus::default();
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        loop {
-            if capture_signal_baseline(&healthy, &filter, Deadline::after(5_000).expect("budget"))
-                .is_ok_and(|baseline| {
-                    baseline.completeness.apps
-                        && baseline.apps.iter().any(|app| app.pid.get() == pid)
-                })
-            {
-                break;
-            }
-            assert!(std::time::Instant::now() < until, "healthy app baseline");
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-        let (bus, _server, calls) = peer(true);
-        let error = capture_signal_baseline(&bus, &filter, Deadline::after(5_000).expect("budget"))
-            .expect_err("PID transport failure cannot produce disappearance evidence");
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert_eq!(error.code, ErrorCode::Timeout);
-        assert!(bus.cached().is_none());
-        assert!(xprop(&["-id", &xid, "_NET_WM_PID"]).contains(&pid.to_string()));
-        assert!(std::path::Path::new(&format!("/proc/{pid}/exe")).exists());
-        let recovered =
-            capture_signal_baseline(&healthy, &filter, Deadline::after(5_000).expect("budget"))
-                .expect("live app remains in the healthy registry");
-        assert!(recovered.apps.iter().any(|app| app.pid.get() == pid));
-        println!(
-            "xprop and /proc confirm owner {pid} lives; PID bus loss rejects signal baseline with TIMEOUT"
-        );
     }
 }

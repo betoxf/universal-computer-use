@@ -92,6 +92,11 @@ def xid(tier: Tier, window: str) -> str:
     raise LookupError(f"the X11 window for {window!r} is not unambiguous")
 
 
+def client_ids_named(tier: Tier, pid: int, title: str) -> list[str]:
+    return [xid for xid in window_ids(tool(tier, ["xprop", "-root", "_NET_CLIENT_LIST"]))
+            if _pid(tier, xid) == pid and _title(tier, xid) == title]
+
+
 def active_window(tier: Tier) -> str | None:
     ids = window_ids(tool(tier, ["xprop", "-root", "_NET_ACTIVE_WINDOW"]))
     return ids[0] if ids else None

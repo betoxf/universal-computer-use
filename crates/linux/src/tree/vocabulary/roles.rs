@@ -1,13 +1,11 @@
+use super::identity::is_gtk_switch;
+use super::role_numbers::{LANDMARK, LIST, PUSH_BUTTON, TERMINAL, TEXT};
+use super::states::{EDITABLE, FOCUSABLE, HAS_POPUP, READ_ONLY};
+use crate::tree::interfaces::SELECTION_INTERFACE;
+use crate::tree::properties::field::{AttributeRead, first_xml_role};
+use crate::tree::{Field, NodeTraits};
 use agent_desktop_core::{LocatorField, Role};
 
-use super::gtk_switch::is_gtk_switch;
-use super::role_numbers::{CHECK_BOX, LANDMARK, LIST, PUSH_BUTTON, TERMINAL, TEXT};
-use super::role_table::base_role;
-use super::state_bits::{EDITABLE, FOCUSABLE, HAS_POPUP, READ_ONLY, StateBits};
-use crate::tree::properties::attributes::{AttributeRead, first_xml_role};
-use crate::tree::{Field, NodeTraits};
-
-const SELECTION_INTERFACE: &str = "org.a11y.atspi.Selection";
 const LANDMARK_TOKENS: [&str; 7] = [
     "banner",
     "main",
@@ -19,9 +17,7 @@ const LANDMARK_TOKENS: [&str; 7] = [
 ];
 
 fn has_state(states: &Field<Vec<u32>>, bit: u32) -> bool {
-    states
-        .present()
-        .is_some_and(|words| StateBits::new(words).has(bit))
+    states.state_bits().is_some_and(|bits| bits.has(bit))
 }
 
 fn text_role(states: &Field<Vec<u32>>) -> Role {
@@ -49,9 +45,7 @@ fn push_button_role(states: &Field<Vec<u32>>) -> Role {
 }
 
 fn list_role(interfaces: &Field<Vec<String>>) -> Role {
-    let selectable = interfaces
-        .present()
-        .is_some_and(|names| names.iter().any(|name| name == SELECTION_INTERFACE));
+    let selectable = interfaces.lists(SELECTION_INTERFACE);
     if selectable {
         Role::ListBox
     } else {
@@ -84,25 +78,11 @@ pub(crate) fn role_of(
     }
 }
 
-/// Whether a node with this AT-SPI role number can read as the role token
-/// under some states, interfaces and attributes. A node that cannot is
-/// refuted by its number alone; the refinements are the only reads that
-/// move a number to a different role.
-pub(crate) fn may_resolve_to(number: u32, token: &str) -> bool {
-    let reachable: &[Role] = match number {
-        TEXT | TERMINAL => &[Role::TextField, Role::Document],
-        PUSH_BUTTON => &[Role::MenuButton, Role::Button],
-        LIST => &[Role::ListBox, Role::List],
-        CHECK_BOX => &[Role::Checkbox, Role::Switch],
-        LANDMARK => return true,
-        other => return base_role(other).as_str() == token,
-    };
-    reachable.iter().any(|role| role.as_str() == token)
-}
-
 /// The role token of a node, or unknown when the role read failed. That is
-/// not the canonical `unknown` role: it says nothing was read. A GTK switch
-/// is a check box by number but a `switch` by role, as on macOS and Windows.
+/// not the canonical `unknown` role: it says nothing was read. A switch is a
+/// `switch`, as on macOS and Windows: by its own role number where the bus
+/// has one (at-spi2-core 2.56 and later), and by its GTK role name where an
+/// older bus makes it a check box.
 pub(crate) fn resolve_role(
     traits: &NodeTraits,
     attributes: &AttributeRead,
@@ -118,6 +98,69 @@ pub(crate) fn resolve_role(
     LocatorField::Known(role.as_str().to_owned())
 }
 
+pub(crate) fn base_role(number: u32) -> Role {
+    match number {
+        1 | 29 | 81 | 116 | 119 | 120 | 125 | 126 | 127 => Role::StaticText,
+        2 | 101 => Role::Alert,
+        3 | 26 | 27 | 80 | 100 => Role::Image,
+        5 | 9 | 14 | 17 | 20 | 21 | 24 | 25 | 28 | 30 | 39 | 46 | 53 | 68 | 71 | 72 | 77 | 78
+        | 85 | 99 | 104 | 105 | 106 | 107 | 128 => Role::Group,
+        7 => Role::Checkbox,
+        8 | 35 | 45 | 59 => Role::MenuItem,
+        10 | 57 => Role::Column,
+        11 | 76 => Role::ComboBox,
+        12 => Role::DateField,
+        13 => Role::DockItem,
+        15 | 51 => Role::Slider,
+        16 | 19 | 22 | 36 => Role::Dialog,
+        23 | 69 | 89 => Role::Window,
+        31 | 121 => Role::List,
+        32 => Role::Option,
+        33 | 34 | 41 => Role::Menu,
+        37 => Role::Tab,
+        38 => Role::TabList,
+        40 | 79 => Role::TextField,
+        42 => Role::ProgressBar,
+        43 => Role::Button,
+        44 => Role::RadioButton,
+        47 | 56 | 58 => Role::Cell,
+        48 => Role::ScrollBar,
+        49 => Role::ScrollArea,
+        50 => Role::Separator,
+        52 => Role::Incrementor,
+        54 | 102 => Role::Status,
+        55 => Role::Table,
+        60 | 61 | 82 | 92 | 93 | 94 | 96 => Role::Document,
+        62 | 130 => Role::Switch,
+        63 => Role::Toolbar,
+        64 => Role::Tooltip,
+        65 | 66 => Role::Outline,
+        73 => Role::Paragraph,
+        74 => Role::Ruler,
+        75 => Role::Application,
+        83 => Role::Heading,
+        84 => Role::Page,
+        87 => Role::Form,
+        88 => Role::Link,
+        90 => Role::Row,
+        91 => Role::TreeItem,
+        95 => Role::WebArea,
+        97 | 124 => Role::Note,
+        98 => Role::ListBox,
+        103 | 114 => Role::LevelIndicator,
+        108 | 123 => Role::Definition,
+        109 => Role::Article,
+        110 => Role::Region,
+        111 => Role::Log,
+        112 => Role::Marquee,
+        113 | 117 | 118 => Role::Math,
+        115 => Role::Timer,
+        122 => Role::Term,
+        129 => Role::MenuButton,
+        _ => Role::Unknown,
+    }
+}
+
 #[cfg(test)]
 #[path = "roles_tests.rs"]
-mod tests;
+mod roles_tests;

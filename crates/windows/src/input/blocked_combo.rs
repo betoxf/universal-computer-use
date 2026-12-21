@@ -64,12 +64,7 @@ fn combo_to_string(combo: &KeyCombo) -> String {
 }
 
 fn modifier_name(modifier: &Modifier) -> &'static str {
-    match modifier {
-        Modifier::Meta => "win",
-        Modifier::Ctrl => "ctrl",
-        Modifier::Alt => "alt",
-        Modifier::Shift => "shift",
-    }
+    modifier.canonical_name("win")
 }
 
 /// Canonicalizes a `mod+...+key` string for safety comparison and returns

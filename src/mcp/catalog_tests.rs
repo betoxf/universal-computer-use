@@ -2,7 +2,7 @@ use super::*;
 use clap::Parser;
 use clap::error::ErrorKind;
 
-fn sample(schema: &Value) -> Value {
+pub(super) fn sample(schema: &Value) -> Value {
     let item = if schema["type"] == "array" {
         &schema["items"]
     } else {
@@ -120,6 +120,61 @@ fn unknown_arguments_and_wrong_types_are_reported_not_passed_through() {
     );
 }
 
+#[test]
+fn sandbox_exec_keeps_nested_arguments_after_the_delimiter() {
+    let tool = tool_at(&["sandbox", "exec"]);
+    let nested_args = [
+        "snapshot".to_string(),
+        "--app".to_string(),
+        "Finder".to_string(),
+        "--headed".to_string(),
+        "--trace=/tmp/owned".to_string(),
+        "--session=x".to_string(),
+    ];
+    let mut arguments = Map::new();
+    arguments.insert("name".into(), Value::from("dev"));
+    arguments.insert(
+        "args".into(),
+        Value::Array(nested_args.iter().cloned().map(Value::String).collect()),
+    );
+
+    let argv = tool
+        .argv(&arguments)
+        .expect("sandbox exec arguments build argv");
+    let mut option_shaped = arguments.clone();
+    option_shaped.insert("name".into(), Value::from("--help"));
+    tool.argv(&option_shaped)
+        .expect_err("a name shaped like an option never reaches the host parser");
+    assert_eq!(
+        argv,
+        [
+            "sandbox",
+            "exec",
+            "dev",
+            "--",
+            "snapshot",
+            "--app",
+            "Finder",
+            "--headed",
+            "--trace=/tmp/owned",
+            "--session=x",
+        ]
+    );
+
+    let cli = parse(&tool, &arguments).expect("sandbox exec tool arguments parse");
+    assert!(!cli.interaction.headed);
+    assert!(cli.trace.is_none());
+    assert!(cli.identity.session.is_none());
+    let Some(crate::cli::Commands::Sandbox(args)) = cli.command else {
+        panic!("sandbox exec command");
+    };
+    let crate::cli_args::sandbox::SandboxActionCli::Exec(exec) = args.action else {
+        panic!("sandbox exec action");
+    };
+    assert_eq!(exec.name, "dev");
+    assert_eq!(exec.args, nested_args);
+}
+
 fn tool_at(path: &[&str]) -> Tool {
     tools()
         .into_iter()
@@ -166,6 +221,19 @@ fn global_flags_cannot_be_set_per_call() {
         arguments.insert(global.into(), Value::from("x"));
         let error = tool.argv(&arguments).expect_err(global);
         assert!(error.contains("Unknown argument"), "{global}: {error}");
+    }
+}
+
+#[test]
+fn app_flag_is_internal_and_launch_and_close_app_require_the_app_name() {
+    for tool in tools() {
+        let properties = tool.definition()["inputSchema"]["properties"].clone();
+        assert!(properties.get("app_flag").is_none(), "{}", tool.name);
+    }
+    for path in [["launch"], ["close-app"]] {
+        let definition = tool_at(&path).definition();
+        let required = definition["inputSchema"]["required"].as_array().unwrap();
+        assert!(required.contains(&Value::from("app")), "{path:?}");
     }
 }
 

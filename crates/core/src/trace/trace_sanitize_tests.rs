@@ -225,3 +225,109 @@ fn trace_key_tokens_does_not_redact_non_sensitive_acronym_keys() {
     assert_eq!(value["XMLFlag"], true);
     assert_eq!(value["CSSRule"], "display:block");
 }
+
+#[test]
+fn trace_redaction_covers_credential_storage_names() {
+    let value = sanitize_trace_value(json!({
+        "authorization": "Bearer secret",
+        "requestHeaders": { "Cookie": "session=secret", "X-Api-Key": "secret" },
+        "account": { "user": "me", "passwd": "secret" },
+        "access_token": "secret",
+        "refreshToken": "secret",
+        "accessTokens": "secret",
+        "api_key": "secret",
+        "privateKey": "secret",
+        "access-key": "secret",
+        "jwt": "secret"
+    }));
+
+    for path in [
+        &value["authorization"],
+        &value["requestHeaders"]["Cookie"],
+        &value["requestHeaders"]["X-Api-Key"],
+        &value["account"]["passwd"],
+        &value["access_token"],
+        &value["refreshToken"],
+        &value["accessTokens"],
+        &value["api_key"],
+        &value["privateKey"],
+        &value["access-key"],
+        &value["jwt"],
+    ] {
+        assert_eq!(path["redacted"], true, "{path}");
+    }
+    assert_eq!(value["account"]["user"], "me");
+}
+
+#[test]
+fn trace_redaction_does_not_match_inside_ordinary_words() {
+    let value = sanitize_trace_value(json!({
+        "monkey": "banana",
+        "hotkey": "Control+C",
+        "keyboard": "us",
+        "key_code": 13,
+        "cookie_count": 0,
+        "passage": "text",
+        "bearing": 90
+    }));
+
+    assert_eq!(value["monkey"], "banana");
+    assert_eq!(value["hotkey"], "Control+C");
+    assert_eq!(value["keyboard"], "us");
+    assert_eq!(value["key_code"], 13);
+    assert_eq!(value["passage"], "text");
+    assert_eq!(value["bearing"], 90);
+}
+
+#[test]
+fn trace_redaction_covers_plural_credential_names() {
+    let value = sanitize_trace_value(json!({
+        "api_keys": "secret",
+        "apiKeys": "secret",
+        "privateKeys": "secret",
+        "accessKeys": "secret",
+        "passwords": "secret",
+        "secrets": "secret",
+        "tokens": "secret",
+        "cookies": "secret",
+        "credentials": "secret",
+        "refreshTokens": "secret"
+    }));
+
+    for key in [
+        "api_keys",
+        "apiKeys",
+        "privateKeys",
+        "accessKeys",
+        "passwords",
+        "secrets",
+        "tokens",
+        "cookies",
+        "credentials",
+        "refreshTokens",
+    ] {
+        assert_eq!(
+            value[key]["redacted"], true,
+            "key `{key}` should be redacted - got {value}",
+        );
+    }
+}
+
+#[test]
+fn trace_redaction_keeps_ordinary_plural_words() {
+    let value = sanitize_trace_value(json!({
+        "monkeys": 2,
+        "hotkeys": ["Control+C"],
+        "keyboards": ["us"],
+        "authors": ["me"],
+        "steps": ["press"],
+        "statuses": ["ok"]
+    }));
+
+    assert_eq!(value["monkeys"], 2);
+    assert_eq!(value["hotkeys"][0], "Control+C");
+    assert_eq!(value["keyboards"][0], "us");
+    assert_eq!(value["authors"][0], "me");
+    assert_eq!(value["steps"][0], "press");
+    assert_eq!(value["statuses"][0], "ok");
+}

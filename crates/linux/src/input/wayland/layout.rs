@@ -1,6 +1,7 @@
 use agent_desktop_core::{AdapterError, DeliverySemantics, ErrorCode};
 use serde_json::json;
 
+use super::virtual_keymap::{modifier_of, stroke_for_keysym};
 use crate::input::keyboard::keysym_step::KeysymStep;
 
 const PRINTABLE_ASCII: std::ops::RangeInclusive<u32> = 0x20..=0x7e;
@@ -22,7 +23,22 @@ pub(crate) fn refuse_unreachable(keys: &[KeysymStep]) -> Result<(), AdapterError
     if keys.iter().all(|key| reachable(key.keysym)) {
         return Ok(());
     }
-    Err(AdapterError::new(
+    Err(outside_layout_error())
+}
+
+/// The keys the virtual keyboard's embedded map can produce: a modifier is
+/// state, any other key needs a stroke on the map. A key outside it is refused
+/// before any edge, or the call would send its lead and then fail.
+pub(crate) fn refuse_unmapped(keys: &[KeysymStep]) -> Result<(), AdapterError> {
+    let mapped = |keysym: u32| modifier_of(keysym).is_some() || stroke_for_keysym(keysym).is_some();
+    if keys.iter().all(|key| mapped(key.keysym)) {
+        return Ok(());
+    }
+    Err(outside_layout_error())
+}
+
+pub(crate) fn outside_layout_error() -> AdapterError {
+    AdapterError::new(
         ErrorCode::ActionNotSupported,
         "A character in the text is outside the layout of the Wayland session keyboard",
     )
@@ -31,7 +47,7 @@ pub(crate) fn refuse_unreachable(keys: &[KeysymStep]) -> Result<(), AdapterError
         "physical_delivery_started": false,
         "cause": "character_outside_layout",
     }))
-    .with_disposition(DeliverySemantics::not_delivered()))
+    .with_disposition(DeliverySemantics::not_delivered())
 }
 
 #[cfg(test)]

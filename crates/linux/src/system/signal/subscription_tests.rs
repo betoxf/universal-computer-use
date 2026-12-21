@@ -1,16 +1,8 @@
 use super::*;
+use crate::tree::test_support::helpers::p2p_pair;
 
 fn pair() -> (Connection, Connection) {
-    let (near, far) = UnixStream::pair().unwrap();
-    let (client, server) = zbus::block_on(future::zip(
-        Builder::async_io_unix_stream(near).p2p().build(),
-        Builder::async_io_unix_stream(far)
-            .server(zbus::Guid::generate())
-            .unwrap()
-            .p2p()
-            .build(),
-    ));
-    (client.unwrap(), server.unwrap())
+    p2p_pair(|builder| builder)
 }
 
 fn atspi() -> (MatchRule<'static>, Relevant) {

@@ -8,7 +8,7 @@ import unittest
 
 class WaylandWrapperTests(unittest.TestCase):
     def test_successful_shell_start_keeps_the_owned_pid_for_cleanup(self):
-        source = (Path(__file__).resolve().parents[2] / "scripts/private-wayland-shell.sh").read_text()
+        source = (Path(__file__).resolve().parent / "session/private-wayland-shell.sh").read_text()
         replacements = {
             "healthy": "return 0", "close_overview": "return 0", "start_portals": "return 0",
         }

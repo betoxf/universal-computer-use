@@ -12,7 +12,7 @@ bash tests/e2e-linux/run.sh --tier x11-openbox
 
 Each run builds (`cargo build --locked --release`) into its own suite's temporary Cargo target, stages both executables in `<suite>/bin/`, and records their SHA256s in adjacent `.sha256` files and in the startup `image:` lines. It then removes the build intermediates. Every leg uses that pinned pair. A staged hash mismatch fails the run, and other worktrees' builds cannot replace either image. An externally supplied `AGENT_DESKTOP_E2E_BIN` (or `AGENT_DESKTOP_E2E_BIN_SRC`) skips the build and freezes that image and its adjacent helper before the interaction lease is taken.
 
-Omit `--tier` to run all tiers sequentially. Set `AGENT_DESKTOP_E2E_SUITE` to a fresh directory to choose the evidence location. The default is a fresh directory under `$AGENT_DESKTOP_SESSION_BASE` when nonempty, otherwise `$XDG_RUNTIME_DIR/agent-desktop-sessions` when `XDG_RUNTIME_DIR` is nonempty, otherwise `/tmp/agent-desktop-sessions-<uid>` with the numeric user ID. The base is created with mode 0700. The runner starts its own private sessions and takes the interaction lease.
+Omit `--tier` to run all tiers sequentially. Set `AGENT_DESKTOP_E2E_SUITE` to a fresh directory to choose the evidence location. The default is a fresh directory under `$AGENT_DESKTOP_SESSION_BASE` when nonempty, otherwise `$XDG_RUNTIME_DIR/agent-desktop-sessions` when `XDG_RUNTIME_DIR` is nonempty, otherwise `/tmp/agent-desktop-sessions-<uid>` with the numeric user ID. The base is created with mode 0700 and must be a directory the calling user owns. A base that is a symlink, a non-directory, owned by another user, or that contains a `..` segment is refused, and so is one that is group- or world-writable; an owned base with no group or world write bit, such as 0755, is restricted to 0700. Every directory above the base must be owned by the calling user or by root and free of group and world write permission, except for a root-owned sticky directory such as `/tmp`. The `display.lock` the session wrappers take is opened without truncation and without following links, in the base directory the wrapper just validated. The runner starts its own private sessions and takes the interaction lease.
 
 Exit codes: `0` every leg passed or asserted its refusal; `1` any other outcome (see Outcomes); `2` the gate refused to start (missing prerequisite, unknown leg, leg not registered for the tier, staging failure, or the interaction lease is already held). Nothing ran on exit 2.
 
@@ -27,6 +27,7 @@ Keep failed suites for diagnosis; the runner removes a successful suite. Use ano
 - `x11-openbox`: `xdotool`, `wmctrl`, `xclip`, and the openbox binary at `$AGENT_DESKTOP_WM_ROOT/usr/bin/openbox` (`AGENT_DESKTOP_WM_ROOT` defaults to `/`).
 - `x11-mutter`: `gnome-shell`, `xdotool`, `wmctrl`, `xclip`.
 - `wayland`: `gnome-shell`, `wl-copy`, `wl-paste`.
+- `wayland-wlr`: `sway`, `swaymsg`, `wayland-info`, `python3`.
 - The legs also drive the GNOME apps Calculator, Text Editor, Files, Terminal and Settings, and a PyQt6 test window. AT-SPI must be available in the private session.
 
 The runner inherits the caller's tool paths and libraries: supply tools through `PATH` and shared libraries through `LD_LIBRARY_PATH`. Qt legs run under `python3`; set `AGENT_DESKTOP_QT_PYTHON` when PyQt6 lives in a separate interpreter. That does not change the harness interpreter.
@@ -36,6 +37,7 @@ The runner inherits the caller's tool paths and libraries: supply tools through 
 - `--tier x11-openbox`: private Xvfb and openbox.
 - `--tier x11-mutter`: private Xvfb and the private mutter shell wrapper.
 - `--tier wayland`: private bus and a health-gated headless GNOME Wayland shell.
+- `--tier wayland-wlr`: private bus and a health-gated headless wlroots compositor with one 1280x800 output. The gate needs three control-socket output reads and the `wl_output` and `zxdg_output_manager_v1` globals. The shell holds one virtual keyboard for the whole tier (`tests/e2e-linux/session/private-wlroots-keyboard.py`), because a session with no keyboard gives no window focus and no frame is ever active. The `wlroots` oracle reads outputs and the focused window through the compositor's control socket.
 
 Each tier runs the headless and headed modes registered for that leg. A headed mode on a headless compositor sends synthetic input inside that private session, not to the user's desktop.
 
@@ -153,18 +155,20 @@ At startup the runner prints `suite:` and both `image:` hashes. When a private t
 This bounded check waits for the receipt rather than guessing a PID or sleeping before a signal:
 
 ```sh
+set -euo pipefail
 export CARGO_INCREMENTAL=0
-base=${AGENT_DESKTOP_SESSION_BASE:-${XDG_RUNTIME_DIR:+$XDG_RUNTIME_DIR/agent-desktop-sessions}}
-base=${base:-/tmp/agent-desktop-sessions-$(id -u)}
 umask 077
-mkdir -p "$base"
-suite=$(mktemp -d "$base/e2e-cancel.XXXXXX")
+. tests/e2e-linux/session/session-base.sh
+base=$(ad_session_base)
+ad_session_ensure_base "$base" || exit 1
+suite=$(mktemp -d "$AGENT_DESKTOP_SESSION_BASE/e2e-cancel.XXXXXX")
 AGENT_DESKTOP_E2E_SUITE="$suite" bash tests/e2e-linux/run.sh \
   --tier x11-mutter --leg ref_actions.right_click >"$suite/run.log" 2>&1 &
 job=$!
 python3 -I tests/e2e-linux/runner/cancel.py "$suite/x11-mutter.ready.json" --wait 600
 signal_rc=$?
-wait "$job"; rc=$?
+rc=0
+wait "$job" || rc=$?
 cat "$suite/run.log"
 test "$signal_rc" -eq 0 && test "$rc" -eq 143 || exit 1
 python3 -I tests/e2e-linux/runner/cancel.py "$suite/x11-mutter.ready.json" \

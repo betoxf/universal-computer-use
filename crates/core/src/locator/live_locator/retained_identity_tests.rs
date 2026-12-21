@@ -59,10 +59,10 @@ fn a_positional_retained_object_never_decides_identity() {
 #[test]
 fn an_element_token_decides_identity_on_its_own() {
     let mut entry = saved();
-    entry.identity.retained_object = Some("axtok1:7f3a".into());
+    entry.identity.retained_object = Some("token:axtok1:7f3a".into());
 
     assert_eq!(
-        matches(&entry, Some("axtok1:7f3a"), "Edited"),
+        matches(&entry, Some("token:axtok1:7f3a"), "Edited"),
         IdentityMatch::Match
     );
     assert_eq!(
@@ -83,7 +83,7 @@ fn snapshot_and_find_preserve_identical_private_identity_evidence() {
     let projected = observed().into_accessibility_tree().unwrap();
     let from_snapshot = crate::refs::ref_alloc::ref_entry_from_node(
         &projected,
-        &crate::refs::ref_alloc_source::RefAllocSource {
+        &crate::refs::ref_alloc_config::RefAllocSource {
             pid: crate::ProcessId::new(42),
             app: Some("FixtureApp"),
             window_id: Some("w-1"),

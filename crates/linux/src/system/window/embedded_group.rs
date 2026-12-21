@@ -3,9 +3,10 @@ use std::collections::HashSet;
 use crate::system::registry::listed_window::ListedWindow;
 use crate::system::x11::X11Client;
 use crate::tree::Extents;
+use crate::tree::placement::extents::aimable;
 
 fn edges(bounds: Extents) -> Option<(i32, i32, i32, i32)> {
-    if bounds.width <= 0 || bounds.height <= 0 || bounds.x == i32::MIN || bounds.y == i32::MIN {
+    if !aimable(bounds) {
         return None;
     }
     Some((
@@ -73,7 +74,7 @@ pub(super) fn classify(
         if hosts.iter().any(|(other, _)| other.info.id == host.info.id)
             || native.iter().any(|other| {
                 helper_ids.contains(&other.id)
-                    && super::native_group::same_geometry(&host.frame, other)
+                    && super::frame_match::same_geometry(&host.frame, other)
             })
         {
             return None;
@@ -88,14 +89,14 @@ pub(super) fn classify(
             .iter()
             .filter(|client| {
                 helper_ids.contains(&client.id)
-                    && super::native_group::same_geometry(&peer.frame, client)
+                    && super::frame_match::same_geometry(&peer.frame, client)
             })
             .collect();
         if !helpers.is_empty() {
             if helpers.len() != 1
                 || peers
                     .iter()
-                    .filter(|other| super::native_group::same_geometry(&other.frame, helpers[0]))
+                    .filter(|other| super::frame_match::same_geometry(&other.frame, helpers[0]))
                     .count()
                     != 1
             {

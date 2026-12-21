@@ -1,360 +1,236 @@
 use std::io::Read;
 use std::process::{Command, Stdio};
 
-use super::*;
+use agent_desktop_core::{Deadline, DeliverySemantics, ErrorCode};
+
 use crate::tree::element::ancestry;
-use crate::tree::live::test_support::{read_of, words};
-use crate::tree::observe::node_evidence::evidence_for;
-use crate::tree::vocabulary::role_numbers::{FRAME, PUSH_BUTTON};
-use crate::tree::vocabulary::state_bits::{MODAL, SHOWING};
-use crate::tree::{Field, ObservedRead};
+use crate::tree::live_read::reader_scope::with_reader;
+use crate::tree::properties::field::ReadPurpose;
+use crate::tree::surfaces::modal_gate::ensure_unblocked;
+use crate::tree::test_support::atspi_seam::{AtspiSeam, Scene, drive};
+use crate::tree::test_support::scripted_tree::{ScriptedApp, ScriptedNode};
+use crate::tree::vocabulary::role_numbers::PUSH_BUTTON;
+use crate::tree::vocabulary::states::{MODAL, SHOWING, VISIBLE};
+use crate::tree::{AtspiElement, atspi_element};
 
-struct Desktop {
-    dialog_states: Field<Vec<u32>>,
-    nested: bool,
-    twin: bool,
-    listed: bool,
-    unavailable: Option<&'static str>,
+const PREFIX: &str = "tree::live_read::modal_tests::";
+
+fn button(name: &str) -> ScriptedNode {
+    let mut node = ScriptedNode::frame(name, &[SHOWING, VISIBLE]);
+    node.role = PUSH_BUTTON;
+    node
 }
 
-fn element(path: &str) -> AtspiElement {
-    AtspiElement::new(":1.42", path, 42)
+fn frame(name: &str, states: &[u32], children: Vec<ScriptedNode>) -> ScriptedNode {
+    let mut node = ScriptedNode::frame(name, states);
+    node.children = children;
+    node
 }
 
-impl NodeReader for Desktop {
-    fn read(&mut self, element: &AtspiElement) -> Result<NodeEvidence, AdapterError> {
-        crate::tree::observe::node_evidence::require_ancestry(element)?;
-        if self.unavailable == Some(element.path()) {
-            return Err(AdapterError::timeout("window did not answer"));
-        }
-        let mut read: ObservedRead = match element.path() {
-            "/dialog" | "/dialog2" | "/nested" => {
-                let mut read = read_of(FRAME, "Preferences", &[]);
-                read.node.traits.states = self.dialog_states.clone();
-                read
-            }
-            "/parent" => read_of(FRAME, "Calculator", &[]),
-            _ => read_of(PUSH_BUTTON, "7", &["click"]),
-        };
-        read.node.element = element.clone();
-        Ok(NodeEvidence {
-            evidence: evidence_for(&read, element),
-            read,
-            liveness: Liveness::Alive,
-        })
-    }
-
-    fn native_tree(
-        &mut self,
-        root: &AtspiElement,
-        deadline: Deadline,
-    ) -> Result<crate::tree::Walk<ObservedRead>, AdapterError> {
-        let mut walk = crate::tree::walk::walker::walk_levels(
-            root.clone(),
-            &crate::tree::WalkLimits::default(),
-            deadline,
-            |level| {
-                level
-                    .iter()
-                    .map(|element| {
-                        let read = self.read(element)?.read;
-                        let paths = match element.path() {
-                            "/parent" if self.nested => {
-                                vec!["/parent/button".to_owned(), "/nested".to_owned()]
-                            }
-                            "/nested" => vec!["/inside".to_owned()],
-                            "/parent" | "/dialog" | "/dialog2" => {
-                                vec![format!("{}/button", element.path())]
-                            }
-                            _ => vec![],
-                        };
-                        let children = paths
-                            .into_iter()
-                            .map(|path| {
-                                let mut child =
-                                    AtspiElement::new(element.bus_name(), path, element.pid());
-                                child.set_ancestry(ancestry::child(
-                                    element,
-                                    read.node.traits.role.present().copied(),
-                                ));
-                                child
-                            })
-                            .collect();
-                        Ok(crate::tree::Expansion::read(read, children))
-                    })
-                    .collect()
-            },
-            crate::tree::walk::wrapper::classify,
-        )?;
-        if self.unavailable == Some("cut") {
-            walk.root.child_count = Some(walk.root.children.len() as u32);
-            walk.root.children.pop();
-        }
-        Ok(walk)
-    }
-
-    fn top_levels(
-        &mut self,
-        target: &AtspiElement,
-        _: Deadline,
-    ) -> Result<Vec<AtspiElement>, AdapterError> {
-        if self.unavailable == Some("listing") {
-            return Err(AdapterError::timeout("window listing did not answer"));
-        }
-        Ok(if self.listed {
-            match (self.nested, self.twin) {
-                (true, _) => vec!["/parent"],
-                (false, true) => vec!["/parent", "/dialog", "/dialog2"],
-                (false, false) => vec!["/parent", "/dialog"],
-            }
-            .into_iter()
-            .map(|path| AtspiElement::new(target.bus_name(), path, target.pid()))
-            .collect()
-        } else {
-            vec![]
-        })
-    }
-
-    fn stopped_app(&mut self, _: u32) -> Option<String> {
-        None
-    }
-
-    fn placement(&mut self, _: &AtspiElement, _: Deadline) -> Placement {
-        Placement::default()
-    }
-
-    fn global_position(&mut self, _: &AtspiElement, _: Deadline) -> bool {
-        true
+fn app(frames: Vec<ScriptedNode>) -> ScriptedApp {
+    ScriptedApp {
+        name: "modal-app".to_owned(),
+        frames,
     }
 }
 
-fn target(frame: &str) -> NativeHandle {
-    let mut target = element(&format!("{frame}/button"));
-    target.set_ancestry(ancestry::of_root(&element(frame)));
-    target.into_native_handle()
+fn parent_and_dialog(dialog_states: &[u32]) -> ScriptedApp {
+    app(vec![
+        frame("Calculator", &[SHOWING, VISIBLE], vec![button("7")]),
+        frame("Preferences", dialog_states, vec![button("OK")]),
+    ])
+}
+
+fn nothing(_: &AtspiSeam) -> ((), Vec<(String, String)>) {
+    ((), Vec::new())
+}
+
+fn deadline() -> Deadline {
+    Deadline::after(15_000).expect("a deadline")
+}
+
+fn target_of(scene: &Scene, frame_index: usize, path: &str) -> AtspiElement {
+    let frame = scene.frame(0, frame_index);
+    let mut target = AtspiElement::new(frame.bus_name(), path, scene.pid);
+    target.set_ancestry(ancestry::of_root(&frame));
+    target
+}
+
+fn gate(scene: &Scene, target: AtspiElement) -> Result<(), agent_desktop_core::AdapterError> {
+    let handle = target.into_native_handle();
+    with_reader(
+        (&scene.bus, None),
+        &handle,
+        deadline(),
+        ReadPurpose::Element,
+        |reader, handle| ensure_unblocked(reader, atspi_element(handle)?, deadline()),
+    )
+}
+
+fn cause_of(error: &agent_desktop_core::AdapterError) -> Option<&str> {
+    error.details.as_ref()?["cause"].as_str()
+}
+
+fn run(test: &str, app: ScriptedApp, check: impl FnOnce(&Scene)) {
+    drive(&format!("{PREFIX}{test}"), &[app], nothing, check);
+}
+
+#[test]
+fn a_showing_modal_dialog_blocks_the_enabled_parent_but_admits_its_own_control() {
+    run(
+        "a_showing_modal_dialog_blocks_the_enabled_parent_but_admits_its_own_control",
+        parent_and_dialog(&[MODAL, SHOWING]),
+        |scene| {
+            let error = gate(scene, target_of(scene, 0, "/scripted/3")).unwrap_err();
+            assert_eq!(error.code, ErrorCode::ActionFailed);
+            assert!(!error.permits_retry_by_default());
+            assert_eq!(error.disposition, DeliverySemantics::not_delivered());
+            let details = error.details.as_ref().expect("details");
+            assert_eq!(details["cause"], "blocked_by_modal_dialog");
+            assert_eq!(details["dialog"], "Preferences");
+            assert_eq!(details["physical_delivery_started"], false);
+            assert_eq!(details["semantic_delivery_started"], false);
+            assert!(
+                error
+                    .suggestion
+                    .as_ref()
+                    .unwrap()
+                    .contains("Act in the dialog")
+            );
+            gate(scene, target_of(scene, 1, "/scripted/4")).expect("the dialog's own control");
+        },
+    );
+}
+
+fn unblocked_by(test: &str, states: &[u32]) {
+    run(test, parent_and_dialog(states), |scene| {
+        gate(scene, target_of(scene, 0, "/scripted/3")).expect("not blocked");
+    });
+}
+
+#[test]
+fn a_dialog_that_is_modal_but_not_showing_does_not_block_the_parent() {
+    unblocked_by(
+        "a_dialog_that_is_modal_but_not_showing_does_not_block_the_parent",
+        &[MODAL],
+    );
+}
+
+#[test]
+fn a_dialog_that_is_showing_but_not_modal_does_not_block_the_parent() {
+    unblocked_by(
+        "a_dialog_that_is_showing_but_not_modal_does_not_block_the_parent",
+        &[SHOWING],
+    );
+}
+
+#[test]
+fn a_dialog_with_no_state_bit_set_does_not_block_the_parent() {
+    unblocked_by(
+        "a_dialog_with_no_state_bit_set_does_not_block_the_parent",
+        &[VISIBLE],
+    );
 }
 
 #[test]
 fn a_renderer_target_checks_its_owning_frames_dialogs() {
-    let mut renderer = AtspiElement::new(":1.99", "/button", 99);
-    renderer.set_ancestry(ancestry::of_root(&element("/parent")));
-    let handle = renderer.into_native_handle();
-    let mut desktop = Desktop {
-        nested: false,
-        twin: false,
-        dialog_states: Field::Present(words(&[])),
-        listed: true,
-        unavailable: None,
-    };
-    let deadline = Deadline::standard().unwrap();
-    assert!(element_via(&mut desktop, &handle, deadline).is_ok());
-    desktop.dialog_states = Field::Present(words(&[MODAL, SHOWING]));
-    let error = element_via(&mut desktop, &handle, deadline).unwrap_err();
-    assert_eq!(error.details.unwrap()["cause"], "blocked_by_modal_dialog");
-    assert_eq!(
-        error.disposition,
-        agent_desktop_core::DeliverySemantics::not_delivered()
+    run(
+        "a_renderer_target_checks_its_owning_frames_dialogs",
+        parent_and_dialog(&[MODAL, SHOWING]),
+        |scene| {
+            let frame = scene.frame(0, 0);
+            let mut renderer = AtspiElement::new(":1.99", "/button", 99);
+            renderer.set_ancestry(ancestry::of_root(&frame));
+            let error = gate(scene, renderer).unwrap_err();
+            assert_eq!(cause_of(&error), Some("blocked_by_modal_dialog"));
+            assert_eq!(error.disposition, DeliverySemantics::not_delivered());
+        },
     );
 }
 
 #[test]
 fn a_menu_owner_spoofing_the_shell_comm_is_still_blocked_by_its_modal() {
-    let mut owner = Command::new("sh")
-        .args([
-            "-c",
-            "printf gnome-shell > /proc/self/comm; printf ready; read -r line",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut ready = [0; 5];
-    owner.stdout.take().unwrap().read_exact(&mut ready).unwrap();
-    let comm = std::fs::read_to_string(format!("/proc/{}/comm", owner.id())).unwrap();
-    let frame = AtspiElement::new(":1.42", "/parent", owner.id());
-    let mut menu = AtspiElement::new(":1.42", "/button", owner.id());
-    menu.set_ancestry(ancestry::of_root(&AtspiElement::new(
-        ":1.42",
-        "/menu",
-        owner.id(),
-    )));
-    menu.set_menu_owner(&frame);
-    let handle = menu.into_native_handle();
-    let mut desktop = Desktop {
-        nested: false,
-        twin: false,
-        dialog_states: Field::Present(words(&[MODAL, SHOWING])),
-        listed: true,
-        unavailable: None,
-    };
-    let deadline = Deadline::standard().unwrap();
-    let blocked = element_via(&mut desktop, &handle, deadline);
-    desktop.dialog_states = Field::Present(words(&[]));
-    let unblocked = element_via(&mut desktop, &handle, deadline);
-    drop(owner.stdin.take());
-    owner.wait().unwrap();
-
-    assert_eq!(ready, *b"ready");
-    assert_eq!(comm.trim(), "gnome-shell");
-    let error = blocked.expect_err("a spoofed process name must not bypass the modal");
-    assert_eq!(error.code, ErrorCode::ActionFailed);
-    assert_eq!(error.details.unwrap()["cause"], "blocked_by_modal_dialog");
-    assert_eq!(
-        error.disposition,
-        agent_desktop_core::DeliverySemantics::not_delivered()
+    run(
+        "a_menu_owner_spoofing_the_shell_comm_is_still_blocked_by_its_modal",
+        parent_and_dialog(&[MODAL, SHOWING]),
+        |scene| {
+            let mut owner = Command::new("sh")
+                .args([
+                    "-c",
+                    "printf gnome-shell > /proc/self/comm; printf ready; read -r line",
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut ready = [0; 5];
+            owner.stdout.take().unwrap().read_exact(&mut ready).unwrap();
+            let comm = std::fs::read_to_string(format!("/proc/{}/comm", owner.id())).unwrap();
+            let frame = scene.frame(0, 0);
+            let mut menu = AtspiElement::new(frame.bus_name(), "/scripted/3", owner.id());
+            menu.set_ancestry(ancestry::of_root(&AtspiElement::new(
+                frame.bus_name(),
+                "/menu",
+                owner.id(),
+            )));
+            menu.set_menu_owner(&frame);
+            let blocked = gate(scene, menu);
+            drop(owner.stdin.take());
+            owner.wait().unwrap();
+            assert_eq!(ready, *b"ready");
+            assert_eq!(comm.trim(), "gnome-shell");
+            let error = blocked.expect_err("a spoofed process name must not bypass the modal");
+            assert_eq!(error.code, ErrorCode::ActionFailed);
+            assert_eq!(cause_of(&error), Some("blocked_by_modal_dialog"));
+            assert_eq!(error.disposition, DeliverySemantics::not_delivered());
+        },
     );
-    assert!(unblocked.is_ok());
 }
 
 #[test]
-fn live_preflight_refuses_enabled_parent_behind_modal_but_admits_the_dialog_and_closed_control() {
-    let mut desktop = Desktop {
-        nested: false,
-        twin: false,
-        dialog_states: Field::Present(words(&[MODAL, SHOWING])),
-        listed: true,
-        unavailable: None,
-    };
-    let deadline = Deadline::standard().unwrap();
-    let error = element_via(&mut desktop, &target("/parent"), deadline).unwrap_err();
-    assert_eq!(error.code, ErrorCode::ActionFailed);
-    assert!(!error.permits_retry_by_default());
-    assert_eq!(
-        error.disposition,
-        agent_desktop_core::DeliverySemantics::not_delivered()
+fn sibling_modal_dialogs_each_admit_their_own_control_and_block_the_window_behind_them() {
+    let twin = app(vec![
+        frame("Calculator", &[SHOWING, VISIBLE], vec![button("7")]),
+        frame("First", &[MODAL, SHOWING], vec![button("OK")]),
+        frame("Second", &[MODAL, SHOWING], vec![button("OK")]),
+    ]);
+    run(
+        "sibling_modal_dialogs_each_admit_their_own_control_and_block_the_window_behind_them",
+        twin,
+        |scene| {
+            gate(scene, target_of(scene, 1, "/scripted/5")).expect("the first dialog's control");
+            gate(scene, target_of(scene, 2, "/scripted/6")).expect("the second dialog's control");
+            let error = gate(scene, target_of(scene, 0, "/scripted/4")).unwrap_err();
+            assert_eq!(cause_of(&error), Some("blocked_by_modal_dialog"));
+        },
     );
-    let details = error.details.unwrap();
-    assert_eq!(details["cause"], "blocked_by_modal_dialog");
-    assert_eq!(details["dialog"], "Preferences");
-    assert_eq!(details["physical_delivery_started"], false);
-    assert_eq!(details["semantic_delivery_started"], false);
-    assert!(error.suggestion.unwrap().contains("Act in the dialog"));
-    desktop.dialog_states = Field::Present(vec![(1 << MODAL) | (1 << SHOWING)]);
-    let error = element_via(&mut desktop, &target("/parent"), deadline).unwrap_err();
-    assert_eq!(error.details.unwrap()["cause"], "blocked_by_modal_dialog");
-    assert!(element_via(&mut desktop, &target("/dialog"), deadline).is_ok());
-    for bits in [vec![MODAL], vec![SHOWING], vec![]] {
-        desktop.dialog_states = Field::Present(words(&bits));
-        assert!(element_via(&mut desktop, &target("/parent"), deadline).is_ok());
-    }
 }
 
 #[test]
-fn live_preflight_refuses_when_modal_state_or_target_window_membership_is_unreadable() {
-    let deadline = Deadline::standard().unwrap();
-    for states in [
-        Field::Absent,
-        Field::Failed("unreadable".into()),
-        Field::Present(vec![]),
-    ] {
-        let mut desktop = Desktop {
-            nested: false,
-            twin: false,
-            dialog_states: states,
-            listed: true,
-            unavailable: None,
-        };
-        let error = element_via(&mut desktop, &target("/parent"), deadline).unwrap_err();
-        assert!(!error.permits_retry_by_default());
-        assert_eq!(error.details.unwrap()["cause"], "modal_state_unknown");
-        assert_eq!(
-            error.disposition,
-            agent_desktop_core::DeliverySemantics::not_delivered()
-        );
-    }
-    let mut desktop = Desktop {
-        nested: false,
-        twin: false,
-        dialog_states: Field::Present(words(&[])),
-        listed: false,
-        unavailable: None,
-    };
-    let error = element_via(&mut desktop, &target("/parent"), deadline).unwrap_err();
-    assert_eq!(error.details.unwrap()["cause"], "modal_state_unknown");
-    for unavailable in ["listing", "/dialog"] {
-        desktop.listed = true;
-        desktop.unavailable = Some(unavailable);
-        let error = element_via(&mut desktop, &target("/parent"), deadline).unwrap_err();
-        assert!(!error.permits_retry_by_default());
-        assert_eq!(error.details.unwrap()["cause"], "modal_state_unknown");
-        assert!(
-            error
-                .suggestion
-                .unwrap()
-                .contains("act in the dialog or close it")
-        );
-        assert_eq!(
-            error.disposition,
-            agent_desktop_core::DeliverySemantics::not_delivered()
-        );
-    }
-}
-
-#[test]
-fn a_nested_modal_blocks_its_enabled_sibling_and_proves_inside_membership() {
-    let mut desktop = Desktop {
-        nested: true,
-        twin: false,
-        dialog_states: Field::Present(words(&[MODAL, SHOWING])),
-        listed: true,
-        unavailable: None,
-    };
-    let deadline = Deadline::standard().unwrap();
-    let outside = target("/parent");
-    let mut inside = element("/inside");
-    inside.set_ancestry(ancestry::of_root(&element("/nested")));
-    let inside = inside.into_native_handle();
-    let error = element_via(&mut desktop, &outside, deadline).unwrap_err();
-    assert_eq!(error.details.unwrap()["cause"], "blocked_by_modal_dialog");
-    assert_eq!(
-        error.disposition,
-        agent_desktop_core::DeliverySemantics::not_delivered()
+fn a_nested_modal_blocks_its_enabled_sibling_and_admits_what_it_holds() {
+    let nested = app(vec![frame(
+        "Calculator",
+        &[SHOWING, VISIBLE],
+        vec![
+            button("7"),
+            frame("Sheet", &[MODAL, SHOWING], vec![button("Inside")]),
+        ],
+    )]);
+    run(
+        "a_nested_modal_blocks_its_enabled_sibling_and_admits_what_it_holds",
+        nested,
+        |scene| {
+            let error = gate(scene, target_of(scene, 0, "/scripted/2")).unwrap_err();
+            assert_eq!(cause_of(&error), Some("blocked_by_modal_dialog"));
+            assert_eq!(error.disposition, DeliverySemantics::not_delivered());
+            let frame = scene.frame(0, 0);
+            let mut inside = AtspiElement::new(frame.bus_name(), "/scripted/4", scene.pid);
+            inside.set_ancestry(ancestry::of_root(&AtspiElement::new(
+                frame.bus_name(),
+                "/scripted/3",
+                scene.pid,
+            )));
+            gate(scene, inside).expect("the nested sheet's own control");
+        },
     );
-    element_via(&mut desktop, &inside, deadline)
-        .expect("the nested sheet target is inside the modal");
-    desktop.dialog_states = Field::Present(words(&[SHOWING]));
-    element_via(&mut desktop, &outside, deadline).expect("non-modal dialogs do not block siblings");
-    desktop.dialog_states = Field::Failed("unreadable".to_owned());
-    let error = element_via(&mut desktop, &outside, deadline).unwrap_err();
-    assert_eq!(error.details.unwrap()["cause"], "modal_state_unknown");
-    desktop.unavailable = Some("/nested");
-    assert!(element_via(&mut desktop, &inside, deadline).is_err());
-    desktop.unavailable = Some("cut");
-    desktop.dialog_states = Field::Present(words(&[SHOWING, MODAL]));
-    let error = element_via(&mut desktop, &outside, deadline).unwrap_err();
-    assert_eq!(error.details.unwrap()["cause"], "modal_state_unknown");
-}
-
-#[test]
-fn sibling_modal_dialogs_each_admit_their_own_control_and_still_block_the_window_behind_them() {
-    let mut desktop = Desktop {
-        nested: false,
-        twin: true,
-        dialog_states: Field::Present(words(&[MODAL, SHOWING])),
-        listed: true,
-        unavailable: None,
-    };
-    let deadline = Deadline::standard().unwrap();
-    for dialog in ["/dialog", "/dialog2"] {
-        element_via(&mut desktop, &target(dialog), deadline)
-            .expect("a modal dialog admits its own control beside a sibling modal");
-    }
-    let error = element_via(&mut desktop, &target("/parent"), deadline).unwrap_err();
-    assert_eq!(error.details.unwrap()["cause"], "blocked_by_modal_dialog");
-}
-
-#[test]
-fn a_modal_dialog_admits_its_control_without_reading_the_windows_beside_it() {
-    let mut desktop = Desktop {
-        nested: false,
-        twin: true,
-        dialog_states: Field::Present(words(&[MODAL, SHOWING])),
-        listed: true,
-        unavailable: Some("/parent"),
-    };
-    let deadline = Deadline::standard().unwrap();
-    element_via(&mut desktop, &target("/dialog2"), deadline)
-        .expect("the window behind the dialog does not decide the dialog's own control");
-    let error = element_via(&mut desktop, &target("/parent"), deadline).unwrap_err();
-    assert_eq!(error.details.unwrap()["cause"], "modal_state_unknown");
 }

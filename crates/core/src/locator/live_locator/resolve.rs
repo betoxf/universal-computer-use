@@ -1,8 +1,11 @@
+use super::incomplete_error::{
+    IncompleteLocator, has_deterministic_limit, has_transient_incompleteness,
+};
 use super::{
     LocatorResolution, LocatorResolveRequest, LocatorStats, ObservationRequest, ObservationRoot,
     ObservedObservation, validate_query, validate_request,
 };
-use crate::{AdapterError, AppError, ErrorCode, adapter::PlatformAdapter, locator::LocatorQuery};
+use crate::{AppError, adapter::PlatformAdapter, locator::LocatorQuery};
 use serde_json::json;
 use std::time::{Duration, Instant};
 
@@ -12,9 +15,13 @@ pub fn resolve_query(
     root: ObservationRoot<'_>,
     request: &LocatorResolveRequest,
 ) -> Result<LocatorResolution, AppError> {
-    resolve_query_from(adapter, query, request, |deadline| {
-        let observation_request =
-            ObservationRequest::locator_for_root(query, request, root, deadline).validate()?;
+    resolve_query_from(adapter, query, request, |deadline, read_names| {
+        let mut observation_request =
+            ObservationRequest::locator_for_root(query, request, root, deadline);
+        if read_names {
+            observation_request = observation_request.with_positional_name_evidence();
+        }
+        let observation_request = observation_request.validate()?;
         crate::tree::renderer_accessibility::observe_tree(adapter, root, &observation_request, None)
             .map(ObservedObservation::whole)
     })
@@ -27,7 +34,7 @@ pub(crate) fn resolve_query_from(
     adapter: &dyn PlatformAdapter,
     query: &LocatorQuery,
     request: &LocatorResolveRequest,
-    mut observe: impl FnMut(crate::Deadline) -> Result<ObservedObservation, AppError>,
+    mut observe: impl FnMut(crate::Deadline, bool) -> Result<ObservedObservation, AppError>,
 ) -> Result<LocatorResolution, AppError> {
     validate_query(query)?;
     validate_request(request)?;
@@ -36,20 +43,34 @@ pub(crate) fn resolve_query_from(
     let mut aggregate = LocatorStats::default();
     let mut last_incomplete = None;
     let mut selection_retry_used = false;
+    let mut read_positional_names = false;
+    let target = AttemptTarget {
+        adapter,
+        query,
+        request,
+    };
     loop {
         let remaining = deadline.remaining();
         if remaining.is_zero() {
-            return Err(transient_incomplete_timeout(deadline, &aggregate, last_incomplete).into());
+            return Err(
+                IncompleteLocator::Deadline(deadline, &aggregate, last_incomplete)
+                    .error()
+                    .into(),
+            );
         }
-        match observe(observation_deadline(request)).and_then(|observed| {
-            resolve_observed_attempt(adapter, query, observed, request, &mut aggregate)
+        match observe(observation_deadline(request), read_positional_names).and_then(|observed| {
+            resolve_observed_attempt(target, observed, !read_positional_names, &mut aggregate)
         }) {
-            Ok(mut resolution) => {
+            Ok(AttemptOutcome::RetryWithNames(stats)) => {
+                aggregate.merge_attempt(&stats);
+                read_positional_names = true;
+            }
+            Ok(AttemptOutcome::Resolved(mut resolution)) => {
                 resolution.stats.reads.counts.observation_attempts =
                     resolution.stats.reads.counts.observation_attempts.max(1);
                 if !resolution.meta.selection_complete && has_deterministic_limit(&resolution.stats)
                 {
-                    return Err(deterministic_limit_error(&resolution).into());
+                    return Err(IncompleteLocator::Search(&resolution).error().into());
                 }
                 if !resolution.meta.selection_complete
                     && has_transient_incompleteness(&resolution.stats)
@@ -57,11 +78,12 @@ pub(crate) fn resolve_query_from(
                     last_incomplete = Some(incomplete_evidence(&resolution));
                     aggregate.merge_attempt(&resolution.stats);
                     if deadline.is_expired() {
-                        return Err(transient_incomplete_timeout(
+                        return Err(IncompleteLocator::Deadline(
                             deadline,
                             &aggregate,
                             last_incomplete,
                         )
+                        .error()
                         .into());
                     }
                     let remaining = deadline.remaining();
@@ -69,7 +91,7 @@ pub(crate) fn resolve_query_from(
                     continue;
                 }
                 if !resolution.meta.selection_complete && requires_authoritative_result(request) {
-                    return Err(unknown_incomplete_error(&resolution).into());
+                    return Err(IncompleteLocator::Search(&resolution).error().into());
                 }
                 aggregate.merge_attempt(&resolution.stats);
                 aggregate.elapsed_us =
@@ -101,53 +123,10 @@ fn requires_authoritative_result(request: &LocatorResolveRequest) -> bool {
     request.materialization == super::LocatorMaterialization::SelectedMatches
         || !matches!(
             request.selection,
-            super::LocatorSelection::All { .. } | super::LocatorSelection::Count
+            super::LocatorSelection::All { .. }
+                | super::LocatorSelection::Limit(_)
+                | super::LocatorSelection::Count
         )
-}
-
-fn unknown_incomplete_error(resolution: &LocatorResolution) -> AdapterError {
-    AdapterError::timeout("Locator traversal returned incomplete evidence")
-        .with_suggestion("Retry with a narrower locator or a larger observation budget")
-        .with_details(json!({
-            "kind": "locator_incomplete",
-            "retryable": false,
-            "observed_matches": resolution.meta.total_matches,
-            "query_stats": resolution.stats,
-        }))
-        .with_disposition(crate::DeliverySemantics::not_delivered())
-}
-
-pub(super) fn has_deterministic_limit(stats: &LocatorStats) -> bool {
-    let limits = &stats.traversal.limits;
-    limits.node_hits > 0
-        || limits.edge_hits > 0
-        || limits.child_hits > 0
-        || limits.text_hits > 0
-        || limits.depth_hits > 0
-}
-
-fn has_transient_incompleteness(stats: &LocatorStats) -> bool {
-    stats.traversal.limits.child_count_changes > 0
-        || stats.reads.health.cannot_complete > 0
-        || stats.reads.health.deadline_exhausted > 0
-}
-
-fn deterministic_limit_error(resolution: &LocatorResolution) -> AdapterError {
-    AdapterError::new(
-        ErrorCode::Timeout,
-        "Locator traversal reached a deterministic observation budget",
-    )
-    .with_suggestion(
-        "Use a narrower locator, a shallower scope, or increase the matching observation budget",
-    )
-    .with_details(json!({
-        "kind": "locator_budget_limit",
-        "retryable": false,
-        "observed_matches": resolution.meta.total_matches,
-        "limits": resolution.stats.traversal.limits,
-        "query_stats": resolution.stats,
-    }))
-    .with_disposition(crate::DeliverySemantics::not_delivered())
 }
 
 fn incomplete_evidence(resolution: &LocatorResolution) -> serde_json::Value {
@@ -159,58 +138,75 @@ fn incomplete_evidence(resolution: &LocatorResolution) -> serde_json::Value {
     })
 }
 
-fn transient_incomplete_timeout(
-    deadline: crate::Deadline,
-    stats: &LocatorStats,
-    last_incomplete: Option<serde_json::Value>,
-) -> AdapterError {
-    AdapterError::timeout("Locator observation did not stabilize before its deadline")
-        .with_suggestion(
-            "Retry with a larger timeout or narrow the locator to a more stable subtree",
-        )
-        .with_details(json!({
-            "kind": "locator_transient_incomplete",
-            "retryable": true,
-            "timeout_ms": deadline.timeout_ms(),
-            "observation_attempts": stats.reads.counts.observation_attempts,
-            "last_incomplete": last_incomplete,
-            "query_stats": stats,
-        }))
-        .with_disposition(crate::DeliverySemantics::not_delivered())
+#[derive(Clone, Copy)]
+struct AttemptTarget<'a> {
+    adapter: &'a dyn PlatformAdapter,
+    query: &'a LocatorQuery,
+    request: &'a LocatorResolveRequest,
+}
+
+enum AttemptOutcome {
+    Resolved(LocatorResolution),
+    RetryWithNames(LocatorStats),
+}
+
+fn needs_positional_name_read(resolution: &LocatorResolution, tree: &super::ObservedTree) -> bool {
+    let has_tokenless_match = resolution.matches.iter().any(|matched| {
+        tree.nodes
+            .get(matched.document_order as usize)
+            .is_some_and(|node| node.evidence.identifiers.element_token().is_none())
+    });
+    has_tokenless_match
+        && tree.nodes.iter().any(|node| {
+            node.native_id_is_positional
+                && (node.evidence.name.is_unknown()
+                    || (node.evidence.value.is_unknown()
+                        && node
+                            .evidence
+                            .role
+                            .known()
+                            .is_some_and(|role| crate::tree::roles::is_mutable_value_role(role))))
+        })
 }
 
 fn resolve_observed_attempt(
-    adapter: &dyn PlatformAdapter,
-    query: &LocatorQuery,
+    target: AttemptTarget<'_>,
     observed: ObservedObservation,
-    request: &LocatorResolveRequest,
+    allow_name_retry: bool,
     aggregate: &mut LocatorStats,
-) -> Result<LocatorResolution, AppError> {
+) -> Result<AttemptOutcome, AppError> {
     let ObservedObservation { mut tree, scope } = observed;
     tree.stats.reads.counts.observation_attempts =
         tree.stats.reads.counts.observation_attempts.max(1);
     let evaluation_request = LocatorResolveRequest {
-        materialization: match request.materialization {
+        materialization: match target.request.materialization {
             super::LocatorMaterialization::SelectedMatches => super::LocatorMaterialization::None,
             other => other,
         },
-        ..*request
+        ..*target.request
     };
     let (mut resolution, tree) = super::evaluate::evaluate_locator_tree_in(
         tree,
         scope.as_ref(),
-        query,
+        target.query,
         &evaluation_request,
     )?;
-    if request.materialization == super::LocatorMaterialization::SelectedMatches {
-        if let Err(error) =
-            super::hydrate::selected_matches(adapter, query, request, &mut resolution, &tree)
-        {
+    if target.request.materialization == super::LocatorMaterialization::SelectedMatches {
+        if allow_name_retry && needs_positional_name_read(&resolution, &tree) {
+            return Ok(AttemptOutcome::RetryWithNames(resolution.stats));
+        }
+        if let Err(error) = super::hydrate::selected_matches(
+            target.adapter,
+            target.query,
+            target.request,
+            &mut resolution,
+            &tree,
+        ) {
             aggregate.merge_attempt(&resolution.stats);
             return Err(error);
         }
     }
-    Ok(resolution)
+    Ok(AttemptOutcome::Resolved(resolution))
 }
 
 fn observation_deadline(request: &LocatorResolveRequest) -> crate::Deadline {

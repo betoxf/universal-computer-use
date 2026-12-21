@@ -1,5 +1,5 @@
 use super::owner_request::{Answerer, Chunk, Reply, Request, TRANSFER_IDLE, Transfers};
-use crate::input::clipboard::incr::IncrSender;
+use crate::input::clipboard::owner::owner_request::IncrSender;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OwnerEvent {
@@ -13,12 +13,6 @@ pub(crate) enum OwnerEvent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Lost;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Ended {
-    Cleared,
-    ConnectionLost,
-}
-
 /// The owner's side of the X connection. Answering a requestor that has
 /// gone is not an error here: the server reports it as an event and the loop
 /// carries on.
@@ -30,15 +24,15 @@ pub(crate) trait Wire {
 
 /// Serves the selection until another client takes it or the connection is
 /// lost. There is no timer: an owner that is never asked stays an owner.
-pub(crate) fn serve(wire: &mut dyn Wire, answerer: &Answerer, chunk_bytes: usize) -> Ended {
+pub(crate) fn serve(wire: &mut dyn Wire, answerer: &Answerer, chunk_bytes: usize) {
     let mut transfers = Transfers::default();
     loop {
         let event = match wire.next_event() {
             Ok(event) => event,
-            Err(Lost) => return Ended::ConnectionLost,
+            Err(Lost) => return,
         };
         match event {
-            OwnerEvent::Cleared => return Ended::Cleared,
+            OwnerEvent::Cleared => return,
             OwnerEvent::Request(request) => {
                 transfers.expire(TRANSFER_IDLE);
                 let mut reply = answerer.answer(&request);

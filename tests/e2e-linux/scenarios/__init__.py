@@ -36,6 +36,7 @@ from scenarios import values
 from scenarios import wayland_actions
 from scenarios import wayland_focus
 from scenarios import wayland_input
+from scenarios import wayland_wlr
 from scenarios import zero_bounds
 from scenarios import controlled_targets
 from scenarios import gaps_decisions
@@ -77,5 +78,7 @@ __all__ = [
     "wayland_actions",
     "wayland_focus",
     "wayland_input",
+    "wayland_wlr",
     "zero_bounds",
 ]
+from scenarios import ref_replacement

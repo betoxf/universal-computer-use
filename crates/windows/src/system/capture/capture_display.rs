@@ -171,6 +171,7 @@ impl DibSection {
         unsafe {
             std::ptr::copy_nonoverlapping(self.bits, pixels.as_mut_ptr(), bytes);
         }
+        gdi_surface::mark_opaque(&mut pixels);
         Ok(pixels)
     }
 }
@@ -194,7 +195,7 @@ pub(in crate::system) mod fail_after_alloc {
     }
 
     pub(super) fn with<R>(run: impl FnOnce() -> R) -> R {
-        crate::system::fixture::test_support::with_flag(&ACTIVE, true, run)
+        crate::system::test_support::helpers::with_flag(&ACTIVE, true, run)
     }
 }
 

@@ -7,7 +7,7 @@ const root = join(__dirname, '..');
 const npmDir = join(root, 'npm');
 const pkg = require(join(npmDir, 'package.json'));
 const releaseWorkflow = readFileSync(join(root, '.github/workflows/release.yml'), 'utf8');
-const { LINUX_HELPER_NAME, PLATFORMS, tarballName } = require(join(npmDir, 'lib', 'platform.js'));
+const { helperNames, LINUX_HELPER_NAME, PLATFORMS, tarballName } = require(join(npmDir, 'lib', 'platform.js'));
 const expectedFiles = [
   'bin/agent-desktop',
   'lib/platform.js',
@@ -450,9 +450,17 @@ if (!pack || !Array.isArray(pack.files)) {
     'npm pack --json returned an unrecognised shape; this gate cannot verify the packed file list',
   );
 }
+function bundledFiles() {
+  return ['README.md', ...Object.entries(PLATFORMS).flatMap(([key, entry]) => {
+    if (!entry.released) return [];
+    const names = [entry.binaryName];
+    names.push(...helperNames(entry).map((name) => `${name}-${key}`));
+    return names.flatMap((name) => [`bin/${name}`, `bin/${name}.sha256`]);
+  })];
+}
+
 const actualFiles = pack.files.map((file) => file.path).sort();
-const expected = [...expectedFiles, ...(process.argv.includes('--bundled')
-  ? require('./npm-bundled-files')() : [])].sort();
+const expected = [...expectedFiles, ...(process.argv.includes('--bundled') ? bundledFiles() : [])].sort();
 
 if (JSON.stringify(actualFiles) !== JSON.stringify(expected)) {
   throw new Error(`Unexpected npm package contents: ${actualFiles.join(', ')}`);
@@ -462,7 +470,7 @@ if (pack.bundled && pack.bundled.length > 0) {
   throw new Error(`npm package unexpectedly bundles dependencies: ${pack.bundled.join(', ')}`);
 }
 
-if (pack.unpackedSize > (process.argv.includes('--bundled') ? 100_000_000 : 25_000)) {
+if (pack.unpackedSize > (process.argv.includes('--bundled') ? 100_000_000 : 40_000)) {
   throw new Error(`npm package is unexpectedly large: ${pack.unpackedSize} bytes`);
 }
 

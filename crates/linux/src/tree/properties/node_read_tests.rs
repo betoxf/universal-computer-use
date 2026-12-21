@@ -3,9 +3,9 @@ mod classification {
 
     use super::super::{field, read_children};
     use crate::tree::Field;
-    use crate::tree::live::test_support::{client_timeout, method_error};
+    use crate::tree::properties::absence::Liveness;
     use crate::tree::properties::absence::{UNKNOWN_INTERFACE, UNKNOWN_METHOD, UNKNOWN_OBJECT};
-    use crate::tree::properties::liveness::Liveness;
+    use crate::tree::test_support::helpers::{client_timeout, method_error};
 
     #[test]
     fn a_suspect_name_on_a_node_that_answers_stays_on_its_field() {
@@ -141,4 +141,150 @@ fn snapshot_reads_only_named_properties_without_bulk_or_unadvertised_reads() {
         0,
         "bulk property reads or unadvertised interfaces must never be invoked"
     );
+}
+
+#[test]
+fn a_query_read_skips_extents_without_counting_them_as_failures() {
+    use crate::tree::AtspiElement;
+    use crate::tree::properties::field::ReadPurpose;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use zbus::connection::Builder;
+
+    struct Accessible;
+    #[zbus::interface(name = "org.a11y.atspi.Accessible")]
+    impl Accessible {
+        fn get_role(&self) -> u32 {
+            43
+        }
+        fn get_role_name(&self) -> &str {
+            "push button"
+        }
+        fn get_state(&self) -> Vec<u32> {
+            crate::tree::test_support::helpers::words(&[8, 25])
+        }
+        fn get_interfaces(&self) -> Vec<String> {
+            vec![
+                "org.a11y.atspi.Accessible".into(),
+                "org.a11y.atspi.Component".into(),
+            ]
+        }
+        fn get_attributes(&self) -> std::collections::BTreeMap<String, String> {
+            std::collections::BTreeMap::new()
+        }
+        fn get_children(&self) -> Vec<(String, zbus::zvariant::OwnedObjectPath)> {
+            Vec::new()
+        }
+        #[zbus(property)]
+        fn name(&self) -> &str {
+            "Save"
+        }
+        #[zbus(property)]
+        fn description(&self) -> &str {
+            ""
+        }
+        #[zbus(property)]
+        fn child_count(&self) -> i32 {
+            0
+        }
+        #[zbus(property)]
+        fn accessible_id(&self) -> &str {
+            ""
+        }
+    }
+    struct Component(Arc<AtomicUsize>);
+    #[zbus::interface(name = "org.a11y.atspi.Component")]
+    impl Component {
+        fn get_extents(&self, _coordinates: u32) -> (i32, i32, i32, i32) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            (0, 0, 20, 20)
+        }
+    }
+    let extents = Arc::new(AtomicUsize::new(0));
+    let (near, far) = std::os::unix::net::UnixStream::pair().unwrap();
+    let (client, server) = zbus::block_on(futures_lite::future::zip(
+        Builder::async_io_unix_stream(near).p2p().build(),
+        Builder::async_io_unix_stream(far)
+            .server(zbus::Guid::generate())
+            .unwrap()
+            .p2p()
+            .serve_at("/node", Accessible)
+            .unwrap()
+            .serve_at("/node", Component(extents.clone()))
+            .unwrap()
+            .build(),
+    ));
+    let _server = server.unwrap();
+    let element = AtspiElement::new(":1.1", "/node", 1);
+    let (node, _) = zbus::block_on(super::read_node_for(
+        &client.unwrap(),
+        &element,
+        ReadPurpose::Query,
+    ))
+    .expect("a query read of a live node does not fault");
+    assert_eq!(extents.load(Ordering::SeqCst), 0);
+    assert!(matches!(node.extents, crate::tree::Field::NotRequested));
+    assert_eq!(node.failures(), Vec::new());
+    assert!(node.extents.is_unread() && !node.extents.is_failed());
+}
+
+#[test]
+fn an_advertised_interface_the_node_rejects_is_read_without_it_and_without_a_fault() {
+    use crate::tree::AtspiElement;
+    use zbus::connection::Builder;
+
+    struct Accessible;
+    #[zbus::interface(name = "org.a11y.atspi.Accessible")]
+    impl Accessible {
+        fn get_role(&self) -> u32 {
+            43
+        }
+        fn get_interfaces(&self) -> Vec<String> {
+            vec![
+                "org.a11y.atspi.Accessible".into(),
+                "org.a11y.atspi.Component".into(),
+            ]
+        }
+        #[zbus(property)]
+        fn name(&self) -> &str {
+            "Save"
+        }
+        #[zbus(property)]
+        fn description(&self) -> &str {
+            ""
+        }
+        #[zbus(property)]
+        fn child_count(&self) -> i32 {
+            0
+        }
+        #[zbus(property)]
+        fn accessible_id(&self) -> &str {
+            ""
+        }
+    }
+    let (near, far) = std::os::unix::net::UnixStream::pair().unwrap();
+    let (client, server) = zbus::block_on(futures_lite::future::zip(
+        Builder::async_io_unix_stream(near).p2p().build(),
+        Builder::async_io_unix_stream(far)
+            .server(zbus::Guid::generate())
+            .unwrap()
+            .p2p()
+            .serve_at("/node", Accessible)
+            .unwrap()
+            .build(),
+    ));
+    let _server = server.unwrap();
+    let node = zbus::block_on(super::read_node(
+        &client.unwrap(),
+        &AtspiElement::new(":1.1", "/node", 1),
+    ))
+    .expect("a rejected optional interface does not fault the node read");
+    assert_eq!(
+        node.properties.name.present().map(String::as_str),
+        Some("Save")
+    );
+    assert_eq!(node.traits.role.present(), Some(&43));
+    assert!(node.extents.is_failed());
 }

@@ -1,23 +1,14 @@
 use agent_desktop_core::tree::state;
 
 use super::*;
-use crate::system::process::toolkit_id::ToolkitId;
-use crate::system::x11::window::window_x11_state::WindowX11State;
+use crate::system::x11::protocol::WindowX11State;
 use crate::tree::element::ancestry::{self, Ancestry};
-use crate::tree::live::test_support::{read_of, words};
 use crate::tree::observe::node_evidence::evidence_for;
+use crate::tree::properties::toolkit_id::ToolkitId;
+use crate::tree::test_support::helpers::{read_of, rect, words};
 use crate::tree::vocabulary::role_numbers::PUSH_BUTTON;
-use crate::tree::vocabulary::state_bits::{ENABLED, SHOWING, VISIBLE};
+use crate::tree::vocabulary::states::{ENABLED, SHOWING, VISIBLE};
 use crate::tree::{AtspiElement, Extents, Field};
-
-fn rect(x: i32, y: i32, width: i32, height: i32) -> Extents {
-    Extents {
-        x,
-        y,
-        width,
-        height,
-    }
-}
 
 fn read_with(bits: &[u32], at: Option<Extents>) -> ObservedRead {
     let mut read = read_of(PUSH_BUTTON, "row", &[]);
@@ -54,12 +45,17 @@ fn window(node: Extents) -> Placement {
         node: Some(node),
         frame: Some(rect(0, 0, 420, 420)),
         x11: mapped(false),
+        transform: Some(crate::tree::placement::transform::Transform::at_for_test(
+            4,
+            (302, 260),
+            crate::tree::placement::transform::Space::Window,
+        )),
         ..Placement::default()
     }
 }
 
 fn state_in(read: &ObservedRead, placement: &Placement) -> agent_desktop_core::ElementState {
-    let evidence = evidence_for(read, &read.node.element);
+    let evidence = evidence_for(read, &read.node.element, "");
     live_state(read, &evidence, placement).expect("the state projects")
 }
 
@@ -174,7 +170,7 @@ fn an_iconified_frame_or_a_hidden_x11_window_makes_every_node_offscreen() {
 #[test]
 fn a_global_toolkit_keeps_its_extents_and_another_has_no_bounds_when_unprovable() {
     let mut read = read_with(&[ENABLED, VISIBLE, SHOWING], Some(rect(100, 137, 420, 34)));
-    let evidence = evidence_for(&read, &read.node.element);
+    let evidence = evidence_for(&read, &read.node.element, "");
     let global =
         live_element(&read, &evidence, &Placement::default(), true).expect("global projects");
     assert_eq!(global.bounds.map(|b| (b.x, b.y)), Some((100.0, 137.0)));
@@ -184,7 +180,7 @@ fn a_global_toolkit_keeps_its_extents_and_another_has_no_bounds_when_unprovable(
     assert_eq!(other.bounds, None);
 
     read.node.extents = Field::Absent;
-    let evidence = evidence_for(&read, &read.node.element);
+    let evidence = evidence_for(&read, &read.node.element, "");
     let other =
         live_element(&read, &evidence, &window(rect(0, 0, 420, 34)), false).expect("projects");
     assert_eq!(other.bounds, None);
@@ -194,6 +190,7 @@ fn gtk(version: &str) -> ToolkitId {
     ToolkitId {
         name: Some("GTK".to_owned()),
         version: Some(version.to_owned()),
+        ..Default::default()
     }
 }
 
@@ -206,6 +203,11 @@ fn on_screen_1280x800(mut placement: Placement) -> Placement {
 fn a_node_wholly_outside_every_display_is_offscreen_and_a_partly_visible_one_is_not() {
     let mut placed = on_screen_1280x800(window(rect(10, 10, 100, 40)));
     placed.toolkit = gtk("3.24.41");
+    placed.transform = Some(crate::tree::placement::transform::Transform::at_for_test(
+        4,
+        (0, 0),
+        crate::tree::placement::transform::Space::Screen,
+    ));
     let outside = read_with(
         &[ENABLED, VISIBLE, SHOWING],
         Some(rect(-308, -156, 100, 40)),
@@ -241,6 +243,11 @@ fn a_node_of_a_toolkit_without_global_position_is_judged_by_its_provable_rectang
         hidden: false,
         client_origin: (-308, -156),
     });
+    placed.transform = Some(crate::tree::placement::transform::Transform::at_for_test(
+        4,
+        (-308, -156),
+        crate::tree::placement::transform::Space::Window,
+    ));
     assert_eq!(derived_offscreen(&read, &placed), Some(true));
     placed.x11 = mapped(false);
     assert_eq!(derived_offscreen(&read, &placed), Some(false));
@@ -253,6 +260,7 @@ fn a_client_side_shadow_moves_the_pointer_rectangle_from_the_client_origin_insid
     placed.toolkit = ToolkitId {
         name: Some("GTK".to_owned()),
         version: Some("4.14.5".to_owned()),
+        ..Default::default()
     };
     placed.x11 = Some(WindowX11State {
         shadow: (61, 55, 0, 0),
@@ -264,4 +272,23 @@ fn a_client_side_shadow_moves_the_pointer_rectangle_from_the_client_origin_insid
     let aimed = pointer_rect(&read, &placed).expect("a pointer rectangle");
 
     assert_eq!((aimed.x, aimed.y), (114.0, 425.0));
+}
+
+#[test]
+fn a_scaled_window_places_logical_node_rectangles_in_physical_pixels() {
+    let mut read = read_with(&[VISIBLE, SHOWING, ENABLED], Some(rect(0, 0, 75, 44)));
+    read.node.extents = Field::Present(rect(0, 0, 75, 44));
+    for (scale, expected) in [(1, rect(318, 276, 75, 44)), (2, rect(334, 292, 150, 88))] {
+        let mut placement = window(rect(16, 16, 75, 44));
+        placement.transform = Some(crate::tree::placement::transform::Transform::at_for_test(
+            scale * 4,
+            (302, 260),
+            crate::tree::placement::transform::Space::Window,
+        ));
+        assert_eq!(
+            crate::tree::placement::visibility::pointer_extents(&read, &placement),
+            Some(expected),
+            "scale {scale}"
+        );
+    }
 }

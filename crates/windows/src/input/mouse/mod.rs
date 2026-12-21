@@ -261,7 +261,7 @@ pub(crate) mod fixture {
     pub(crate) fn modifier_events() -> Vec<(u16, bool)> {
         key_sink::recorded()
             .into_iter()
-            .map(|event| (event.vk, event.flags != 0))
+            .map(|event| (event.vk, event.flags & 0x0002 != 0))
             .collect()
     }
 

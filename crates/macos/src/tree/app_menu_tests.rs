@@ -1,5 +1,6 @@
 use super::*;
-use std::time::Duration;
+use crate::tree::surface_search::surface_limit_error;
+use agent_desktop_core::Deadline;
 
 #[test]
 fn only_complete_menu_root_absence_gets_a_typed_surface_error() {
@@ -57,62 +58,50 @@ fn current_identity() -> crate::system::process::process_identity::ProcessIdenti
 #[test]
 fn menu_observation_retries_native_transience_but_not_deterministic_incompleteness() {
     let mut reads = 0;
-    let result = observe(
-        current_identity(),
-        Instant::now() + Duration::from_secs(1),
-        || {
-            reads += 1;
-            if reads == 1 {
-                Err(surface_read::map_error(
-                    "AXRole",
-                    accessibility_sys::kAXErrorCannotComplete,
-                ))
-            } else {
-                Ok("fresh menu")
-            }
-        },
-    );
+    let result = observe(current_identity(), Deadline::after(1000).unwrap(), || {
+        reads += 1;
+        if reads == 1 {
+            Err(surface_read::map_error(
+                "AXRole",
+                accessibility_sys::kAXErrorCannotComplete,
+            ))
+        } else {
+            Ok("fresh menu")
+        }
+    });
     assert_eq!(result.unwrap(), "fresh menu");
     assert_eq!(reads, 2);
     let mut reads = 0;
-    let error = observe(
-        current_identity(),
-        Instant::now() + Duration::from_secs(1),
-        || {
-            reads += 1;
-            match reads {
-                1 | 3 => Err(surface_read::map_error(
-                    "AXRole",
-                    accessibility_sys::kAXErrorInvalidUIElement,
-                )),
-                2 => Err(surface_read::map_error(
-                    "AXRole",
-                    accessibility_sys::kAXErrorCannotComplete,
-                )),
-                _ => Ok("must not reacquire again"),
-            }
-        },
-    )
+    let error = observe(current_identity(), Deadline::after(1000).unwrap(), || {
+        reads += 1;
+        match reads {
+            1 | 3 => Err(surface_read::map_error(
+                "AXRole",
+                accessibility_sys::kAXErrorInvalidUIElement,
+            )),
+            2 => Err(surface_read::map_error(
+                "AXRole",
+                accessibility_sys::kAXErrorCannotComplete,
+            )),
+            _ => Ok("must not reacquire again"),
+        }
+    })
     .unwrap_err();
     assert_eq!(reads, 3);
     assert!(!error.permits_retry_by_default());
     assert_eq!(error.details.unwrap()["menu_root_reacquired"], true);
     for expected in [surface_limit_error(), invalid_root_error()] {
         let mut attempts = 0;
-        let error = observe::<()>(
-            current_identity(),
-            Instant::now() + Duration::from_secs(1),
-            || {
-                attempts += 1;
-                assert_eq!(attempts, 1);
-                Err(expected.clone())
-            },
-        )
+        let error = observe::<()>(current_identity(), Deadline::after(1000).unwrap(), || {
+            attempts += 1;
+            assert_eq!(attempts, 1);
+            Err(expected.clone())
+        })
         .unwrap_err();
         assert_eq!(error.details, expected.details);
         assert!(!error.permits_retry_by_default());
     }
-    let error = observe::<()>(current_identity(), Instant::now(), || {
+    let error = observe::<()>(current_identity(), Deadline::after(0).unwrap(), || {
         panic!("expired observation must not read a menu")
     })
     .unwrap_err();
@@ -144,15 +133,11 @@ fn terminal_menu_errors_are_not_retried() {
         ),
     ] {
         let mut reads = 0;
-        let error = observe::<()>(
-            current_identity(),
-            Instant::now() + Duration::from_secs(1),
-            || {
-                reads += 1;
-                assert_eq!(reads, 1);
-                Err(AdapterError::new(code.clone(), "terminal").with_details(details.clone()))
-            },
-        )
+        let error = observe::<()>(current_identity(), Deadline::after(1000).unwrap(), || {
+            reads += 1;
+            assert_eq!(reads, 1);
+            Err(AdapterError::new(code.clone(), "terminal").with_details(details.clone()))
+        })
         .unwrap_err();
         assert_eq!(error.code, code);
         assert_eq!(reads, 1);
@@ -176,7 +161,7 @@ fn process_exit_rejects_menu_reads_before_and_after_observation() {
             child.wait().unwrap();
         }
         let mut reads = 0;
-        let error = observe(identity, Instant::now() + Duration::from_secs(1), || {
+        let error = observe(identity, Deadline::after(1000).unwrap(), || {
             reads += 1;
             assert_ne!(phase, "before");
             child.kill().unwrap();
@@ -198,19 +183,23 @@ fn process_exit_rejects_menu_reads_before_and_after_observation() {
 #[test]
 fn open_menu_ids_follow_unfiltered_menubar_provenance() {
     let discover = |selected: &[u8]| {
+        let items = vec![
+            ("app/menubar/children/0".into(), 10),
+            ("app/menubar/children/1".into(), 20),
+            ("app/menubar/children/2".into(), 30),
+        ];
         open_menubar_menus_with(
-            &0_u8,
-            |node| {
+            items,
+            &mut |node| {
                 Ok(match node {
-                    0 => vec![10, 20, 30],
                     10 => vec![11, 12],
                     20 => vec![21, 22],
                     30 => vec![31, 32],
-                    _ => unreachable!(),
+                    _ => vec![],
                 })
             },
-            |node| Ok(selected.contains(node)),
-            |node| Ok(node % 10 == 2),
+            &mut |node| Ok(selected.contains(node)),
+            &mut |node| Ok(node % 10 == 2),
         )
         .unwrap()
     };
@@ -224,151 +213,107 @@ fn open_menu_ids_follow_unfiltered_menubar_provenance() {
 
 #[test]
 fn incomplete_selected_menu_children_cannot_produce_an_empty_or_partial_inventory() {
+    let items = vec![
+        ("app/menubar/children/0".into(), 1_u8),
+        ("app/menubar/children/1".into(), 2_u8),
+    ];
     let error = open_menubar_menus_with(
-        &0_u8,
-        |node| match node {
-            0 => Ok(vec![1, 2]),
+        items,
+        &mut |node| match node {
             1 => Ok(vec![3]),
             _ => Err(surface_limit_error()),
         },
-        |_| Ok(true),
-        |_| Ok(true),
+        &mut |_| Ok(true),
+        &mut |_| Ok(true),
     )
     .unwrap_err();
     assert_eq!(error.details.unwrap()["complete"], false);
 }
 
-#[test]
-fn surface_node_limit_is_explicitly_incomplete() {
-    let error = surface_limit_error();
+const DIRECT_MENU: &str = "app/extras-menubar/children/0/children/0";
+const GROUPED_MENU: &str = "app/extras-menubar/children/0/children/0/children/0";
 
-    assert_eq!(error.code, ErrorCode::AppUnresponsive);
-    assert_eq!(error.details.expect("limit details")["complete"], false);
+fn extras_menus(
+    node: impl FnMut(&u8) -> Result<MenuBarNode, AdapterError>,
+    selected: &'static [u8],
+    is_menu: impl FnMut(&u8) -> Result<bool, AdapterError>,
+) -> Vec<(String, u8)> {
+    let (mut node, mut is_menu) = (node, is_menu);
+    let mut selected = |value: &u8| Ok(selected.contains(value));
+    let mut children = children_of;
+    let items = status_items_with(&0, "app/extras-menubar", &mut children, &mut node).unwrap();
+    open_menubar_menus_with(items, &mut children, &mut selected, &mut is_menu).unwrap()
 }
 
-#[test]
-fn menus_beyond_eight_wrappers_remain_discoverable() {
-    let deadline = Instant::now() + std::time::Duration::from_secs(5);
-    for target_depth in [9, 11, 30] {
-        let found = find_menu_descendant_with(0, "app".into(), deadline, |depth| {
-            Ok((*depth == target_depth, vec![depth + 1]))
-        })
-        .unwrap();
-        assert_eq!(found.map(|(_, node)| node), Some(target_depth));
-    }
+fn children_of(value: &u8) -> Result<Vec<u8>, AdapterError> {
+    Ok(match value {
+        0 => vec![1],
+        1 => vec![2],
+        2 => vec![3],
+        _ => vec![],
+    })
 }
 
-#[test]
-fn cyclic_menu_search_remains_bounded_and_explicitly_incomplete() {
-    let mut reads = 0;
-    let error = find_menu_descendant_with(
-        0,
-        "app".into(),
-        Instant::now() + std::time::Duration::from_secs(5),
-        |node| {
-            reads += 1;
-            Ok((false, vec![*node]))
-        },
-    )
-    .unwrap_err();
-    assert_eq!(reads, MAX_SURFACE_NODES);
-    assert_eq!(error.details.unwrap()["complete"], false);
-}
-
-#[test]
-fn expired_menu_search_never_reads_a_node() {
-    let result = find_menu_descendant_with::<()>((), "app".into(), Instant::now(), |_| {
-        panic!("expired search must not call AX")
-    });
-    assert_eq!(result.unwrap_err().code, ErrorCode::Timeout);
-}
-
-#[test]
-fn incomplete_content_branch_does_not_hide_a_menu_in_a_sibling() {
-    let result = find_menu_descendant_with(
-        0,
-        "app".into(),
-        Instant::now() + std::time::Duration::from_secs(5),
-        |node| match node {
-            0 => Ok((false, vec![1, 2])),
-            1 => Err(surface_limit_error()),
-            2 => Ok((true, vec![])),
-            _ => unreachable!(),
-        },
-    );
-    assert_eq!(result.unwrap(), Some(("app/children/1".into(), 2)));
-}
-
-#[test]
-fn an_incomplete_branch_cannot_prove_menu_absence() {
-    let result = find_menu_descendant_with(
-        0,
-        "app".into(),
-        Instant::now() + std::time::Duration::from_secs(5),
-        |node| match node {
-            0 => Ok((false, vec![1, 2])),
-            1 => Err(surface_limit_error()),
-            _ => Ok((false, vec![])),
-        },
-    );
-    assert_eq!(result.unwrap_err().details.unwrap()["complete"], false);
-}
-
-#[test]
-fn shallow_menu_precedes_unbounded_content_and_permission_errors_stay_terminal() {
-    let deadline = Instant::now() + std::time::Duration::from_secs(5);
-    let found = find_menu_descendant_with(0, "app".into(), deadline, |node| match node {
-        0 => Ok((false, vec![1, 2])),
-        1 => Ok((false, vec![1])),
-        _ => Ok((true, vec![])),
-    });
-    assert_eq!(found.unwrap(), Some(("app/children/1".into(), 2)));
-    let denied = find_menu_descendant_with(0, "app".into(), deadline, |node| match node {
-        0 => Ok((false, vec![1, 2])),
-        1 => Err(AdapterError::new(ErrorCode::PermDenied, "denied")),
-        _ => panic!("permission failure must stop all further AX reads"),
-    });
-    assert_eq!(denied.unwrap_err().code, ErrorCode::PermDenied);
-}
-
-#[test]
-fn invalidated_menu_roots_are_reacquired_once_and_permission_errors_are_terminal() {
-    use accessibility_sys::{kAXErrorAPIDisabled, kAXErrorInvalidUIElement};
-    for (ax_error, failures) in [
-        (kAXErrorInvalidUIElement, 1),
-        (kAXErrorInvalidUIElement, 2),
-        (kAXErrorAPIDisabled, 1),
-    ] {
-        let mut reads = 0;
-        let result = reacquire_once(
-            Instant::now() + std::time::Duration::from_secs(1),
-            &mut false,
-            || {
-                reads += 1;
-                if reads <= failures {
-                    Err(AdapterError::new(ErrorCode::PermDenied, "read failed")
-                        .with_details(serde_json::json!({ "ax_error": ax_error })))
-                } else {
-                    Ok("fresh root")
-                }
-            },
-        );
-        if ax_error == kAXErrorAPIDisabled {
-            assert_eq!(reads, 1);
-            assert_eq!(result.unwrap_err().code, ErrorCode::PermDenied);
+fn items_among(
+    items: &'static [u8],
+    wrappers: &'static [u8],
+) -> impl FnMut(&u8) -> Result<MenuBarNode, AdapterError> {
+    move |value| {
+        Ok(if items.contains(value) {
+            MenuBarNode::Item
+        } else if wrappers.contains(value) {
+            MenuBarNode::Wrapper
         } else {
-            assert_eq!(reads, 2);
-            if failures == 1 {
-                assert_eq!(result.unwrap(), "fresh root");
-            } else {
-                let error = result.unwrap_err();
-                assert_eq!(error.code, ErrorCode::AppUnresponsive);
-                let details = error.details.unwrap();
-                assert_eq!(details["complete"], false);
-                assert_eq!(details["menu_root_reacquired"], true);
-                assert_eq!(details["retryable"], false);
-                assert_eq!(details["ax_error"], kAXErrorInvalidUIElement);
-            }
-        }
+            MenuBarNode::Other
+        })
     }
+}
+
+fn bounds(width: f64) -> agent_desktop_core::Rect {
+    agent_desktop_core::Rect {
+        x: 401.0,
+        y: 187.0,
+        width,
+        height: 200.0,
+    }
+}
+
+#[test]
+fn a_selected_extras_status_item_reports_its_open_menu() {
+    let hidden = bounds(300.0);
+    let direct = extras_menus(items_among(&[1], &[]), &[1], |v| Ok(*v == 2));
+    let grouped = extras_menus(items_among(&[2], &[1]), &[2], |v| Ok(*v == 3));
+    let closed = extras_menus(items_among(&[1], &[]), &[], |v| Ok(*v == 2));
+    let invisible = extras_menus(items_among(&[1], &[]), &[1], |_| {
+        Ok(menu_visible(None, Some(true), Some(hidden)))
+    });
+
+    assert_eq!(direct, [(DIRECT_MENU.into(), 2)]);
+    assert_eq!(grouped, [(GROUPED_MENU.into(), 3)]);
+    assert!(closed.is_empty());
+    assert!(invisible.is_empty());
+}
+
+#[test]
+fn extras_bar_node_accepts_both_status_item_roles_and_grouping_wrappers() {
+    for role in ["AXMenuBarItem", "AXMenuItem"] {
+        assert_eq!(extras_bar_node(Some(role)), MenuBarNode::Item);
+    }
+    for role in ["AXGroup", "AXGenericElement", "AXSplitGroup"] {
+        assert_eq!(extras_bar_node(Some(role)), MenuBarNode::Wrapper);
+    }
+    assert_eq!(extras_bar_node(Some("AXButton")), MenuBarNode::Other);
+    assert_eq!(extras_bar_node(None), MenuBarNode::Other);
+}
+
+#[test]
+fn a_menu_needs_visible_bounds_to_count_as_open() {
+    let open = bounds(300.0);
+    let empty = bounds(0.0);
+
+    assert!(menu_visible(None, Some(false), Some(open)));
+    assert!(!menu_visible(Some(false), Some(false), Some(open)));
+    assert!(!menu_visible(None, Some(true), Some(open)));
+    assert!(!menu_visible(None, None, None));
+    assert!(!menu_visible(Some(true), Some(false), Some(empty)));
 }

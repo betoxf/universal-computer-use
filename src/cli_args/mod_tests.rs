@@ -207,3 +207,36 @@ fn snapshot_args_batch_json_defaults_timeout_and_force_electron_a11y_when_absent
     assert_eq!(args.timeout_ms, None);
     assert!(!args.force_electron_a11y);
 }
+
+#[test]
+fn get_and_is_accept_timeout_ms_and_default_to_none() {
+    use clap::Parser;
+    assert_eq!(
+        GetArgs::try_parse_from(["get", "@s1:e1"])
+            .unwrap()
+            .timeout_ms,
+        None
+    );
+    assert_eq!(
+        GetArgs::try_parse_from(["get", "@s1:e1", "--timeout-ms", "1500"])
+            .unwrap()
+            .timeout_ms,
+        Some(1500)
+    );
+    assert_eq!(
+        IsArgs::try_parse_from(["is", "@s1:e1", "--timeout-ms", "0"])
+            .unwrap()
+            .timeout_ms,
+        Some(0)
+    );
+}
+
+#[test]
+fn close_app_and_list_surfaces_accept_window_id() {
+    use clap::Parser;
+    let close =
+        system::CloseAppArgs::try_parse_from(["close-app", "Notes", "--window-id", "w-9"]).unwrap();
+    assert_eq!(close.window_id.as_deref(), Some("w-9"));
+    let list = ListSurfacesArgs::try_parse_from(["list-surfaces", "--window-id", "w-9"]).unwrap();
+    assert_eq!(list.window_id.as_deref(), Some("w-9"));
+}

@@ -29,3 +29,28 @@ fn a_disarmed_state_reports_delivery_without_an_emergency_release() {
     assert_eq!(error.suggestion.as_deref(), Some(SUGGESTION));
     assert!(!state.should_release());
 }
+
+#[test]
+fn a_focus_refusal_after_a_delivered_chunk_is_worded_as_lost_on_x11_too() {
+    let gone = || crate::input::physical::frame_active::window_inactive(Some(false));
+
+    let lost = ReleaseState::resumed(2, true).enrich_error(gone(), SUGGESTION);
+    assert_eq!(lost.details.as_ref().expect("details")["cause"], "lost");
+    assert_eq!(
+        lost.disposition.delivery(),
+        DeliveryDisposition::DeliveredUnverified
+    );
+    assert!(
+        lost.message
+            .contains("could no longer be confirmed active while keys were being sent"),
+        "{}",
+        lost.message
+    );
+
+    let untouched = ReleaseState::default().enrich_error(gone(), SUGGESTION);
+    assert_eq!(
+        untouched.disposition.delivery(),
+        DeliveryDisposition::NotDelivered
+    );
+    assert!(untouched.message.contains("so no key was sent"));
+}

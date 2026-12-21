@@ -3,7 +3,7 @@ use zbus::zvariant::OwnedObjectPath;
 
 use super::focused;
 use crate::tree::AtspiElement;
-use crate::tree::vocabulary::state_bits::{EDITABLE, FOCUSED};
+use crate::tree::vocabulary::states::{EDITABLE, FOCUSED};
 
 const OWNER: &str = "org.agentdesktop.FocusFixture";
 
@@ -211,4 +211,182 @@ fn focus_state_bus_timeouts_keep_the_platform_cause() {
             .unwrap()
             .contains("fixture state timeout")
     );
+}
+
+mod grab_seam {
+    use agent_desktop_core::{Deadline, DeliverySemantics, ErrorCode};
+
+    use super::super::{grab, read};
+    use crate::tree::AtspiElement;
+    use crate::tree::test_support::atspi_seam::{AtspiSeam, Scene, drive};
+    use crate::tree::test_support::scripted_tree::{Grab, ScriptedApp, ScriptedNode};
+    use crate::tree::vocabulary::states::{SHOWING, VISIBLE};
+
+    const PREFIX: &str = "input::physical::keyboard_focus::tests::grab_seam::";
+
+    fn app(grab: Grab) -> ScriptedApp {
+        let mut entry = ScriptedNode::frame("Entry", &[SHOWING, VISIBLE]);
+        entry.grab = grab;
+        let mut frame = ScriptedNode::frame("Window", &[SHOWING, VISIBLE]);
+        frame.children = vec![entry];
+        ScriptedApp {
+            name: "grab-app".to_owned(),
+            frames: vec![frame],
+        }
+    }
+
+    fn nothing(_: &AtspiSeam) -> ((), Vec<(String, String)>) {
+        ((), Vec::new())
+    }
+
+    fn entry(scene: &Scene) -> AtspiElement {
+        let frame = scene.frame(0, 0);
+        let mut entry = AtspiElement::new(frame.bus_name(), "/scripted/2", scene.pid);
+        entry.set_ancestry(crate::tree::element::ancestry::of_root(&frame));
+        entry
+    }
+
+    fn run(name: &str, grab_script: Grab, check: impl FnOnce(&Scene, &AtspiElement)) {
+        drive(
+            &format!("{PREFIX}{name}"),
+            &[app(grab_script)],
+            nothing,
+            |scene| {
+                check(scene, &entry(scene));
+            },
+        );
+    }
+
+    fn short() -> Deadline {
+        Deadline::after(1_500).expect("a deadline")
+    }
+
+    fn roomy() -> Deadline {
+        Deadline::after(60_000).expect("a deadline")
+    }
+
+    #[test]
+    fn a_grab_the_toolkit_answers_takes_the_focus_the_read_sees() {
+        run(
+            "a_grab_the_toolkit_answers_takes_the_focus_the_read_sees",
+            Grab::Granted,
+            |scene, entry| {
+                assert!(!read(&scene.bus, entry, short()).expect("a read"));
+                grab(&scene.bus, entry, short()).expect("answered");
+                assert!(read(&scene.bus, entry, short()).expect("a read"));
+            },
+        );
+    }
+
+    #[test]
+    fn a_grab_whose_reply_never_comes_is_uncertain_not_delivered_and_names_the_focus_outcome() {
+        run(
+            "a_grab_whose_reply_never_comes_is_uncertain_not_delivered_and_names_the_focus_outcome",
+            Grab::Hangs,
+            |scene, entry| {
+                let error = grab(&scene.bus, entry, short()).expect_err("no reply");
+                assert_eq!(error.code, ErrorCode::Timeout);
+                assert_eq!(error.disposition, DeliverySemantics::uncertain());
+                let details = error.details.as_ref().expect("details");
+                assert_eq!(details["focus_outcome"], "uncertain");
+                assert_eq!(details["physical_delivery_started"], false);
+            },
+        );
+    }
+
+    #[test]
+    fn a_grab_the_toolkit_refuses_with_an_error_reply_is_a_clean_refusal() {
+        run(
+            "a_grab_the_toolkit_refuses_with_an_error_reply_is_a_clean_refusal",
+            Grab::Refuses,
+            |scene, entry| {
+                let error = grab(&scene.bus, entry, roomy()).expect_err("refused");
+                assert_eq!(error.disposition, DeliverySemantics::not_delivered());
+                assert_eq!(
+                    error.details.as_ref().expect("details")["check"],
+                    "target_focus"
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn a_grab_answered_but_never_shown_is_delivered_unverified_with_the_focus_outcome_uncertain() {
+        run(
+            "a_grab_answered_but_never_shown_is_delivered_unverified_with_the_focus_outcome_uncertain",
+            Grab::Ignored,
+            |scene, entry| {
+                let lease = agent_desktop_core::InteractionLease::guarded(
+                    Deadline::after(10_000).expect("a deadline"),
+                    (),
+                )
+                .expect("a lease");
+                let world =
+                    crate::input::physical::target_world::LiveWorld::new(&scene.bus, &lease);
+                let error = super::super::prepare(
+                    &world,
+                    entry,
+                    agent_desktop_core::InteractionPolicy::headed(),
+                    Deadline::after(10_000).unwrap(),
+                )
+                .expect_err("the focus never showed");
+                assert_eq!(error.disposition, DeliverySemantics::delivered_unverified());
+                let details = error.details.as_ref().expect("details");
+                assert_eq!(details["focus_outcome"], "uncertain");
+                assert_eq!(details["physical_delivery_started"], false);
+                assert_eq!(details["check"], "target_focus");
+            },
+        );
+    }
+
+    #[test]
+    fn a_grab_the_toolkit_honours_lets_the_keys_go() {
+        run(
+            "a_grab_the_toolkit_honours_lets_the_keys_go",
+            Grab::Granted,
+            |scene, entry| {
+                let lease = agent_desktop_core::InteractionLease::guarded(
+                    Deadline::after(10_000).expect("a deadline"),
+                    (),
+                )
+                .expect("a lease");
+                let world =
+                    crate::input::physical::target_world::LiveWorld::new(&scene.bus, &lease);
+                super::super::prepare(
+                    &world,
+                    entry,
+                    agent_desktop_core::InteractionPolicy::headed(),
+                    Deadline::after(10_000).unwrap(),
+                )
+                .expect("focused after the grab");
+            },
+        );
+    }
+
+    #[test]
+    fn a_session_with_no_runtime_directory_refuses_before_the_grab() {
+        drive(
+            &format!("{PREFIX}a_session_with_no_runtime_directory_refuses_before_the_grab"),
+            &[app(Grab::Granted)],
+            |_| ((), vec![("XDG_RUNTIME_DIR".to_owned(), String::new())]),
+            |scene| {
+                let entry = entry(scene);
+                let lease = agent_desktop_core::InteractionLease::guarded(short(), ()).unwrap();
+                let world =
+                    crate::input::physical::target_world::LiveWorld::new(&scene.bus, &lease);
+                let error = crate::input::physical::target_keyboard::target_steps(
+                    &world,
+                    &entry,
+                    &agent_desktop_core::Action::TypeText("x".to_owned()),
+                    agent_desktop_core::InteractionPolicy::headed(),
+                    short(),
+                )
+                .expect_err("nothing can record held input");
+                let details = error.details.as_ref().expect("details");
+                assert_eq!(details["cause"], "held_input_unrecorded");
+                assert_eq!(error.disposition, DeliverySemantics::not_delivered());
+                assert!(!read(&scene.bus, &entry, short()).expect("the grab never went"));
+            },
+        );
+    }
 }

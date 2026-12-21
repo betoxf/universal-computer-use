@@ -3,9 +3,9 @@ use crate::input::clipboard::set_content;
 use crate::system::capture::capture_test_support::{
     HomeIsolation, install_windows_private_file, sample_png, with_restored_clipboard,
 };
-use crate::system::fixture::test_time::deadline;
 use crate::system::private_file::WindowsPrivateFile;
-use crate::tree::fixture::bootstrap;
+use crate::system::test_support::apartment::bootstrap;
+use crate::system::test_support::test_time::deadline;
 use agent_desktop_core::commands::clipboard_get::{self, ClipboardGetArgs};
 use agent_desktop_core::commands::screenshot::{self, ScreenshotArgs};
 use agent_desktop_core::{
@@ -74,7 +74,6 @@ fn clipboard_image_default_path_travels_private_seam_reparse_and_owner() {
         let _ = refused;
 
         std::fs::remove_dir(&tmp_junction).expect("remove junction");
-        std::fs::create_dir_all(&tmp_junction).expect("real tmp");
         let image = clipboard_get::execute(
             ClipboardGetArgs {
                 format: Some(ClipboardFormat::Image),

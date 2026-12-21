@@ -78,6 +78,7 @@ impl SystemOps for MaterializeMissAdapter {}
 #[test]
 fn materialization_timeout_uses_the_wait_timeout_envelope() {
     let _guard = HomeGuard::new();
+    let _clock = crate::wait::deadline::VirtualClock::freeze();
     let error = execute(
         WaitSelectorInput {
             timeout_ms: 30,
@@ -99,6 +100,7 @@ fn materialization_timeout_uses_the_wait_timeout_envelope() {
 #[test]
 fn appearance_window_not_found_swallowed_until_timeout() {
     let _guard = HomeGuard::new();
+    let _clock = crate::wait::deadline::VirtualClock::freeze();
     let err = execute(
         WaitSelectorInput {
             timeout_ms: 50,
@@ -116,6 +118,7 @@ fn appearance_window_not_found_swallowed_until_timeout() {
 #[test]
 fn appearance_element_not_found_without_retry_evidence_fails_fast() {
     let _guard = HomeGuard::new();
+    let _clock = crate::wait::deadline::VirtualClock::freeze();
     let err = execute(
         WaitSelectorInput {
             timeout_ms: 50,
@@ -133,7 +136,7 @@ fn appearance_element_not_found_without_retry_evidence_fails_fast() {
 #[test]
 fn incomplete_locator_timeout_is_polled_until_wait_deadline() {
     let _guard = HomeGuard::new();
-    let started = std::time::Instant::now();
+    let clock = crate::wait::deadline::VirtualClock::freeze();
     let err = execute(
         WaitSelectorInput {
             timeout_ms: 50,
@@ -147,7 +150,7 @@ fn incomplete_locator_timeout_is_polled_until_wait_deadline() {
     .unwrap_err();
 
     assert_eq!(err.code(), "TIMEOUT");
-    assert!(started.elapsed() >= std::time::Duration::from_millis(40));
+    assert!(clock.elapsed() >= std::time::Duration::from_millis(50));
     let AppError::Adapter(error) = err else {
         panic!("expected adapter error");
     };
@@ -200,6 +203,7 @@ fn zero_timeout_persists_a_diagnostic_snapshot() {
 #[test]
 fn materialization_miss_retains_its_fresh_snapshot_for_timeout() {
     let _guard = HomeGuard::new();
+    let _clock = crate::wait::deadline::VirtualClock::freeze();
     let error = execute(
         WaitSelectorInput {
             timeout_ms: 30,
@@ -267,16 +271,45 @@ impl InputOps for DisappearingWindowAdapter {}
 impl SystemOps for DisappearingWindowAdapter {}
 
 #[test]
+fn zero_timeout_gone_wait_observes_once_and_reports_the_missing_app() {
+    let _guard = HomeGuard::new();
+    let adapter = ErrorThenTreeAdapter::default();
+    let value = execute(
+        WaitSelectorInput {
+            timeout_ms: 0,
+            ..base_input("button:spinner", true)
+        },
+        &adapter,
+        &CommandContext::default(),
+    )
+    .expect("an app that is already gone satisfies a wait-for-gone with no time left");
+    assert_eq!(value["gone"], true);
+    assert_eq!(value["target_absent"], true);
+    assert_eq!(
+        adapter.calls.load(Ordering::SeqCst),
+        1,
+        "a zero-timeout wait reads the state once before it reports"
+    );
+}
+
+#[test]
 fn gone_wait_requires_window_absence_after_accessibility_disappears() {
     let _guard = HomeGuard::new();
-    for (kind, disappears, expected) in [
-        ("window_without_accessibility_element", true, None),
+    let _clock = crate::wait::deadline::VirtualClock::freeze();
+    for (kind, disappears, expected, timeout_ms) in [
+        ("window_without_accessibility_element", true, None, 10_000),
         (
             "window_without_accessibility_element",
             false,
             Some("TIMEOUT"),
+            250,
         ),
-        ("unsupported_surface", true, Some("ACTION_NOT_SUPPORTED")),
+        (
+            "unsupported_surface",
+            true,
+            Some("ACTION_NOT_SUPPORTED"),
+            10_000,
+        ),
     ] {
         let adapter = DisappearingWindowAdapter {
             inventories: AtomicUsize::new(0),
@@ -286,7 +319,7 @@ fn gone_wait_requires_window_absence_after_accessibility_disappears() {
         let result = execute(
             WaitSelectorInput {
                 window_id: Some("w-1".into()),
-                timeout_ms: 250,
+                timeout_ms,
                 ..base_input("button:Close", true)
             },
             &adapter,

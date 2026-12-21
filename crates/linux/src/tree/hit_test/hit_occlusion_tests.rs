@@ -1,6 +1,7 @@
 use super::*;
 use crate::system::x11::FrameExtents;
-use crate::tree::hit_test::tests::{rect, stacked, windowing};
+use crate::tree::hit_test::tests::{stacked, windowing};
+use crate::tree::test_support::helpers::rect;
 
 const TARGET: u32 = 10;
 const POINT: (i32, i32) = (310, 154);
@@ -88,7 +89,7 @@ fn managed_stack_and_desktop_contract() {
 }
 
 #[test]
-fn frame_geometry_and_topmost_cover() {
+fn calibrate_and_topmost_cover() {
     let mut titled = stacked(20, rect(200, 160, 400, 240));
     titled.extents = FrameExtents {
         left: 1,
@@ -151,11 +152,34 @@ fn override_redirect_input_contract() {
         Occlusion::OverrideRedirectOver
     );
 
+    snapshot.override_redirect_receiving = vec![(77, rect(300, 150, 50, 50))];
     snapshot.stack.push(stacked(20, rect(200, 100, 400, 300)));
-    assert!(matches!(
+    assert_eq!(
         occlusion(&snapshot, TARGET, POINT),
-        Occlusion::CoveredBy { window: 20, .. }
-    ));
+        Occlusion::Unknown,
+        "with no order read, a managed window and an override-redirect window that both hold the point cannot be told apart"
+    );
+    let overlay = Layer::OverrideRedirect {
+        id: 77,
+        bounds: rect(300, 150, 50, 50),
+    };
+    snapshot.layers = vec![Layer::Managed(20), overlay];
+    assert_eq!(
+        occlusion(&snapshot, TARGET, POINT),
+        Occlusion::CoveredBy {
+            window: 77,
+            frame: rect(300, 150, 50, 50)
+        },
+        "T below M below P: the popup on top takes the point"
+    );
+    snapshot.layers = vec![overlay, Layer::Managed(20)];
+    assert!(
+        matches!(
+            occlusion(&snapshot, TARGET, POINT),
+            Occlusion::CoveredBy { window: 20, .. }
+        ),
+        "T below P below M: the managed window on top takes the point"
+    );
 
     let mut malformed = read(vec![target()]);
     malformed.stack[0].flags.hidden = true;

@@ -2,7 +2,7 @@ use agent_desktop_core::{AccessibilityNode, ObservationSource, ObservedTree, tre
 
 use super::super::item::ItemEvidence;
 use super::super::menu_layout::{Prop, RawEntry, parse};
-use super::super::{TrayTarget, identity};
+use super::super::{TrayTarget, execute};
 use super::*;
 
 fn target(owner: &str) -> TrayTarget {
@@ -64,7 +64,7 @@ fn projected() -> Vec<AccessibilityNode> {
             ObservedTree::from_roots(
                 vec![node],
                 ObservationSource::Element {
-                    entry: Box::new(crate::tree::live::test_support::ref_entry("group")),
+                    entry: Box::new(crate::tree::test_support::helpers::ref_entry("group")),
                     root_ref: None,
                 },
                 Default::default(),
@@ -107,7 +107,7 @@ fn system_and_duplicate_titles_keep_their_protocol_identities_without_native_bin
     );
     assert_eq!(nodes[1].identity.name, nodes[2].identity.name);
     let owner = |node: &AccessibilityNode| {
-        identity::decode(&node.identity.native_id.as_ref().unwrap().value)
+        execute::decode(&node.identity.native_id.as_ref().unwrap().value)
             .unwrap()
             .owner
     };

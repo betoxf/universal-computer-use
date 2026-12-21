@@ -1,10 +1,11 @@
 use crate::{
-    AdapterError, AdapterSession, AppInfo, CursorOverlayControl, Deadline,
-    DismissAllNotificationsRequest, DismissNotificationRequest, ImageBuffer, InteractionLease,
-    InteractionPolicy, KeyCombo, NotificationActionRequest, NotificationFilter, NotificationInfo,
-    OperationReport, PermissionReport, PermissionState, ProcessIdentity, SessionAffinity,
-    SignalBaseline, SignalFilter, WindowInfo, WindowOp, actions::action_result::ActionResult,
-    system::display_info::DisplayInfo, system::screenshot_target::ScreenshotTarget,
+    AdapterError, AppInfo, CursorOverlayControl, Deadline, DeliverySemantics,
+    DismissAllNotificationsRequest, DismissNotificationRequest, ErrorCode, FrontWindow,
+    ImageBuffer, InteractionLease, InteractionPolicy, KeyCombo, NotificationActionRequest,
+    NotificationFilter, NotificationInfo, OperationReport, PermissionReport, PermissionScope,
+    ProcessIdentity, ProviderScriptOutput, ProviderScriptRequest, SignalBaseline, SignalFilter,
+    WindowInfo, WindowOp, actions::action_result::ActionResult, system::display_info::DisplayInfo,
+    system::screenshot_target::ScreenshotTarget,
 };
 
 pub trait SystemOps: Send + Sync {
@@ -23,34 +24,43 @@ pub trait SystemOps: Send + Sync {
         Err(AdapterError::not_supported("acquire_interaction_lease"))
     }
 
-    /// `Global` takes the machine-wide lease. `App` takes that application's
-    /// lease. Adapters that have not split the lease keep the machine-wide one.
+    /// `Global` takes the machine-wide lease and `App` that application's own.
+    /// An adapter that has not split the lease keeps the machine-wide one.
     fn acquire_scoped_interaction_lease(
         &self,
-        _scope: crate::session::lease_scope::InteractionLeaseScope,
+        _scope: crate::InteractionLeaseScope,
         deadline: Deadline,
     ) -> Result<InteractionLease, AdapterError> {
         self.acquire_interaction_lease(deadline)
     }
 
-    /// An adapter that never overrides this has not probed permissions at all,
-    /// which is not the same fact as a user denying one. `Unknown` routes through
-    /// `unknown_accessibility_means_unsupported` to `PLATFORM_NOT_SUPPORTED`
-    /// rather than the misleading `PERM_DENIED`.
+    /// An adapter that never overrides this has not probed permissions at all, which is not the
+    /// same fact as a user denying one. `Unknown` routes through
+    /// `unknown_accessibility_means_unsupported` to `PLATFORM_NOT_SUPPORTED` rather than the
+    /// misleading `PERM_DENIED`.
     fn permission_report(&self, _deadline: Deadline) -> Result<PermissionReport, AdapterError> {
-        Ok(PermissionReport {
-            accessibility: PermissionState::Unknown,
-            screen_recording: PermissionState::Unknown,
-            automation: PermissionState::NotRequired,
-        })
+        Ok(PermissionReport::default())
+    }
+
+    /// Reads only the permissions in `scope`; an empty scope reads nothing, and an adapter that
+    /// cannot probe selectively reads everything it probes.
+    fn permission_report_for(
+        &self,
+        scope: PermissionScope,
+        deadline: Deadline,
+    ) -> Result<PermissionReport, AdapterError> {
+        if scope.is_empty() {
+            return Ok(PermissionReport::default());
+        }
+        self.permission_report(deadline)
     }
 
     fn unknown_accessibility_means_unsupported(&self) -> bool {
         true
     }
 
-    /// Performs one renderer-accessibility activation mutation and returns.
-    /// Readiness polling belongs to core after the interaction lease is dropped.
+    /// Performs one renderer-accessibility activation mutation and returns. Readiness polling
+    /// belongs to core after the interaction lease is dropped.
     fn activate_renderer_accessibility(
         &self,
         _process: ProcessIdentity,
@@ -68,21 +78,21 @@ pub trait SystemOps: Send + Sync {
         self.permission_report(lease.deadline())
     }
 
-    /// Starts a detached, on-screen guide that walks the user through granting
-    /// the missing permissions, and returns without waiting for it. The result
-    /// is `started`, `already_running`, or `not_needed`.
+    /// Starts a detached, on-screen guide that walks the user through granting the missing
+    /// permissions, and returns without waiting for it. The result is `started`, `already_running`,
+    /// or `not_needed`.
     fn start_permission_guide(&self) -> Result<&'static str, AdapterError> {
         Err(AdapterError::not_supported("start_permission_guide"))
     }
 
-    /// Performs the platform-native focus/raise operation for the exact window.
-    /// Core decides when focus is required; implementations must return only
-    /// after that window is confirmed focused, or return an error.
+    /// Performs the platform-native focus/raise for the exact window and reports how far it got:
+    /// `not_delivered` when nothing was sent, `delivered_unverified` when core must confirm, or
+    /// verified by the adapter.
     fn focus_window(
         &self,
         _win: &WindowInfo,
         _lease: &InteractionLease,
-    ) -> Result<(), AdapterError> {
+    ) -> Result<DeliverySemantics, AdapterError> {
         Err(AdapterError::not_supported("focus_window"))
     }
 
@@ -106,7 +116,7 @@ pub trait SystemOps: Send + Sync {
         &self,
         _id: &str,
         _options: &crate::system::launch_options::LaunchOptions,
-        _lease: &InteractionLease,
+        _lease: InteractionLease,
     ) -> Result<crate::system::launch_result::LaunchResult, AdapterError> {
         Err(AdapterError::not_supported("launch_app"))
     }
@@ -128,6 +138,19 @@ pub trait SystemOps: Send + Sync {
         Err(AdapterError::not_supported("process_state"))
     }
 
+    /// Runs one provider script under the platform's bounded process runner.
+    fn run_provider_script(
+        &self,
+        _request: &ProviderScriptRequest,
+    ) -> Result<ProviderScriptOutput, AdapterError> {
+        Err(AdapterError::new(
+            ErrorCode::PlatformNotSupported,
+            "Sandboxes are not available on this platform yet.",
+        )
+        .with_suggestion("Run the command on macOS to use a sandbox provider.")
+        .with_disposition(DeliverySemantics::not_delivered()))
+    }
+
     fn supported_surfaces(&self) -> Vec<crate::adapter::SnapshotSurface> {
         Vec::new()
     }
@@ -140,8 +163,8 @@ pub trait SystemOps: Send + Sync {
         Err(requested.unavailable_error(&supported))
     }
 
-    /// Registers caller-scoped wake hints before the initial predicate read.
-    /// Without a subscription the same predicates run with bounded polling.
+    /// Registers caller-scoped wake hints before the initial predicate read. Without a subscription
+    /// the same predicates run with bounded polling.
     fn subscribe_wait(
         &self,
         _filter: &SignalFilter,
@@ -150,37 +173,23 @@ pub trait SystemOps: Send + Sync {
         Ok(None)
     }
 
-    /// Raises an OS-chrome surface - the Start menu, the Action Center, the
-    /// taskbar - and returns the identity of the window the surface actually
-    /// presents, in the same shape the window observation stack consumes. It
-    /// takes the lease because it mutates OS chrome and takes the foreground;
-    /// the policy travels separately because the lease carries no
-    /// focus-steal refusal. Implementations that raise anything must refuse with
-    /// `POLICY_DENIED` first when `policy.allow_focus_steal` is false, must
-    /// return an already-present surface without raising it again, and
-    /// must answer a kind their platform does not expose with a refusal that
-    /// names what a caller should ask for instead - never with this default.
+    /// Raises an OS-chrome surface - the Start menu, the Action Center, the taskbar - and returns
+    /// the identity of the window the surface actually presents, in the same shape the window
+    /// observation stack consumes, with whether the adapter raised it. It takes the lease because
+    /// it mutates OS chrome and takes the foreground; the policy travels separately because the
+    /// lease carries no focus-steal refusal. Implementations that raise anything must refuse with
+    /// `POLICY_DENIED` first when `policy.allow_focus_steal` is false, must return an
+    /// already-present surface as `SurfaceOpening::Present` without raising it again, must return
+    /// `SurfaceOpening::Raised` only after observing the raised surface presented, and must answer
+    /// a kind their platform does not expose with a refusal that names what a caller should ask for
+    /// instead - never with this default.
     fn open_system_surface(
         &self,
         _surface: crate::adapter::SnapshotSurface,
         _policy: InteractionPolicy,
         _lease: &InteractionLease,
-    ) -> Result<WindowInfo, AdapterError> {
+    ) -> Result<crate::SurfaceOpening, AdapterError> {
         Err(AdapterError::not_supported("open_system_surface"))
-    }
-
-    /// Opens adapter-native connection affinity for a persistent host.
-    ///
-    /// The returned session may retain platform connection state, but never a
-    /// resolved element handle. Stateless command callers do not need to open a
-    /// session. Adapters without persistent native state return
-    /// `PLATFORM_NOT_SUPPORTED`.
-    fn open_session(
-        &self,
-        _affinity: &SessionAffinity,
-        _deadline: Deadline,
-    ) -> Result<Box<dyn AdapterSession>, AdapterError> {
-        Err(AdapterError::not_supported("open_session"))
     }
 
     /// Captures a point-in-time [`SignalBaseline`] snapshot,
@@ -204,25 +213,24 @@ pub trait SystemOps: Send + Sync {
         _app: &AppInfo,
         _force: bool,
         _lease: &InteractionLease,
+        _policy: crate::InteractionPolicy,
     ) -> Result<OperationReport, AdapterError> {
         Err(AdapterError::not_supported("close_app"))
     }
 
-    /// Reports whether closing `identifier` would terminate a process the OS
-    /// depends on (window server, login session, shell). The set is
-    /// inherently platform-specific, so each adapter owns its own list;
-    /// core only asks. The default denies nothing.
+    /// Reports whether closing `identifier` would terminate a process the OS depends on (window
+    /// server, login session, shell). The set is inherently platform-specific, so each adapter owns
+    /// its own list; core only asks. The default denies nothing.
     fn is_protected_process(&self, _identifier: &str) -> bool {
         false
     }
 
-    /// Reports whether `combo` is a platform-dangerous keyboard shortcut that
-    /// should be refused unless the caller explicitly forces it (for example
-    /// macOS Cmd+Q quit, Ctrl+Cmd+Q lock, Cmd+Alt+Esc force-quit). Which
-    /// combos are dangerous — and how key names alias to physical keys — is
-    /// platform-specific, so each adapter owns its own list; core only asks
-    /// and lets the caller override via `--force`. The default blocks nothing,
-    /// leaving the decision entirely to the calling agent.
+    /// Reports whether `combo` is a platform-dangerous keyboard shortcut that should be refused
+    /// unless the caller explicitly forces it (for example macOS Cmd+Q quit, Ctrl+Cmd+Q lock,
+    /// Cmd+Alt+Esc force-quit). Which combos are dangerous — and how key names alias to physical
+    /// keys — is platform-specific, so each adapter owns its own list; core only asks and lets the
+    /// caller override via `--force`. The default blocks nothing, leaving the decision entirely to
+    /// the calling agent.
     fn is_blocked_combo(&self, _combo: &KeyCombo) -> bool {
         false
     }
@@ -251,11 +259,6 @@ pub trait SystemOps: Send + Sync {
         Err(AdapterError::not_supported("focused_window"))
     }
 
-    /// Named `press` injects modifier key edges into one session keyboard.
-    fn targeted_press_shares_session_keyboard(&self) -> bool {
-        false
-    }
-
     fn press_key_for_app(
         &self,
         _process: ProcessIdentity,
@@ -266,9 +269,9 @@ pub trait SystemOps: Send + Sync {
         Err(AdapterError::not_supported("press_key_for_app"))
     }
 
-    /// Checks the exact focused window before process-scoped key delivery.
-    /// Adapters can override this to retain the window identity through their
-    /// native delivery gates.
+    /// Checks the exact focused window before process-scoped key delivery
+    /// (`press_key_in_focused_window`). Adapters can override this to retain the window identity
+    /// through their native delivery gates.
     fn press_key_for_window(
         &self,
         window: &WindowInfo,
@@ -276,44 +279,21 @@ pub trait SystemOps: Send + Sync {
         policy: InteractionPolicy,
         lease: &InteractionLease,
     ) -> Result<ActionResult, AdapterError> {
-        let refusal = || {
-            AdapterError::stale_ref_because(
-                "The named window's exact focus could not be confirmed, so no key was sent",
-            )
-            .with_suggestion(if policy.is_headed() {
-                "Ensure the named window remains active before retrying; a sibling window or another application's menu can hold the keyboard"
-            } else {
-                "Retry with --headed so the named window is brought forward first, or name the active window"
-            })
-            .with_details(serde_json::json!({
-                "check": "window_active",
-                "cause": "exact_window_focus_unconfirmed",
-                "physical_delivery_started": false,
-                "window_id": window.id,
-            }))
-            .with_disposition(crate::DeliverySemantics::not_delivered())
-        };
-        let instance = window
-            .process_instance
-            .as_deref()
-            .filter(|instance| !instance.is_empty())
-            .ok_or_else(refusal)?;
-        let focused = self
-            .focused_window(lease.deadline())
-            .map_err(AdapterError::unsent)?;
-        if !focused.is_some_and(|focused| {
-            focused.id == window.id
-                && focused.pid == window.pid
-                && focused.process_instance.as_deref() == Some(instance)
-        }) {
-            return Err(refusal());
-        }
-        self.press_key_for_app(
-            ProcessIdentity::new(window.pid, instance),
-            combo,
-            policy,
-            lease,
-        )
+        super::focused_window_key::press_key_in_focused_window(self, window, combo, policy, lease)
+    }
+
+    /// Closes the open transient surface (a menu, a drop-down, a popup) of `window`, or of the
+    /// process's windows when there is no window, through the platform's own close action, verified
+    /// by reading it gone. `Ok(None)` when none is open. Core calls it only after a plain Escape
+    /// was refused because the target did not hold the keyboard.
+    fn close_transient_surface(
+        &self,
+        _process: &ProcessIdentity,
+        _window: Option<&WindowInfo>,
+        _policy: InteractionPolicy,
+        _lease: &InteractionLease,
+    ) -> Result<Option<ActionResult>, AdapterError> {
+        Err(AdapterError::not_supported("close_transient_surface"))
     }
 
     fn wait_for_menu(
@@ -325,17 +305,44 @@ pub trait SystemOps: Send + Sync {
         Err(AdapterError::not_supported("wait_for_menu"))
     }
 
+    /// What the user sees in front. Cheap: the front guard polls it.
+    fn read_front(&self, _deadline: Deadline) -> Result<crate::FrontView, AdapterError> {
+        Err(AdapterError::not_supported("read_front"))
+    }
+
+    fn front_process(&self, _pid: u32) -> Option<crate::FrontProcess> {
+        None
+    }
+
+    fn spawned_descendants(&self, _root: u32, _since_ms: u64) -> Option<Vec<u32>> {
+        None
+    }
+
+    fn keep_below(
+        &self,
+        _window: &FrontWindow,
+        _above: &FrontWindow,
+        _lease: &InteractionLease,
+    ) -> Result<(), AdapterError> {
+        Err(AdapterError::not_supported("keep_below"))
+    }
+
+    fn give_back(&self, _win: &FrontWindow, _lease: &InteractionLease) -> Result<(), AdapterError> {
+        Err(AdapterError::not_supported("give_back"))
+    }
+
     fn window_op(
         &self,
         _win: &WindowInfo,
         _op: WindowOp,
+        _policy: InteractionPolicy,
         _lease: &InteractionLease,
     ) -> Result<OperationReport, AdapterError> {
         Err(AdapterError::not_supported("window_op"))
     }
 
-    /// Resolves the exact window id against its stored pid and process instance.
-    /// Titles and bounds may change; opaque ids are interpreted only by the adapter.
+    /// Resolves the exact window id against its stored pid and process instance. Titles and bounds
+    /// may change; opaque ids are interpreted only by the adapter.
     fn resolve_window_strict(
         &self,
         _win: &WindowInfo,
@@ -344,8 +351,8 @@ pub trait SystemOps: Send + Sync {
         Err(AdapterError::not_supported("resolve_window_strict"))
     }
 
-    /// Checks runtime prerequisites without reading or opening notifications.
-    /// Waits call this with an operation budget before starting their polling timeout.
+    /// Checks runtime prerequisites without reading or opening notifications. Waits call this with
+    /// an operation budget before starting their polling timeout.
     fn check_notification_support(&self, _deadline: Deadline) -> Result<(), AdapterError> {
         Ok(())
     }
@@ -372,7 +379,7 @@ pub trait SystemOps: Send + Sync {
         &self,
         _request: DismissAllNotificationsRequest<'_>,
         _lease: &InteractionLease,
-    ) -> Result<(Vec<NotificationInfo>, Vec<String>), AdapterError> {
+    ) -> Result<(Vec<NotificationInfo>, Vec<AdapterError>), AdapterError> {
         Err(AdapterError::not_supported("dismiss_all_notifications"))
     }
 

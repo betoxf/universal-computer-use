@@ -1,9 +1,9 @@
-use super::{require_known_target, settle_matches, settle_scoped, stopped_target};
+use super::{require_known_target, settle_matches, stopped_target};
 use crate::system::process::process_facts::ProcessFacts;
-use crate::system::process::toolkit_id::ToolkitId;
 use crate::system::registry::Registry;
 use crate::system::registry::registry_app::{RegistryApp, assemble};
 use crate::tree::AtspiElement;
+use crate::tree::properties::toolkit_id::ToolkitId;
 use agent_desktop_core::{AppInfo, DeliverySemantics, ErrorCode};
 
 fn app(pid: u32, exe: &str, answered: bool) -> RegistryApp {
@@ -13,7 +13,7 @@ fn app(pid: u32, exe: &str, answered: bool) -> RegistryApp {
             executable: None,
             comm: exe.to_owned(),
             exe_basename: Some(exe.to_owned()),
-            instance: "boot:1".to_owned(),
+            instance: "0123456789abcdef0123456789abcdef:1".to_owned(),
         },
         answered.then(|| Some("Name".to_owned())),
         ToolkitId::default(),
@@ -84,29 +84,18 @@ fn a_bus_less_process_keeps_the_empty_list() {
 #[test]
 fn a_stopped_twin_is_reported_even_when_its_same_name_twin_has_windows() {
     let registry = registry(vec![app(7, "chrome", false), app(8, "chrome", true)]);
-    let stopped = stopped_target(&registry, |_| true, |pid| pid == 7);
-    let error = settle_scoped(vec!["the running twin's window"], stopped).expect_err("stopped");
+    let error = stopped_target(&registry, |_| true, |pid| pid == 7).expect("stopped");
     assert_eq!(error.code, ErrorCode::AppUnresponsive);
     assert!(error.message.contains("chrome"));
 }
 
-#[test]
-fn windows_are_returned_when_no_selected_app_is_stopped() {
-    let kept = settle_scoped(vec![1, 2], None).expect("nothing is stopped");
-    assert_eq!(kept, [1, 2]);
-    assert!(
-        settle_scoped(Vec::<u8>::new(), None)
-            .expect("empty")
-            .is_empty()
-    );
-}
-
 fn listed(pid: u32) -> AppInfo {
     AppInfo {
+        aliases: Vec::new(),
         name: "chrome".to_owned(),
         pid: pid.into(),
         bundle_id: None,
-        process_instance: Some("boot:1".to_owned()),
+        process_instance: Some("0123456789abcdef0123456789abcdef:1".to_owned()),
         presentation: None,
     }
 }

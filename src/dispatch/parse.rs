@@ -5,6 +5,8 @@ use agent_desktop_core::{
 };
 use std::collections::BTreeMap;
 
+pub(crate) use crate::cli_args::point::parse_xy;
+
 pub(crate) fn parse_get_property(s: &str) -> Result<get::GetProperty, AppError> {
     match s {
         "text" => Ok(get::GetProperty::Text),
@@ -13,8 +15,9 @@ pub(crate) fn parse_get_property(s: &str) -> Result<get::GetProperty, AppError> 
         "bounds" => Ok(get::GetProperty::Bounds),
         "role" => Ok(get::GetProperty::Role),
         "states" => Ok(get::GetProperty::States),
+        "url" => Ok(get::GetProperty::Url),
         _ => Err(AppError::invalid_input(
-            "Unknown property. Valid: text, value, title, bounds, role, states",
+            "Unknown property. Valid: text, value, title, bounds, role, states, url",
         )),
     }
 }
@@ -56,31 +59,6 @@ pub(crate) fn parse_mouse_button(s: &str) -> Result<MouseButton, AppError> {
     }
 }
 
-pub(crate) fn parse_xy(s: &str) -> Result<(f64, f64), AppError> {
-    let (x_raw, y_raw) = s.split_once(',').ok_or_else(|| {
-        AppError::invalid_input("Invalid coordinates. Expected format: x,y (e.g., 500,300)")
-    })?;
-    if y_raw.contains(',') {
-        return Err(AppError::invalid_input(
-            "Invalid coordinates. Expected exactly one comma",
-        ));
-    }
-    let x: f64 = x_raw
-        .trim()
-        .parse()
-        .map_err(|_| AppError::invalid_input("Invalid x coordinate"))?;
-    let y: f64 = y_raw
-        .trim()
-        .parse()
-        .map_err(|_| AppError::invalid_input("Invalid y coordinate"))?;
-    if !x.is_finite() || !y.is_finite() {
-        return Err(AppError::invalid_input(
-            "Coordinates must be finite numbers",
-        ));
-    }
-    Ok((x, y))
-}
-
 pub(crate) fn parse_xy_opt(s: Option<&str>) -> Result<Option<(f64, f64)>, AppError> {
     match s {
         Some(s) => parse_xy(s).map(Some),
@@ -115,15 +93,11 @@ pub(crate) fn parse_modifiers(values: &[String]) -> Result<Vec<Modifier>, AppErr
 }
 
 pub(crate) fn parse_modifier(s: &str) -> Result<Modifier, AppError> {
-    match s.to_ascii_lowercase().as_str() {
-        "shift" => Ok(Modifier::Shift),
-        "meta" | "cmd" | "command" | "super" | "win" => Ok(Modifier::Meta),
-        "ctrl" | "control" => Ok(Modifier::Ctrl),
-        "alt" | "option" => Ok(Modifier::Alt),
-        _ => Err(AppError::invalid_input(
-            "Unknown modifier. Valid: shift, meta, ctrl, alt (cmd, command, super and win are aliases of meta)",
-        )),
-    }
+    Modifier::from_name(&s.to_ascii_lowercase()).ok_or_else(|| {
+        AppError::invalid_input(
+            "Unknown modifier. Valid: shift, meta, ctrl, alt (cmd, command, super and win are aliases of meta, option and opt of alt), and a side-specific l or r with any of those names, such as lcmd, rcmd, lwin, rwin, lsuper, rsuper, lalt, ralt, lopt, ropt, lctrl, rctrl, lshift, rshift",
+        )
+    })
 }
 
 pub(crate) fn build_launch_options(

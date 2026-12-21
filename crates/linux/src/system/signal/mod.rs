@@ -1,10 +1,9 @@
-use crate::system::signal::signal_sent::Sent;
-use agent_desktop_core::{AdapterError, DeliverySemantics, ErrorCode};
-use rustix::process::{Pid, PidfdFlags, Signal as KernelSignal, pidfd_open, pidfd_send_signal};
-
+use crate::system::process::foreign;
 use crate::system::process::identity::Identity;
 use crate::system::process::liveness;
 use crate::system::process::process_facts;
+use agent_desktop_core::{AdapterError, DeliverySemantics, ErrorCode};
+use rustix::process::{Pid, PidfdFlags, Signal as KernelSignal, pidfd_open, pidfd_send_signal};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Signal {
@@ -68,6 +67,15 @@ fn refused(pid: u32, signal: Signal, errno: i32) -> AdapterError {
     .with_disposition(DeliverySemantics::not_delivered())
 }
 
+fn foreign_pid(pid: u32) -> AdapterError {
+    AdapterError::new(
+        ErrorCode::ActionFailed,
+        format!("No signal was sent: process {pid} belongs to another PID namespace"),
+    )
+    .with_suggestion("Close the application's window, which does not need a process id here.")
+    .with_disposition(DeliverySemantics::not_delivered())
+}
+
 fn unreadable(pid: u32) -> AdapterError {
     AdapterError::new(
         ErrorCode::ActionFailed,
@@ -95,6 +103,12 @@ pub(super) fn send_through(
     instance: &str,
     signal: Signal,
 ) -> Result<Sent, AdapterError> {
+    if foreign::is_foreign_instance(instance)
+        || (crate::system::process::process_instance::ProcessInstance::parse(instance).is_none()
+            && foreign::token(pid).is_some())
+    {
+        return Err(foreign_pid(pid));
+    }
     if let Some(sent) = settled(kernel.identity(pid, instance), pid)? {
         return Ok(sent);
     }
@@ -117,20 +131,17 @@ pub(crate) fn send(pid: u32, instance: &str, signal: Signal) -> Result<Sent, Ada
     send_through(&Live, pid, instance, signal)
 }
 
+pub(super) mod signal_capture;
+pub(super) mod signal_inventory;
+pub(crate) mod subscription;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Sent {
+    Delivered,
+    AlreadyGone,
+    Replaced,
+}
+
 #[cfg(test)]
 #[path = "signal_tests.rs"]
 mod tests;
-
-pub(super) mod signal_boundary;
-pub(super) mod signal_capture;
-pub(super) mod signal_inventory;
-#[cfg(test)]
-pub(super) mod signal_live_apps;
-#[cfg(test)]
-pub(super) mod signal_live_surfaces_tests;
-#[cfg(test)]
-pub(super) mod signal_live_tests;
-pub(crate) mod signal_sent;
-pub(super) mod signal_surfaces;
-pub(crate) mod subscription;
-mod wake_state;

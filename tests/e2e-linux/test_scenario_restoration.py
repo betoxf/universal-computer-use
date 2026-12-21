@@ -59,7 +59,7 @@ class RestorationTests(unittest.TestCase):
             with self.subTest(leg=name):
                 geometry = [(10, 20, 300, 400)]
                 state = [""]
-                ctx = LegContext(tier, "headless", legs.leg_by_id("lifecycle." + name),
+                ctx = LegContext(tier, "headed", legs.leg_by_id("lifecycle." + name),
                                  member_reader=lambda _: frozenset())
                 def product(tier, argv, **kw):
                     if "w-missing" in argv:

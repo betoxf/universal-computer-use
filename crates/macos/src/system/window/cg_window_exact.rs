@@ -1,32 +1,38 @@
-use agent_desktop_core::AdapterError;
+use agent_desktop_core::{AdapterError, Deadline};
 use core_foundation::array::CFArray;
-use std::time::Instant;
 
 use super::cg_window::{WindowDictionary, WindowRecord, WindowRecordScope};
 
 pub(crate) fn exact_window_record_until(
     window_number: i64,
-    deadline: Instant,
+    deadline: Deadline,
 ) -> Result<Option<WindowRecord>, AdapterError> {
-    exact_window_record_until_with(window_number, deadline, || {
-        let dictionaries = exact_window_dictionaries(window_number)?;
-        let mut records = super::cg_window::records_from_dictionaries(
-            dictionaries,
-            WindowRecordScope::Window(window_number),
-        )?;
-        super::cg_window::capture_process_instances(&mut records, deadline)?;
-        Ok(records)
+    super::cg_window::ensure_before_deadline(deadline)?;
+    let dictionaries = exact_window_dictionaries(window_number)?;
+    let mut records = super::cg_window::records_from_dictionaries(
+        dictionaries.clone(),
+        WindowRecordScope::Window(window_number),
+    )?;
+    super::cg_window_owner::capture_process_instances(
+        &mut records,
+        deadline,
+        WindowRecordScope::Window(window_number),
+    )?;
+    let listed = validate_exact_record(window_number, records)?;
+    if listed.is_some() {
+        super::cg_window::ensure_before_deadline(deadline)?;
+        return Ok(listed);
+    }
+    unlisted_surface_window_record(window_number, &dictionaries, deadline, |pid, number| {
+        crate::tree::surface_window::find_surface_with_number(pid, number, None, deadline)
+            .map(|found| found.is_some())
     })
 }
 
-fn exact_window_record_until_with(
+fn validate_exact_record(
     window_number: i64,
-    deadline: Instant,
-    capture: impl FnOnce() -> Result<Vec<WindowRecord>, AdapterError>,
+    mut records: Vec<WindowRecord>,
 ) -> Result<Option<WindowRecord>, AdapterError> {
-    super::cg_window::ensure_before_deadline(deadline)?;
-    let mut records = capture()?;
-    super::cg_window::ensure_before_deadline(deadline)?;
     if records.len() > 1 {
         return Err(exact_window_source_error(
             "CoreGraphics returned multiple records for one exact window ID",
@@ -44,6 +50,54 @@ fn exact_window_record_until_with(
         ));
     }
     Ok(record)
+}
+
+/// A surface window an application shows above the Dock level: the inventory
+/// leaves it out, but it is a real window a caller can name.
+fn unlisted_surface_window_record(
+    window_number: i64,
+    dictionaries: &[WindowDictionary],
+    deadline: Deadline,
+    mut surface_backed: impl FnMut(i32, i64) -> Result<bool, AdapterError>,
+) -> Result<Option<WindowRecord>, AdapterError> {
+    for dictionary in dictionaries {
+        let layer = super::cg_window::required_int_field(dictionary, "kCGWindowLayer")?;
+        let visible = super::cg_window::bool_field(dictionary, "kCGWindowIsOnscreen")?;
+        if !visible || layer < 0 {
+            continue;
+        }
+        let Some(record) = super::cg_window::record_from_dictionary(
+            dictionary,
+            WindowRecordScope::Window(window_number),
+            visible,
+        )?
+        else {
+            continue;
+        };
+        if !surface_backed(record.pid, window_number)? {
+            continue;
+        }
+        let mut records = vec![record];
+        super::cg_window_owner::capture_process_instances(
+            &mut records,
+            deadline,
+            WindowRecordScope::Window(window_number),
+        )?;
+        super::cg_window::ensure_before_deadline(deadline)?;
+        return Ok(records.pop());
+    }
+    super::cg_window::ensure_before_deadline(deadline)?;
+    Ok(None)
+}
+
+/// Whether the inventory lists the window, or `None` when it no longer exists.
+/// A focused window the inventory does not list, such as the panel of a system
+/// prompt on a layer above the Dock, can never join to an inventory record.
+pub(crate) fn window_is_listed(window_number: i64) -> Result<Option<bool>, AdapterError> {
+    exact_window_dictionaries(window_number)?
+        .first()
+        .map(super::cg_window_listing::dictionary_is_listed)
+        .transpose()
 }
 
 fn exact_window_dictionaries(window_number: i64) -> Result<Vec<WindowDictionary>, AdapterError> {

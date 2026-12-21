@@ -1,15 +1,13 @@
-use std::io::ErrorKind;
 use std::sync::Mutex;
 
-use agent_desktop_core::{AdapterError, Deadline, ErrorCode};
-use serde_json::json;
+use agent_desktop_core::{AdapterError, Deadline};
 use zbus::Connection;
 use zbus::connection::Builder;
 
 use super::bus_deadline::within;
-use super::bus_fault::BusFault;
+use super::bus_fault::{BusFault, is_timed_out};
 
-use crate::system::context::cached_connection::{self, CachedConnection};
+use crate::system::context::cached_connection::{self, CachedConnection, Endpoints};
 
 static SLOT: Mutex<Option<CachedConnection>> = Mutex::new(None);
 
@@ -26,24 +24,19 @@ pub(crate) fn is_transport_failure(error: &zbus::Error) -> bool {
 }
 
 fn unreachable(source: &zbus::Error) -> AdapterError {
-    if let zbus::Error::InputOutput(io) | zbus::Error::Connection(io, _) = source
-        && io.kind() == ErrorKind::TimedOut
-    {
+    if is_timed_out(source) {
         return AdapterError::timeout("The session bus did not answer in time")
             .with_platform_detail(source.to_string());
     }
-    AdapterError::new(
-        ErrorCode::PlatformNotSupported,
+    BusFault::NoSessionBus.into_error_with(
+        source,
         "The D-Bus session bus is not available in this session",
     )
-    .with_suggestion(BusFault::NoSessionBus.suggestion())
-    .with_details(json!({ "retryable": false }))
-    .with_platform_detail(source.to_string())
 }
 
-fn open(deadline: Deadline) -> Result<Connection, AdapterError> {
+fn open(endpoints: &Endpoints, deadline: Deadline) -> Result<Connection, AdapterError> {
     within(deadline, async {
-        Builder::session()
+        Builder::address(endpoints.session_address())
             .map_err(|error| unreachable(&error))?
             .build()
             .await
@@ -53,7 +46,7 @@ fn open(deadline: Deadline) -> Result<Connection, AdapterError> {
 
 impl SessionBus {
     pub(crate) fn get(deadline: Deadline) -> Result<Connection, AdapterError> {
-        cached_connection::get(&SLOT, deadline, |_| open(deadline))
+        cached_connection::get(&SLOT, deadline, |endpoints, _| open(endpoints, deadline))
     }
 
     pub(crate) fn forget(connection: &Connection) {

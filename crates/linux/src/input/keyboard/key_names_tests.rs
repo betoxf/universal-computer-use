@@ -14,6 +14,13 @@ fn key_input_contract() {
     assert_eq!(keysym_for_key("\t").unwrap(), KEYSYM_TAB);
     assert_eq!(keysym_for_char('你'), 0x0100_4f60);
 
+    assert_eq!(modifier_keysym(&Modifier::RightShift), 0xffe2);
+    assert_eq!(modifier_keysym(&Modifier::RightCtrl), 0xffe4);
+    assert_eq!(modifier_keysym(&Modifier::RightAlt), 0xffea);
+    assert_eq!(modifier_keysym(&Modifier::RightMeta), 0xffec);
+    assert_eq!(modifier_keysym(&Modifier::LeftCtrl), KEYSYM_CONTROL_L);
+    assert_eq!(modifier_keysym(&Modifier::Meta), KEYSYM_SUPER_L);
+
     for name in ["f0", "f01", "f25", "hyper", "cmd"] {
         let error = keysym_for_key(name).unwrap_err();
         assert_eq!(error.code, ErrorCode::InvalidArgs, "{name}");

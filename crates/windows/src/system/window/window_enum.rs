@@ -13,7 +13,11 @@ pub(crate) type WindowHandle = windows_sys::Win32::Foundation::HWND;
 pub(crate) type WindowHandle = *mut core::ffi::c_void;
 
 #[cfg(target_os = "windows")]
-use windows_sys::Win32::Foundation::HWND;
+use super::desktop_attach::{
+    EnumEvent, attach_default_desktop, current_context, drive_enumeration, enumeration_failure,
+};
+#[cfg(target_os = "windows")]
+use windows_sys::Win32::Foundation::{GetLastError, HWND, SetLastError};
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::Graphics::Dwm::DWMWA_CLOAKED;
 #[cfg(target_os = "windows")]
@@ -60,41 +64,18 @@ impl EnumeratedWindow {
 /// deliberately stops early (returns `false`) also makes it return zero - the
 /// same signal as a genuine enumeration failure. The two are told apart here:
 /// an empty or partial desktop the visitor chose to stop on stays `Ok`, only a
-/// zero return the visitor never asked for is reported as an error.
+/// zero return the visitor never asked for is a failed sweep.
+///
+/// A failed sweep is how a sandbox shows: the thread runs on a private desktop
+/// it cannot read. The thread then attaches to the `Default` desktop of its
+/// window station and sweeps once more. A failure that survives both sweeps
+/// reports the Win32 codes, the window station, the desktop and the session
+/// (`desktop_attach`).
 #[cfg(target_os = "windows")]
 pub(crate) fn enumerate_top_level(
     mut visit: impl FnMut(EnumeratedWindow) -> bool,
 ) -> Result<(), AdapterError> {
-    unsafe extern "system" fn callback(window: HWND, lparam: isize) -> i32 {
-        let visit = unsafe { &mut *(lparam as *mut Box<dyn FnMut(EnumeratedWindow) -> bool>) };
-        let keep_going = visit(EnumeratedWindow {
-            handle: window,
-            visible: unsafe { IsWindowVisible(window) != 0 },
-            iconic: unsafe { IsIconic(window) != 0 },
-            cloaked: is_cloaked(window),
-            tool: is_tool_window(window),
-            rect: window_rect(window),
-        });
-        i32::from(keep_going)
-    }
-
-    let stopped_early = std::rc::Rc::new(std::cell::Cell::new(false));
-    let stop_flag = std::rc::Rc::clone(&stopped_early);
-    let mut boxed: Box<dyn FnMut(EnumeratedWindow) -> bool> = Box::new(move |window| {
-        let keep_going = visit(window);
-        if !keep_going {
-            stop_flag.set(true);
-        }
-        keep_going
-    });
-    let parameter = (&mut boxed as *mut Box<dyn FnMut(EnumeratedWindow) -> bool>) as isize;
-    let succeeded = unsafe { EnumWindows(Some(callback), parameter) };
-    if succeeded == 0 && !stopped_early.get() {
-        return Err(AdapterError::internal(
-            "EnumWindows failed to enumerate top-level windows",
-        ));
-    }
-    Ok(())
+    enumerate_handles(|handle| visit(describe(handle)))
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -102,6 +83,56 @@ pub(crate) fn enumerate_top_level(
     _visit: impl FnMut(EnumeratedWindow) -> bool,
 ) -> Result<(), AdapterError> {
     Ok(())
+}
+
+/// Every fact the enumeration records about one window.
+#[cfg(target_os = "windows")]
+pub(crate) fn describe(window: HWND) -> EnumeratedWindow {
+    EnumeratedWindow {
+        handle: window,
+        visible: unsafe { IsWindowVisible(window) != 0 },
+        iconic: unsafe { IsIconic(window) != 0 },
+        cloaked: is_cloaked(window),
+        tool: is_tool_window(window),
+        rect: window_rect(window),
+    }
+}
+
+/// Enumerates the handles of every top-level window from the top of the
+/// z-order, with nothing read about them: one `EnumWindows` pass and no per
+/// window call. The visitor stops it by answering `false`.
+///
+/// A zero return is a failed pass, not an empty desktop, so the thread attaches
+/// to the `Default` desktop of its window station and sweeps once more. A pass
+/// that fails both times returns the error; no caller reads it as no windows.
+#[cfg(target_os = "windows")]
+pub(crate) fn enumerate_handles(mut visit: impl FnMut(HWND) -> bool) -> Result<(), AdapterError> {
+    unsafe extern "system" fn callback(window: HWND, lparam: isize) -> i32 {
+        let visit = unsafe { &mut *(lparam as *mut &mut dyn FnMut(HWND) -> bool) };
+        i32::from(visit(window))
+    }
+
+    let stopped_early = std::rc::Rc::new(std::cell::Cell::new(false));
+    let stop_flag = std::rc::Rc::clone(&stopped_early);
+    let mut wrapped = move |window: HWND| {
+        let keep_going = visit(window);
+        if !keep_going {
+            stop_flag.set(true);
+        }
+        keep_going
+    };
+    let mut visitor: &mut dyn FnMut(HWND) -> bool = &mut wrapped;
+    let parameter = (&mut visitor as *mut &mut dyn FnMut(HWND) -> bool) as isize;
+    let sweep = || -> EnumEvent {
+        unsafe { SetLastError(0) };
+        let succeeded = unsafe { EnumWindows(Some(callback), parameter) };
+        if succeeded != 0 || stopped_early.get() {
+            return EnumEvent::Swept;
+        }
+        EnumEvent::SweepFailed(unsafe { GetLastError() })
+    };
+    drive_enumeration(sweep, attach_default_desktop)
+        .map_err(|failure| enumeration_failure(failure, &current_context()))
 }
 
 /// Whether the DWM cloaks a window right now.

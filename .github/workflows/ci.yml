@@ -8,8 +8,8 @@ on:
 
 # Cancel in-progress runs for the same ref so stale PR builds don't burn minutes.
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Deny all permissions at workflow level; each job declares only what it needs.
 permissions: {}
@@ -17,6 +17,8 @@ permissions: {}
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
   fmt:
@@ -31,17 +33,70 @@ jobs:
       - run: cargo fmt --all -- --check
       - name: Check E2E scripts without running native automation
         run: |
-          shellcheck -x -e SC2034,SC2154 tests/e2e/run.sh tests/e2e/electron-live.sh tests/e2e/permission-contract.sh tests/e2e/guard-command.sh tests/e2e-linux/run.sh scripts/*.sh .githooks/pre-commit
-          PYTHONPYCACHEPREFIX=/tmp/agent-desktop-pycache python3 -m py_compile tests/e2e/*.py tests/e2e-linux/runner/*.py tests/e2e-linux/test_*.py tests/e2e-linux/scenarios/*.py
+          shellcheck -x -e SC2034,SC2154 tests/e2e/run.sh tests/e2e/electron-live.sh tests/e2e/permission-contract.sh tests/e2e/guard-command.sh tests/e2e-linux/run.sh tests/e2e-linux/session/*.sh tests/e2e-linux/oracle/notification-oracle.sh benchmarks/perf-baseline-compare.sh scripts/*.sh .githooks/pre-commit
+          PYTHONPYCACHEPREFIX=/tmp/agent-desktop-pycache python3 -m py_compile tests/e2e/*.py tests/e2e-linux/*.py tests/e2e-linux/runner/*.py tests/e2e-linux/scenarios/*.py tests/e2e-linux/session/*.py
           PYTHONPYCACHEPREFIX=/tmp/agent-desktop-pycache python3 -m unittest discover -s tests/e2e -p 'test_*.py'
           AGENT_DESKTOP_E2E_SKIP_LIVE=1 PYTHONPYCACHEPREFIX=/tmp/agent-desktop-pycache python3 -I -m unittest discover -s tests/e2e-linux -p 'test_*.py'
-          python3 scripts/check-linux-findings.py
           shellcheck -x -e SC2034,SC2154 tests/real-apps/numbers-sheets.sh
           PYTHONPYCACHEPREFIX=/tmp/agent-desktop-pycache python3 -m unittest discover -s tests/real-apps -p '*_test.py'
-          PYTHONPYCACHEPREFIX=/tmp/agent-desktop-pycache python3 scripts/perf_ab_probe_test.py
-          python3 -I -B scripts/test-linux-live-gate.py
+          PYTHONPYCACHEPREFIX=/tmp/agent-desktop-pycache python3 benchmarks/perf_ab_probe_test.py
       - name: Validate GitHub Actions workflows
-        run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.11
+        env:
+          ACTIONLINT_VERSION: 1.7.11
+          ACTIONLINT_SHA256: 900919a84f2229bac68ca9cd4103ea297abc35e9689ebb842c6e34a3d1b01b0a
+        run: |
+          set -euo pipefail
+          archive="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          curl -fsSL -o "$RUNNER_TEMP/$archive" \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/${archive}"
+          echo "${ACTIONLINT_SHA256}  $RUNNER_TEMP/$archive" | sha256sum --check --status
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint"
+      - name: Enforce CI workflow and cache hygiene
+        run: python3 -I scripts/check_ci_hygiene.py
+
+
+  docs:
+    name: Docs build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - name: Check the decision model guide example
+        run: node --test tests/docs/*.test.js
+      - name: Install docs dependencies
+        working-directory: apps/docs
+        run: npx --yes pnpm@11.1.3 install --frozen-lockfile
+      - name: Build docs
+        working-directory: apps/docs
+        env:
+          NEXT_TELEMETRY_DISABLED: '1'
+        run: npx --yes pnpm@11.1.3 build
+
+
+  release-docs:
+    name: Release docs changelog
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - name: Check the docs changelog covers the release bump
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.sha }}
+        run: node scripts/check-docs-changelog.js
 
 
   msrv:
@@ -52,6 +107,23 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Restore cargo registry cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml', 'src/Cargo.toml') }}
+          restore-keys: ${{ runner.os }}-cargo-
+
+      - name: Restore the Test (Linux) dependency cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/
+          key: ${{ runner.os }}-${{ runner.arch }}-linux-test-deps-v1-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml', 'src/Cargo.toml') }}
+
       - run: rustup toolchain install 1.89.0 --profile minimal
       - run: cargo +1.89.0 check --locked -p agent-desktop-core -p agent-desktop-linux -p agent-desktop --all-targets
 
@@ -82,14 +154,12 @@ jobs:
           key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml', 'src/Cargo.toml') }}
           restore-keys: ${{ runner.os }}-cargo-
 
-      - name: Cache build artifacts
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore dependency build cache
+        id: target-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target/
-          key: ${{ runner.os }}-build-ci-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml', 'src/Cargo.toml') }}-${{ hashFiles('crates/**/*.rs', 'src/**/*.rs', 'tests/**/*.rs') }}
-          restore-keys: |
-            ${{ runner.os }}-build-ci-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml', 'src/Cargo.toml') }}-
-            ${{ runner.os }}-build-ci-
+          key: ${{ runner.os }}-${{ runner.arch }}-macos-test-deps-v1-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml', 'src/Cargo.toml') }}
 
       - name: Check dependency isolation
         run: |
@@ -101,16 +171,28 @@ jobs:
           echo "OK: core crate has no platform dependencies"
 
       - name: Enforce Rust source rules
-        run: scripts/check-rust-file-size.sh
+        run: python3 -I scripts/check_rust_source.py
 
       - name: Enforce architecture boundaries
-        run: scripts/check-architecture.sh
+        run: python3 -I scripts/check_architecture.py "$PWD"
 
-      - name: Enforce no delivery-plan references in source
-        run: scripts/check-no-phase-references.sh
+      - name: Enforce policy lane separation
+        run: python3 -I scripts/check_policy_separation.py "$PWD"
 
-      - name: Enforce the stale_ref constructors take only ref ids
-        run: scripts/check-stale-ref-constructor-misuse.sh
+      - name: Enforce no application names in runtime source
+        run: scripts/check-no-app-names.sh
+
+      - name: Enforce agent docs and docs-site contracts
+        run: python3 -I scripts/check_agent_docs.py
+
+      - name: Enforce agent-facing prose rules
+        run: python3 -I scripts/check_prose.py
+
+      - name: Enforce skill claims against the CLI and FFI header
+        run: scripts/cargo-test-isolated-home.sh test --locked -p agent-desktop --bin agent-desktop skill_claim
+
+      - name: Check rustdoc warnings
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p agent-desktop-core -p agent-desktop-macos -p agent-desktop -p agent-desktop-ffi
 
       - name: Clippy
         run: cargo clippy --locked -p agent-desktop-core -p agent-desktop-macos -p agent-desktop -p agent-desktop-ffi --all-targets -- -D warnings
@@ -132,6 +214,32 @@ jobs:
         run: |
           clang -fobjc-arc -fblocks -Wall -Wextra -Werror -framework AppKit tests/native/appkit_workspace_name_test.m -o "$RUNNER_TEMP/appkit-workspace-name-test"
           "$RUNNER_TEMP/appkit-workspace-name-test"
+
+      - name: Native launch by translated app name
+        run: |
+          clang -fobjc-arc -fblocks -Wall -Wextra -Werror -mmacosx-version-min=10.15 -framework AppKit tests/native/launch_display_name_test.m -o "$RUNNER_TEMP/launch-display-name-test"
+          "$RUNNER_TEMP/launch-display-name-test" -AppleLanguages '(es)'
+
+      - name: macOS VM host and guest agent compile, sign, and refuse a missing command
+        run: |
+          VM_HOST_DIR="$RUNNER_TEMP/macos"
+          mkdir -p "$VM_HOST_DIR"
+          xcrun swiftc -O providers/macos/vmhost.swift -o "$VM_HOST_DIR/vmhost"
+          codesign -f -s - --entitlements providers/macos/vm.entitlements "$VM_HOST_DIR/vmhost"
+          codesign -d --entitlements - "$VM_HOST_DIR/vmhost" 2>&1 | grep -q com.apple.security.virtualization
+          xcrun swiftc -O -target arm64-apple-macos13.0 providers/macos/guestagent.swift -o "$VM_HOST_DIR/agent-desktop-guest"
+          codesign -f -s - "$VM_HOST_DIR/agent-desktop-guest"
+          set +e
+          "$VM_HOST_DIR/vmhost" > "$VM_HOST_DIR/usage.json" 2>&1
+          USAGE_STATUS=$?
+          set -e
+          test "$USAGE_STATUS" -eq 1
+          python3 - "$VM_HOST_DIR/usage.json" <<'PY'
+          import json, sys
+          reply = json.load(open(sys.argv[1]))
+          assert reply["ok"] is False, "vmhost accepted a missing command"
+          assert "install" in reply["message"] and "clone" in reply["message"], reply["message"]
+          PY
 
       - name: Locator benchmark adapter contract
         run: scripts/cargo-test-isolated-home.sh test --locked -p agent-desktop-core --example locator_benchmark
@@ -185,16 +293,9 @@ jobs:
         run: |
           scripts/ci-ffi-helper-discovery-smoke.sh
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
-
-      - name: jev-desktop tests
-        run: |
-          node scripts/jev/run.test.mjs
-          node scripts/jev/act.test.mjs
-          node scripts/jev/run.integration.test.mjs
-          node scripts/jev/evidence.test.mjs
 
       - name: NPM package contents
         run: |
@@ -203,6 +304,17 @@ jobs:
 
       - name: NPM wrapper smoke
         run: scripts/ci-npm-wrapper-smoke.sh
+
+      - name: Prune workspace artifacts from the dependency cache
+        if: github.ref == 'refs/heads/main' && steps.target-cache.outputs.cache-hit != 'true'
+        run: scripts/prune-ci-target-cache.sh
+
+      - name: Save dependency build cache
+        if: github.ref == 'refs/heads/main' && steps.target-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/
+          key: ${{ runner.os }}-${{ runner.arch }}-macos-test-deps-v1-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml', 'src/Cargo.toml') }}
 
   test-linux:
     name: Test (Linux)
@@ -217,6 +329,9 @@ jobs:
         run: |
           rustup show
           rustup component add clippy
+
+      - name: Enforce no application names in runtime source
+        run: scripts/check-no-app-names.sh
 
       - name: Install AT-SPI bus and virtual display
         run: |
@@ -233,14 +348,12 @@ jobs:
           key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml', 'src/Cargo.toml') }}
           restore-keys: ${{ runner.os }}-cargo-
 
-      - name: Cache build artifacts
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore dependency build cache
+        id: target-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target/
-          key: ${{ runner.os }}-build-ci-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml', 'src/Cargo.toml') }}-${{ hashFiles('crates/**/*.rs', 'src/**/*.rs', 'tests/**/*.rs') }}
-          restore-keys: |
-            ${{ runner.os }}-build-ci-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml', 'src/Cargo.toml') }}-
-            ${{ runner.os }}-build-ci-
+          key: ${{ runner.os }}-${{ runner.arch }}-linux-test-deps-v1-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml', 'src/Cargo.toml') }}
 
       - name: Check dependency isolation
         run: |
@@ -251,6 +364,11 @@ jobs:
             exit 1
           fi
           echo "OK: core crate has no platform or async-bus dependencies on normal, build, or dev edges"
+
+      - name: Wayland backend feature gate
+        run: |
+          bash scripts/check-wayland-backend-features-selftest.sh
+          bash scripts/check-wayland-backend-features.sh
 
       - name: Clippy
         run: cargo clippy --locked -p agent-desktop-core -p agent-desktop-linux -p agent-desktop -p agent-desktop-ffi --all-targets -- -D warnings
@@ -275,10 +393,32 @@ jobs:
       - name: Build Linux clipboard owner helper
         run: cargo build --locked --release -p agent-desktop-linux --bins
 
+      - name: Linux ELF gates (NEEDED set, size)
+        run: |
+          set -euo pipefail
+          SUMMARY=""
+          for FILE in agent-desktop agent-desktop-linux-clipboard-owner; do
+            PATH_TO="target/release/${FILE}"
+            readelf -d "${PATH_TO}" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' | sort > "${RUNNER_TEMP}/${FILE}.needed"
+            awk -v section="[${FILE}]" '$0 == section { on = 1; next } /^\[/ { on = 0 } on && NF' tests/fixtures/linux-elf-needed.txt | sort > "${RUNNER_TEMP}/${FILE}.baseline"
+            if grep -q '^PLACEHOLDER' "${RUNNER_TEMP}/${FILE}.baseline" || [ ! -s "${RUNNER_TEMP}/${FILE}.baseline" ]; then
+              echo "FAIL: tests/fixtures/linux-elf-needed.txt has no recorded NEEDED set for ${FILE}"
+              cat "${RUNNER_TEMP}/${FILE}.needed"
+              exit 1
+            fi
+            if ! diff -u "${RUNNER_TEMP}/${FILE}.baseline" "${RUNNER_TEMP}/${FILE}.needed"; then
+              echo "FAIL: ${FILE} NEEDED set differs from tests/fixtures/linux-elf-needed.txt"
+              exit 1
+            fi
+            SUMMARY="${SUMMARY}${FILE} $(stat -c%s "${PATH_TO}") bytes, needs $(tr '\n' ' ' < "${RUNNER_TEMP}/${FILE}.needed")| "
+          done
+          echo "Linux ELF summary: ${SUMMARY}(release.yml checks the glibc floor on the ubuntu:22.04 build)"
+          echo "Linux ELF summary: ${SUMMARY}(release.yml checks the glibc floor on the ubuntu:22.04 build)" >> "$GITHUB_STEP_SUMMARY"
+
       - name: glibc floor gate self-test
         run: scripts/check-elf-glibc-floor-selftest.sh
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
 
@@ -338,6 +478,17 @@ jobs:
           assert "session bus" in doc["error"]["suggestion"], "error does not carry the recovery step"
           '
 
+      - name: Prune workspace artifacts from the dependency cache
+        if: github.ref == 'refs/heads/main' && steps.target-cache.outputs.cache-hit != 'true'
+        run: scripts/prune-ci-target-cache.sh
+
+      - name: Save dependency build cache
+        if: github.ref == 'refs/heads/main' && steps.target-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/
+          key: ${{ runner.os }}-${{ runner.arch }}-linux-test-deps-v1-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml', 'src/Cargo.toml') }}
+
   test-windows:
     name: Test (Windows)
     runs-on: windows-latest
@@ -352,6 +503,10 @@ jobs:
 
       - name: Install Rust toolchain
         run: rustup show
+
+      - name: Enforce no application names in runtime source
+        shell: bash
+        run: scripts/check-no-app-names.sh
 
       # Core resolves its home directory from HOME, then USERPROFILE (crates/core/src/refs/mod.rs), so the lane points both at a throwaway directory.
       - name: Isolate HOME for the whole lane
@@ -377,14 +532,12 @@ jobs:
           key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml', 'src/Cargo.toml') }}
           restore-keys: ${{ runner.os }}-cargo-
 
-      - name: Cache build artifacts
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore dependency build cache
+        id: target-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target/
-          key: ${{ runner.os }}-build-ci-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml', 'src/Cargo.toml') }}-${{ hashFiles('crates/**/*.rs', 'src/**/*.rs', 'tests/**/*.rs') }}
-          restore-keys: |
-            ${{ runner.os }}-build-ci-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml', 'src/Cargo.toml') }}-
-            ${{ runner.os }}-build-ci-
+          key: ${{ runner.os }}-${{ runner.arch }}-windows-test-deps-v1-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml', 'src/Cargo.toml') }}
 
       - name: Check dependency isolation
         shell: pwsh
@@ -542,6 +695,18 @@ jobs:
           }
           Write-Host 'OK: private artifacts stayed under RUNNER_TEMP'
 
+      - name: Prune workspace artifacts from the dependency cache
+        if: github.ref == 'refs/heads/main' && steps.target-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: ./scripts/prune-ci-target-cache.ps1
+
+      - name: Save dependency build cache
+        if: github.ref == 'refs/heads/main' && steps.target-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/
+          key: ${{ runner.os }}-${{ runner.arch }}-windows-test-deps-v1-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml', 'src/Cargo.toml') }}
+
   test-windows-arm:
     name: Test (Windows ARM64)
     runs-on: windows-11-arm
@@ -579,6 +744,13 @@ jobs:
             ${{ env.CARGO_HOME }}/git/db/
           key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml', 'src/Cargo.toml') }}
           restore-keys: ${{ runner.os }}-${{ runner.arch }}-cargo-
+
+      - name: Restore dependency build cache
+        id: target-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/
+          key: ${{ runner.os }}-${{ runner.arch }}-windows-arm-test-deps-v1-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml', 'src/Cargo.toml') }}
 
       - name: Clippy
         run: cargo clippy --locked -p agent-desktop-core -p agent-desktop-windows -p agent-desktop -p agent-desktop-ffi --all-targets -- -D warnings
@@ -644,6 +816,18 @@ jobs:
             exit 1
           }
           Write-Host 'OK: private artifacts stayed under RUNNER_TEMP'
+
+      - name: Prune workspace artifacts from the dependency cache
+        if: github.ref == 'refs/heads/main' && steps.target-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: ./scripts/prune-ci-target-cache.ps1
+
+      - name: Save dependency build cache
+        if: github.ref == 'refs/heads/main' && steps.target-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/
+          key: ${{ runner.os }}-${{ runner.arch }}-windows-arm-test-deps-v1-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml', 'src/Cargo.toml') }}
 
   windows-lib-test-parity:
     name: Windows lib-test parity (x64 vs ARM64)
@@ -719,8 +903,8 @@ jobs:
           rustup show
           rustup target add ${{ matrix.target }}
 
-      - name: Cache cargo registry
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore cargo registry cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry/index/
@@ -729,8 +913,16 @@ jobs:
           key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml', 'src/Cargo.toml') }}
           restore-keys: ${{ runner.os }}-cargo-
 
-      - name: Install pinned cbindgen 0.29.4
+      - name: Restore the pinned cbindgen binary
+        id: cbindgen-cache
         if: matrix.target == 'aarch64-apple-darwin'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/cbindgen
+          key: ${{ runner.os }}-${{ runner.arch }}-cbindgen-0.29.4
+
+      - name: Install pinned cbindgen 0.29.4
+        if: matrix.target == 'aarch64-apple-darwin' && steps.cbindgen-cache.outputs.cache-hit != 'true'
         run: cargo install cbindgen --version 0.29.4 --locked
 
       - name: Verify header matches source (cbindgen --verify)
@@ -743,23 +935,28 @@ jobs:
 
       - name: Build FFI dylib (stub adapter)
         if: matrix.target == 'aarch64-apple-darwin'
+        env:
+          FFI_TARGET: ${{ matrix.target }}
         run: >
           cargo build --locked --profile release-ffi
-          -p agent-desktop-ffi --features stub-adapter
+          -p agent-desktop-ffi --features stub-adapter --target "$FFI_TARGET"
 
       - name: Locate dylib
         id: dylib
         if: matrix.target == 'aarch64-apple-darwin'
+        env:
+          FFI_TARGET: ${{ matrix.target }}
         run: |
-          DYLIB=$(find target/release-ffi -name 'libagent_desktop_ffi.*' \
+          DYLIB_DIR="target/$FFI_TARGET/release-ffi"
+          DYLIB=$(find "$DYLIB_DIR" -name 'libagent_desktop_ffi.*' \
                     \( -name '*.dylib' -o -name '*.so' -o -name '*.dll' \) | head -1)
           if [ -z "$DYLIB" ]; then
-            echo "FAIL: dylib not found under target/release-ffi"
+            echo "FAIL: dylib not found under $DYLIB_DIR"
             exit 1
           fi
           echo "path=$DYLIB" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         if: matrix.target == 'aarch64-apple-darwin'
         with:
           python-version: '3.12'

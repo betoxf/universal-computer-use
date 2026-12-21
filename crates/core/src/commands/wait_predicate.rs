@@ -152,7 +152,7 @@ fn visible(
     adapter: &dyn PlatformAdapter,
     deadline: crate::Deadline,
 ) -> Result<Value, AdapterError> {
-    let live = adapter.get_live_element(handle, deadline)?;
+    let live = adapter.get_live_element_without_value(handle, deadline)?;
     let evidence = crate::tree::state::VisibilityEvidence {
         bounds: live.bounds,
         states: live.state.states,

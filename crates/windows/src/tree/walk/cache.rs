@@ -1,6 +1,7 @@
 use agent_desktop_core::LocatorField;
 
 use crate::tree::properties::PropertyOutcome;
+use crate::tree::properties::property_ids::TreeProperty;
 
 /// The module every client-side proxy provider is served from.
 ///
@@ -30,6 +31,23 @@ impl CachePolicy {
     pub fn batches(self) -> bool {
         matches!(self, CachePolicy::Batch)
     }
+}
+
+/// The properties one walk's cache request carries: the read set, plus the
+/// runtime id the cycle guard keys on.
+///
+/// The runtime id is deliberately in no read set - nothing projects it through
+/// `ElementProperties` - but the guard asks each node for one, and a walk whose
+/// request leaves it out pays a cross-process `GetRuntimeId` per node to read
+/// it live. Listing it here once keeps the request and the guard's needs from
+/// drifting apart, and the deduplication keeps a read set that ever carries it
+/// from adding it twice.
+pub fn cached_walk_properties(set: &[TreeProperty]) -> Vec<TreeProperty> {
+    let mut properties = set.to_vec();
+    if !properties.contains(&TreeProperty::RuntimeId) {
+        properties.push(TreeProperty::RuntimeId);
+    }
+    properties
 }
 
 /// Chooses the policy from a root-level `ProviderDescription` read and the
@@ -106,7 +124,7 @@ fn names_the_process(description: &str, target_pid: u32) -> bool {
 
 #[cfg(target_os = "windows")]
 mod imp {
-    use super::{CachePolicy, policy_for};
+    use super::{CachePolicy, cached_walk_properties, policy_for};
     use crate::tree::automation::{failure_of, uia_failure_error};
     use crate::tree::element::UIAElement;
     use crate::tree::properties::property_ids::{TreeProperty, uia_property};
@@ -133,7 +151,14 @@ mod imp {
     /// Only the properties the walk will read are requested, `IsPassword`
     /// among them, so the secure-field gate has its input in the same batch
     /// as the properties it gates and costs no second round trip.
-    pub fn build_walk_cache_request(client: &UIAutomation) -> Result<UICacheRequest, AdapterError> {
+    ///
+    /// The cycle guard's runtime id rides along beside `set` - see
+    /// [`cached_walk_properties`] - so a batched walk reads the guard's key
+    /// from the cache instead of asking each node for it live.
+    pub fn build_walk_cache_request(
+        client: &UIAutomation,
+        set: &[TreeProperty],
+    ) -> Result<UICacheRequest, AdapterError> {
         let request = client
             .create_cache_request()
             .map_err(|error| uia_failure_error(failure_of(&error), "create a cache request"))?;
@@ -143,7 +168,7 @@ mod imp {
         request
             .set_tree_scope(TreeScope::Element)
             .map_err(|error| uia_failure_error(failure_of(&error), "set the cache tree scope"))?;
-        for property in TreeProperty::WALK_SET {
+        for property in cached_walk_properties(set) {
             request
                 .add_property(uia_property(property))
                 .map_err(|error| {

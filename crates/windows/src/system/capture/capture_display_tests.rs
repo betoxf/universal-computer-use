@@ -1,13 +1,13 @@
 use super::{
-    capture_display_at, capture_display_bounds, display_capture_geometry, fail_after_alloc,
-    gdi_balance,
+    DibSection, capture_display_at, capture_display_bounds, display_capture_geometry,
+    fail_after_alloc, gdi_balance,
 };
 use crate::system::display::{display_at, list_displays_live};
-use crate::tree::fixture::bootstrap;
+use crate::system::test_support::apartment::bootstrap;
 use agent_desktop_core::{Deadline, ErrorCode, Rect};
 use std::time::Duration;
 
-use crate::system::fixture::test_time::deadline;
+use crate::system::test_support::test_time::deadline;
 
 #[test]
 fn index_zero_matches_primary_enumeration_dimensions() {
@@ -141,4 +141,31 @@ fn gdi_objects_balance_across_success_deadline_and_forced_failure() {
         0,
         "forced failure must still Drop every GDI object"
     );
+}
+
+/// A DIB section that only GDI has painted holds zero alpha bytes; the read
+/// path must hand the encoder opaque pixels with the painted colour intact.
+#[test]
+fn gdi_painted_display_surface_reads_back_opaque() {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::Graphics::Gdi::{CreateSolidBrush, DeleteObject, FillRect};
+
+    let surface = DibSection::create(4, 4).expect("the test host must allocate a DIB section");
+    let brush = unsafe { CreateSolidBrush(0x0056_3412) };
+    assert!(!brush.is_null(), "the test host must create a solid brush");
+    let area = RECT {
+        left: 0,
+        top: 0,
+        right: 4,
+        bottom: 4,
+    };
+    let filled = unsafe { FillRect(surface.dc_pair.memory_dc, &area, brush) };
+    unsafe { DeleteObject(brush) };
+    assert_ne!(filled, 0, "FillRect must paint the DIB section");
+
+    let pixels = surface.into_bgra().expect("read back the painted surface");
+    assert_eq!(pixels.len(), 4 * 4 * 4);
+    for pixel in pixels.chunks_exact(4) {
+        assert_eq!(pixel, [0x56, 0x34, 0x12, 0xff]);
+    }
 }

@@ -1,4 +1,5 @@
 pub(crate) mod action_list;
+pub(crate) mod array_ladder;
 pub(crate) mod attributes;
 pub(crate) mod ax_absence;
 pub(crate) mod ax_ipc;
@@ -6,8 +7,11 @@ pub(crate) mod ax_value;
 pub(crate) mod bounded_string;
 pub(crate) mod capabilities;
 pub(crate) mod cf_type;
+pub(crate) mod echo_readback;
 pub(crate) mod element;
 pub(crate) mod empty_text;
+pub(crate) mod grid_position;
+pub(crate) mod menu_shortcut;
 pub(crate) mod native_id;
 pub(crate) mod node_attr_states;
 pub(crate) mod node_attribute_decode;
@@ -21,6 +25,7 @@ pub(crate) mod node_control_states;
 pub(crate) mod node_identifiers;
 pub(crate) mod node_semantic_states;
 pub(crate) mod readonly;
+pub(crate) mod selectable_member;
 #[cfg(target_os = "macos")]
 pub(crate) mod selection_owner;
 pub(crate) mod selection_verdicts;

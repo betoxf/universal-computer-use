@@ -8,6 +8,10 @@ agent-desktop is a CLI and C library. It reads the accessibility tree of desktop
 
 No. Commands that take a ref find the element in the accessibility tree, not by matching pixels. `screenshot` is a separate command. An app that publishes no accessibility tree is not visible to agent-desktop.
 
+## How is agent-desktop different from PyAutoGUI, nut.js, or a model's computer-use tool?
+
+All three send input at screen coordinates, so the click depends on where the target happened to be. agent-desktop sends actions at a ref, and a UI that changed gives `STALE_REF` instead of a click on whatever now occupies those pixels. PyAutoGUI and nut.js also leave verification to you; a model's computer-use tool pays for an image and a model call at every step. Reach for a screenshot tool when an app publishes no accessibility tree, and for a coordinate library when you have a fixed layout and no need to read the UI back. [Choosing an approach](https://agent-browser.dev/desktop/guides/choosing-an-approach) compares them side by side, including when each is the better choice.
+
 ## How does agent-desktop work?
 
 `snapshot` reads an app's accessibility tree and prints it as JSON, with a ref for each element an agent can act on. Actions take a ref from a snapshot, and each command prints one JSON envelope. The [introduction](https://agent-browser.dev/desktop) shows the components, from the CLI or C library down to the platform accessibility API.
@@ -54,7 +58,7 @@ Yes. It is licensed under [Apache-2.0](../LICENSE).
 
 Snapshots, window titles, clipboard reads, notifications, screenshots, and command results contain the desktop content you asked to read. `--debug --screenshot PATH.html` writes a local HTML page with a screenshot and the accessibility data. Session traces redact sensitive structured fields, but they can keep evidence artifacts. Keep these files and your agent's transcripts private. Redaction does not make a screenshot safe to publish.
 
-The native CLI does not require a remote model service. The optional [JEV helper](../skills/jev-desktop/SKILL.md) sends your goal and screen descriptions to the model provider you configure. Use it only with data that provider may see.
+The native CLI does not require a remote model service. When you connect it to a decision model or LLM loop, your caller sends screen descriptions to the model provider you configure. Use it only with data that provider may see.
 
 Probe captures under `probes/` record technical details such as OS versions and window geometry. Review them before publishing, even after you redact identity fields.
 

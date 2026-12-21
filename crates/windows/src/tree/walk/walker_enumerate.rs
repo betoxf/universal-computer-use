@@ -2,6 +2,9 @@ use agent_desktop_core::{AdapterError, Deadline, LocatorStats, ObservedSubtree};
 use serde_json::json;
 
 use super::walker::{NodeKey, TreeSource, WalkBudget};
+use super::walker_axis::EnumerationAxis;
+use super::walker_observe::observe;
+use crate::actions::click_container::AncestorFacts;
 use crate::tree::automation::{UiaFailure, uia_failure_error};
 
 /// How long a boundary node's child-count-only read gets, independent of the
@@ -24,27 +27,6 @@ const BOUNDARY_COUNT_BUDGET: std::time::Duration = std::time::Duration::from_mil
 /// trace segment cannot be flooded from a single walk.
 const MAX_REPORTED_FAILURES: usize = 8;
 
-/// Which of the two enumeration calls faulted.
-///
-/// Typed rather than a string: the two axes behave differently against a dead
-/// provider - descent surfaces `E_FAIL` while the sibling terminator is
-/// indistinguishable from end-of-list (A14-4) - so a reader of a trace segment
-/// needs to know which one this was, and a typo must not be able to change it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum EnumerationAxis {
-    FirstChild,
-    NextSibling,
-}
-
-impl EnumerationAxis {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::FirstChild => "first_child",
-            Self::NextSibling => "next_sibling",
-        }
-    }
-}
-
 /// One node's child list as the enumeration loop found it.
 struct ChildRead<N> {
     elements: Vec<N>,
@@ -60,6 +42,7 @@ pub struct TreeWalk<'a, S: TreeSource> {
     source: &'a S,
     budget: WalkBudget,
     ancestors: Vec<(NodeKey, S::Node)>,
+    ancestor_facts: Vec<AncestorFacts>,
     stats: LocatorStats,
     complete: bool,
     failures: Vec<AdapterError>,
@@ -72,6 +55,7 @@ impl<'a, S: TreeSource> TreeWalk<'a, S> {
             source,
             budget,
             ancestors: Vec::new(),
+            ancestor_facts: Vec::new(),
             stats: LocatorStats::default(),
             complete: true,
             failures: Vec::new(),
@@ -137,6 +121,16 @@ impl<'a, S: TreeSource> TreeWalk<'a, S> {
     /// full sibling list read knows how many children it skipped, but a
     /// deadline- or sibling-cap-cut list has an unknowable count and marks the
     /// node without one.
+    ///
+    /// A node whose children were just enumerated is read once more, so its
+    /// evidence comes from the same moment as its child list. Its first read
+    /// arrived with the sibling enumeration that found it, which is earlier than
+    /// the read of its own children by every earlier sibling's subtree; on a list
+    /// that re-orders while it is read, the two address different items, and a
+    /// re-sorting list would otherwise publish a row whose name disagrees with
+    /// its cells. Leaves keep the read they arrived with, and a node at a depth
+    /// boundary enumerates its children without publishing any of them, so there
+    /// is no row and cell pair to tear: neither pays the second read.
     fn visit_entered(
         &mut self,
         node: &S::Node,
@@ -144,10 +138,10 @@ impl<'a, S: TreeSource> TreeWalk<'a, S> {
         raw_depth: u8,
     ) -> Option<ObservedSubtree> {
         self.note_visit(logical_depth, raw_depth);
-        let (properties, evidence, read_failures) = self.source.evidence(node);
+        let mut seen = observe(self.source, node, &self.ancestor_facts);
         self.stats.reads.counts.observation_attempts += 1;
-        self.stats.reads.health.native_read_failures += read_failures;
-        let web_wrapper = self.source.is_web_wrapper(node, &properties);
+        self.stats.reads.health.native_read_failures += seen.read_failures;
+        let web_wrapper = self.source.is_web_wrapper(node, &seen.properties);
         if web_wrapper {
             self.stats.traversal.web_wrapper_nodes += 1;
         }
@@ -168,6 +162,21 @@ impl<'a, S: TreeSource> TreeWalk<'a, S> {
             raw_depth >= self.budget.max_raw_depth && !read.elements.is_empty();
         let at_boundary =
             truncated_by_raw_depth || child_logical_depth > self.budget.max_logical_depth;
+        if !read.elements.is_empty() && !at_boundary {
+            match self.source.refreshed(node) {
+                Ok(fresh) => {
+                    seen = observe(self.source, &fresh, &self.ancestor_facts);
+                    self.stats.reads.health.native_read_failures += seen.read_failures;
+                }
+                Err(failure) => {
+                    self.record(failure, EnumerationAxis::Refresh, raw_depth, 0);
+                    self.complete = false;
+                    return None;
+                }
+            }
+        }
+        let facts = seen.facts();
+        let evidence = seen.evidence;
         let (children, children_count, subtree_complete) = if at_boundary {
             if truncated_by_raw_depth {
                 self.stats.traversal.limits.depth_hits += 1;
@@ -178,7 +187,9 @@ impl<'a, S: TreeSource> TreeWalk<'a, S> {
                 .flatten();
             (Vec::new(), count, read.complete && !truncated_by_raw_depth)
         } else {
+            self.ancestor_facts.push(facts);
             let (children, complete) = self.visit_children(read, (child_logical_depth, raw_depth));
+            self.ancestor_facts.pop();
             (children, None, complete)
         };
         if !subtree_complete {
@@ -324,7 +335,8 @@ impl<'a, S: TreeSource> TreeWalk<'a, S> {
 /// Builds the structured error a failed enumeration surfaces.
 ///
 /// Shape only: the failure's own HRESULT or sentinel, which axis faulted, how
-/// deep the walk was, and how many siblings had been retired. No name, class
+/// deep the walk was, and how many siblings had been retired, beside the
+/// `complete` and `retryable` disposition `uia_failure_error` stamps. No name, class
 /// name, property value, window title, or provider description may enter here —
 /// adapter error text is cloned into session trace segments and the trace HTML
 /// export, so anything baked in is persisted.

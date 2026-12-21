@@ -123,6 +123,7 @@ def sender(ctx, *flags):
 def _ref(ctx: LegContext, name: str) -> str:
     envelope = ctx.product(["snapshot", "--surface", "system-tray", "-i"])
     assert envelope.ok, envelope.raw
+    assert (envelope.data or {}).get("ref_count", 0) > 0, envelope.raw
     stack = [(envelope.data or {}).get("tree")]
     while stack:
         node = stack.pop()

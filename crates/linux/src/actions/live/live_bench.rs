@@ -7,8 +7,8 @@ use agent_desktop_core::{
 use zbus::zvariant::OwnedValue;
 
 use crate::LinuxAdapter;
-use crate::system::{PROPERTIES_INTERFACE, window::window_id, within};
-use crate::tree::live::live_launch::{Launched, nonce};
+use crate::system::{PROPERTIES_INTERFACE, bus::window_id, within};
+use crate::tree::test_support::live_launch::{Launched, nonce};
 use crate::tree::{AtspiElement, list_children, read_node};
 
 use super::live_bench_env::qt_environment;
@@ -195,7 +195,13 @@ impl Bench {
         request: ActionRequest,
     ) -> Result<ActionResult, AdapterError> {
         let lease = SystemOps::acquire_interaction_lease(&self.adapter, deadline(30_000))?;
-        crate::actions::execute_action(self.adapter.bus(), handle, request, &lease)
+        crate::actions::execute_action(
+            self.adapter.bus(),
+            &crate::system::display::session_capabilities::SessionCapabilities::current(),
+            handle,
+            request,
+            &lease,
+        )
     }
 
     pub(in crate::actions) fn fixture_file(&self, name: &str) -> std::path::PathBuf {
@@ -243,7 +249,7 @@ impl Bench {
     }
 
     pub(in crate::actions) fn has_state(&self, handle: &NativeHandle, bit: u32) -> bool {
-        crate::tree::vocabulary::state_bits::StateBits::new(&self.raw_states(handle)).has(bit)
+        crate::tree::vocabulary::states::StateBits::new(&self.raw_states(handle)).has(bit)
     }
 
     pub(in crate::actions) fn action_names(&self, handle: &NativeHandle) -> Vec<String> {

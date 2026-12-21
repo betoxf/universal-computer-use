@@ -1,21 +1,10 @@
+use crate::system::test_support::scratch_dir::ScratchDir;
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
 use super::*;
-
-fn scratch(name: &str) -> PathBuf {
-    use std::os::unix::fs::DirBuilderExt;
-
-    let name = agent_desktop_core::temporary_file_name(std::ffi::OsStr::new(name));
-    let dir = std::env::temp_dir().join(name);
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&dir)
-        .expect("exclusive private temporary directory");
-    dir
-}
 
 fn me() -> u32 {
     rustix::process::getuid().as_raw()
@@ -53,8 +42,10 @@ fn other_uris_are_refused() {
 
 #[test]
 fn a_file_outside_the_allowed_directories_is_neither_read_nor_removed() {
-    let dir = scratch("outside");
-    let other = scratch("elsewhere");
+    let guard_dir = ScratchDir::new("outside");
+    let dir = guard_dir.path().to_path_buf();
+    let guard_other = ScratchDir::new("elsewhere");
+    let other = guard_other.path().to_path_buf();
     let path = dir.join("shot.png");
     fs::write(&path, b"x").expect("a file");
     assert!(take_file(&path, &[other], me(), long_ago()).is_err());
@@ -63,7 +54,8 @@ fn a_file_outside_the_allowed_directories_is_neither_read_nor_removed() {
 
 #[test]
 fn a_symlink_is_refused_and_its_target_survives() {
-    let dir = scratch("link");
+    let guard_dir = ScratchDir::new("link");
+    let dir = guard_dir.path().to_path_buf();
     let target = dir.join("target.png");
     let link = dir.join("link.png");
     fs::write(&target, b"secret").expect("a target");
@@ -74,7 +66,8 @@ fn a_symlink_is_refused_and_its_target_survives() {
 
 #[test]
 fn a_file_of_another_user_is_refused_and_kept() {
-    let dir = scratch("owner");
+    let guard_dir = ScratchDir::new("owner");
+    let dir = guard_dir.path().to_path_buf();
     let path = dir.join("shot.png");
     fs::write(&path, b"x").expect("a file");
     assert!(take_file(&path, std::slice::from_ref(&dir), me() + 1, long_ago()).is_err());
@@ -83,7 +76,8 @@ fn a_file_of_another_user_is_refused_and_kept() {
 
 #[test]
 fn a_file_older_than_the_request_is_refused_and_kept() {
-    let dir = scratch("stale");
+    let guard_dir = ScratchDir::new("stale");
+    let dir = guard_dir.path().to_path_buf();
     let path = dir.join("shot.png");
     fs::write(&path, b"x").expect("a file");
     let later = SystemTime::now() + Duration::from_secs(3_600);
@@ -93,7 +87,8 @@ fn a_file_older_than_the_request_is_refused_and_kept() {
 
 #[test]
 fn a_directory_is_not_a_screenshot() {
-    let dir = scratch("dir");
+    let guard_dir = ScratchDir::new("dir");
+    let dir = guard_dir.path().to_path_buf();
     let inner = dir.join("inner");
     fs::create_dir_all(&inner).expect("a directory");
     assert!(take_file(&inner, std::slice::from_ref(&dir), me(), long_ago()).is_err());
@@ -101,7 +96,8 @@ fn a_directory_is_not_a_screenshot() {
 
 #[test]
 fn a_fifo_is_refused_at_once_and_left_in_place() {
-    let dir = scratch("fifo");
+    let guard_dir = ScratchDir::new("fifo");
+    let dir = guard_dir.path().to_path_buf();
     let path = dir.join("shot.png");
     rustix::fs::mknodat(
         rustix::fs::CWD,
@@ -119,7 +115,8 @@ fn a_fifo_is_refused_at_once_and_left_in_place() {
 
 #[test]
 fn a_name_swapped_after_the_open_is_not_removed() {
-    let dir = scratch("swap");
+    let guard_dir = ScratchDir::new("swap");
+    let dir = guard_dir.path().to_path_buf();
     let path = dir.join("shot.png");
     let other = dir.join("other.png");
     fs::write(&path, b"png bytes").expect("a file");
@@ -147,33 +144,10 @@ fn a_name_swapped_after_the_open_is_not_removed() {
 
 #[test]
 fn a_file_over_the_size_cap_is_refused_and_removed() {
-    let dir = scratch("big");
+    let guard_dir = ScratchDir::new("big");
+    let dir = guard_dir.path().to_path_buf();
     let path = dir.join("shot.png");
     fs::write(&path, vec![0u8; MAX_PNG_INPUT_BYTES + 1]).expect("a file");
     assert!(take_file(&path, std::slice::from_ref(&dir), me(), long_ago()).is_err());
     assert!(!path.exists());
-}
-
-#[test]
-fn repeated_fixture_names_keep_existing_contents_and_create_private_directories() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let first = scratch("exclusive");
-    std::fs::create_dir_all(&first).expect("first directory");
-    let sentinel = first.join("sentinel");
-    std::fs::write(&sentinel, b"unchanged").expect("sentinel");
-    let second = scratch("exclusive");
-    assert_ne!(first, second);
-    assert_eq!(
-        std::fs::read(sentinel).expect("preserved sentinel"),
-        b"unchanged"
-    );
-    assert_eq!(
-        std::fs::metadata(second)
-            .expect("directory")
-            .permissions()
-            .mode()
-            & 0o777,
-        0o700
-    );
 }

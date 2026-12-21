@@ -14,6 +14,8 @@ pub(crate) mod drag_target;
 pub(crate) mod interaction;
 pub(crate) mod mouse_wheel;
 pub(crate) mod notifications;
+pub(crate) mod point;
+pub(crate) mod sandbox;
 pub(crate) mod session;
 pub(crate) mod skills;
 mod snapshot;
@@ -21,6 +23,7 @@ pub(crate) mod snapshot_tree;
 pub(crate) mod stdin;
 pub(crate) mod system;
 pub(crate) mod trace;
+pub(crate) mod wait_core;
 
 pub(crate) use snapshot::SnapshotArgs;
 
@@ -255,10 +258,17 @@ pub(crate) struct GetArgs {
     #[arg(
         long,
         default_value = "text",
-        help = "Property: text (what a person reads: content for text-bearing roles, otherwise the name), value, title, bounds, role, states"
+        help = "Property: text (what a person reads: content for text-bearing roles, otherwise the name), value, title, bounds, role, states, url (a link's destination)"
     )]
     #[serde(default = "default_get_property")]
     pub property: String,
+    #[arg(
+        long = "timeout-ms",
+        value_name = "MS",
+        help = "Maximum milliseconds for ref resolution and live reads (default 5000)"
+    )]
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
 }
 
 #[derive(Parser, Debug, Deserialize)]
@@ -276,6 +286,13 @@ pub(crate) struct IsArgs {
     )]
     #[serde(default = "default_is_property")]
     pub property: String,
+    #[arg(
+        long = "timeout-ms",
+        value_name = "MS",
+        help = "Maximum milliseconds for ref resolution and live reads (default 5000)"
+    )]
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
 }
 
 #[derive(Parser, Debug, Deserialize)]
@@ -304,6 +321,12 @@ fn default_ref_timeout_ms() -> u64 {
 pub(crate) struct ListSurfacesArgs {
     #[arg(long, help = "Filter to application by name")]
     pub app: Option<String>,
+    #[arg(
+        long,
+        name = "window-id",
+        help = "Window ID from list-windows; lists the surfaces of the application instance that owns the window"
+    )]
+    pub window_id: Option<String>,
 }
 
 #[cfg(test)]

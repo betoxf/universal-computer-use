@@ -1,5 +1,6 @@
 use agent_desktop_core::{
-    AdapterError, Deadline, InteractionPolicy, NotificationFilter, NotificationInfo,
+    AdapterError, Deadline, DeliverySemantics, InteractionPolicy, NotificationFilter,
+    NotificationInfo,
 };
 
 use super::read::ListEntry;
@@ -24,7 +25,7 @@ pub(crate) fn list_notifications(
 ) -> Result<Vec<NotificationInfo>, AdapterError> {
     let session = ActionCenterSession::open(policy, deadline)?;
     let result = list_from_center(filter, session.hwnd(), deadline);
-    close_session(session, result)
+    close_session(session, result, |_| DeliverySemantics::not_delivered())
 }
 
 fn list_from_center(

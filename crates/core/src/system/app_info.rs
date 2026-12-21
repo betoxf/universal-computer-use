@@ -25,13 +25,23 @@ pub struct AppInfo {
     pub process_instance: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub presentation: Option<AppPresentation>,
+    /// Other names the platform knows this process by, such as an executable
+    /// basename or a desktop entry name. Matching only; never serialized.
+    #[serde(skip)]
+    pub aliases: Vec<String>,
 }
 
 impl AppInfo {
     /// Whether `id` identifies this application, by exact case-insensitive
-    /// name or bundle identifier. The one predicate every launch-target
-    /// match uses, so a name match and a bundle match never drift apart.
+    /// name, bundle identifier or alias. The one predicate every application
+    /// match uses, so the name forms never drift apart between commands.
     pub fn matches_identifier(&self, id: &str) -> bool {
+        self.is_named(id) || self.aliases.iter().any(|alias| app_name_matches(alias, id))
+    }
+
+    /// Whether `id` is this application's own name or bundle identifier,
+    /// which outranks an alias another application also answers to.
+    pub fn is_named(&self, id: &str) -> bool {
         app_name_matches(&self.name, id)
             || self
                 .bundle_id
@@ -40,36 +50,14 @@ impl AppInfo {
     }
 }
 
+/// Whether `actual` names the application `expected` names: equal in the
+/// shared folded form, with or without a trailing `.exe`. Whitespace stays
+/// exact, so two names that differ only in spacing remain two applications.
 pub fn app_name_matches(actual: &str, expected: &str) -> bool {
-    matches_exact_or_with_exe_suffix(actual, expected)
-}
-
-fn matches_exact_or_with_exe_suffix(actual: &str, expected: &str) -> bool {
-    if matches_after_filtering(actual, expected) {
-        return true;
-    }
-    if expected.ends_with(".exe") {
-        return false;
-    }
-    let expected_with_exe = format!("{}.exe", expected);
-    matches_after_filtering(actual, &expected_with_exe)
-}
-
-fn matches_after_filtering(actual: &str, expected: &str) -> bool {
-    let mut actual_chars = actual
-        .chars()
-        .filter(|character| !crate::tree::search_text::is_bidirectional_control(*character));
-    let mut expected_chars = expected
-        .chars()
-        .filter(|character| !crate::tree::search_text::is_bidirectional_control(*character));
-    loop {
-        match (actual_chars.next(), expected_chars.next()) {
-            (Some(actual_char), Some(expected_char))
-                if actual_char.eq_ignore_ascii_case(&expected_char) => {}
-            (None, None) => return true,
-            _ => return false,
-        }
-    }
+    use crate::tree::search_text::folded;
+    folded(actual).eq(folded(expected))
+        || (!expected.ends_with(".exe")
+            && folded(actual).eq(folded(expected).chain(".exe".chars())))
 }
 
 #[cfg(test)]
@@ -83,12 +71,23 @@ mod tests {
             bundle_id: bundle_id.map(str::to_owned),
             process_instance: None,
             presentation: None,
+            aliases: Vec::new(),
         }
     }
 
     #[test]
     fn matches_by_exact_name() {
         assert!(app("Fixture", None).matches_identifier("Fixture"));
+    }
+
+    #[test]
+    fn app_names_match_across_accents_and_soft_hyphens() {
+        assert!(app_name_matches("Micro\u{ad}soft Word", "microsoft word"));
+        assert!(app_name_matches("Caf\u{e9}", "Cafe\u{301}"));
+        assert!(app_name_matches("Caf\u{e9}.exe", "cafe"));
+        assert!(!app_name_matches("Micro-soft", "Microsoft"));
+        assert!(!app_name_matches("Łódź", "Lodz"));
+        assert!(!app_name_matches("Søren", "Soren"));
     }
 
     #[test]

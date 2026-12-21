@@ -1,45 +1,46 @@
 use serde::Serialize;
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum ErrorCode {
-    PermDenied,
-    ElementNotFound,
-    AppNotFound,
-    ActionFailed,
-    ActionNotSupported,
-    StaleRef,
-    AmbiguousTarget,
-    WindowNotFound,
-    PlatformNotSupported,
-    Timeout,
-    InvalidArgs,
-    NotificationNotFound,
-    SnapshotNotFound,
-    PolicyDenied,
-    AppUnresponsive,
-    Internal,
+macro_rules! error_codes {
+    ($($variant:ident => $code:literal),+ $(,)?) => {
+        #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+        pub enum ErrorCode {
+            $(
+                #[serde(rename = $code)]
+                $variant
+            ),+
+        }
+
+        impl ErrorCode {
+            /// Every code the envelope can carry, in declaration order.
+            pub const ALL: &'static [ErrorCode] = &[$(ErrorCode::$variant),+];
+
+            pub fn as_str(&self) -> &'static str {
+                match self {
+                    $(Self::$variant => $code),+
+                }
+            }
+        }
+    };
 }
 
-impl ErrorCode {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::PermDenied => "PERM_DENIED",
-            Self::ElementNotFound => "ELEMENT_NOT_FOUND",
-            Self::AppNotFound => "APP_NOT_FOUND",
-            Self::ActionFailed => "ACTION_FAILED",
-            Self::ActionNotSupported => "ACTION_NOT_SUPPORTED",
-            Self::StaleRef => "STALE_REF",
-            Self::AmbiguousTarget => "AMBIGUOUS_TARGET",
-            Self::WindowNotFound => "WINDOW_NOT_FOUND",
-            Self::PlatformNotSupported => "PLATFORM_NOT_SUPPORTED",
-            Self::Timeout => "TIMEOUT",
-            Self::InvalidArgs => "INVALID_ARGS",
-            Self::NotificationNotFound => "NOTIFICATION_NOT_FOUND",
-            Self::SnapshotNotFound => "SNAPSHOT_NOT_FOUND",
-            Self::PolicyDenied => "POLICY_DENIED",
-            Self::AppUnresponsive => "APP_UNRESPONSIVE",
-            Self::Internal => "INTERNAL",
-        }
-    }
+error_codes! {
+    PermDenied => "PERM_DENIED",
+    ElementNotFound => "ELEMENT_NOT_FOUND",
+    AppNotFound => "APP_NOT_FOUND",
+    ActionFailed => "ACTION_FAILED",
+    ActionNotSupported => "ACTION_NOT_SUPPORTED",
+    StaleRef => "STALE_REF",
+    AmbiguousTarget => "AMBIGUOUS_TARGET",
+    WindowNotFound => "WINDOW_NOT_FOUND",
+    PlatformNotSupported => "PLATFORM_NOT_SUPPORTED",
+    Timeout => "TIMEOUT",
+    InvalidArgs => "INVALID_ARGS",
+    NotificationNotFound => "NOTIFICATION_NOT_FOUND",
+    SnapshotNotFound => "SNAPSHOT_NOT_FOUND",
+    SandboxNotFound => "SANDBOX_NOT_FOUND",
+    PolicyDenied => "POLICY_DENIED",
+    AppUnresponsive => "APP_UNRESPONSIVE",
+    TreeTooLarge => "TREE_TOO_LARGE",
+    Internal => "INTERNAL",
+    TextDropped => "TEXT_DROPPED",
 }

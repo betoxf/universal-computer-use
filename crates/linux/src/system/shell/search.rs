@@ -1,5 +1,8 @@
 use agent_desktop_core::{AdapterError, Deadline, ErrorCode};
 
+use serde_json::json;
+
+use super::kinds::Reach;
 use super::light::{Light, Nodes, same_object};
 use crate::tree::AtspiElement;
 
@@ -54,12 +57,44 @@ pub(crate) fn walk<N: Nodes>(
     deadline: Deadline,
     prune: &dyn Fn(&Light) -> bool,
 ) -> Result<Walk, AdapterError> {
+    walk_by(nodes, root, deadline, &|light| {
+        if prune(light) {
+            Reach::Skip
+        } else {
+            Reach::Enter
+        }
+    })
+}
+
+/// Reads every node in full and enters only the showing ones. A node that
+/// is not showing is listed as a leaf, so a row still shows the roles of the
+/// children it holds while the subtrees below a hidden node are never read.
+pub(crate) fn walk_showing<N: Nodes>(
+    nodes: &N,
+    root: &AtspiElement,
+    deadline: Deadline,
+) -> Result<Walk, AdapterError> {
+    walk_by(nodes, root, deadline, &|light| {
+        if light.showing {
+            Reach::Enter
+        } else {
+            Reach::Leaf
+        }
+    })
+}
+
+fn walk_by<N: Nodes>(
+    nodes: &N,
+    root: &AtspiElement,
+    deadline: Deadline,
+    reach: &dyn Fn(&Light) -> Reach,
+) -> Result<Walk, AdapterError> {
     let mut arena: Vec<Visit> = Vec::new();
     let mut complete = true;
     let mut frontier: Vec<(AtspiElement, Option<usize>)> = vec![(root.clone(), None)];
     while !frontier.is_empty() {
         if deadline.is_expired() {
-            return Err(deadline.timeout_error());
+            return Err(unread(arena.len()));
         }
         let elements: Vec<AtspiElement> = frontier
             .iter()
@@ -74,18 +109,24 @@ pub(crate) fn walk<N: Nodes>(
                     complete = false;
                     continue;
                 }
+                Err(error) if error.code == ErrorCode::Timeout => {
+                    return Err(unread(arena.len()));
+                }
                 Err(error) => return Err(error),
             };
-            if prune(&light) {
+            let reach = reach(&light);
+            if reach == Reach::Skip {
                 continue;
             }
             let index = arena.len();
-            next.extend(
-                light
-                    .children
-                    .iter()
-                    .map(|child| (child.clone(), Some(index))),
-            );
+            if reach == Reach::Enter {
+                next.extend(
+                    light
+                        .children
+                        .iter()
+                        .map(|child| (child.clone(), Some(index))),
+                );
+            }
             if let Some(parent) = parent {
                 arena[parent].children.push(index);
             }
@@ -106,6 +147,18 @@ pub(crate) fn walk<N: Nodes>(
         visits: in_paint_order(arena),
         complete,
     })
+}
+
+/// The budget ended before the shell tree was read. The shell answers its
+/// accessibility calls one at a time, so a large tree can outlast the budget
+/// while the shell itself is healthy; the error says which tree and how far
+/// the read got instead of blaming a busy application.
+fn unread(nodes_read: usize) -> AdapterError {
+    AdapterError::timeout(format!(
+        "The desktop shell tree was not read within the time limit ({nodes_read} nodes read)"
+    ))
+    .with_suggestion("Retry the command; the shell answers its accessibility calls one at a time")
+    .with_details(json!({ "kind": "shell_tree_unread", "nodes_read": nodes_read }))
 }
 
 fn in_paint_order(arena: Vec<Visit>) -> Vec<Visit> {

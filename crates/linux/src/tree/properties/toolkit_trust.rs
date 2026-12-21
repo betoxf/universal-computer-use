@@ -1,42 +1,56 @@
+use super::toolkit_id::ToolkitId;
+use super::web_family::WebFamily;
 use agent_desktop_core::AdapterError;
 use futures_util::future::join;
 use zbus::Connection;
-use zbus::zvariant::OwnedValue;
 
-use super::node_read::call;
-use crate::system::process::toolkit_id::ToolkitId;
-use crate::system::process::web_family::WebFamily;
-use crate::system::{PROPERTIES_INTERFACE, REGISTRY_ROOT_PATH};
+use super::interface_reads::desktop_extents;
+use super::node_read::property;
+use crate::system::REGISTRY_ROOT_PATH;
 use crate::tree::AtspiElement;
-use crate::tree::capabilities::text_units::LengthUnit;
+use crate::tree::capabilities::text_selection::LengthUnit;
+use crate::tree::element::child_list::child_at_index;
 
 const APPLICATION_INTERFACE: &str = "org.a11y.atspi.Application";
 
 async fn application_text(
     connection: &Connection,
     root: &AtspiElement,
-    property: &'static str,
+    name: &'static str,
 ) -> Result<Option<String>, AdapterError> {
-    let reply = match call(
-        connection,
-        root,
-        PROPERTIES_INTERFACE,
-        "Get",
-        &(APPLICATION_INTERFACE, property),
-    )
-    .await
-    {
-        Ok(reply) => reply,
+    let value = match property(connection, root, APPLICATION_INTERFACE, name).await {
+        Ok(value) => value,
         Err(error) if crate::system::is_connection_failure(&error) => {
             return Err(crate::system::classify(&error));
         }
         Err(_) => return Ok(None),
     };
-    Ok(reply
-        .body()
-        .deserialize::<OwnedValue>()
-        .ok()
-        .and_then(|value| value.downcast_ref::<&str>().ok().map(str::to_owned)))
+    Ok(value.downcast_ref::<&str>().ok().map(str::to_owned))
+}
+
+/// Where the extents an application reports sit, as observed on its first
+/// top-level frame. A frame that has no screen extents but does have extents
+/// in parent coordinates, which for a frame with no parent are the desktop's,
+/// belongs to an application whose other extents are global screen positions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum CoordinateCalibration {
+    #[default]
+    ByToolkit,
+    DesktopFrames,
+}
+
+async fn observe_calibration(
+    connection: &Connection,
+    root: &AtspiElement,
+) -> CoordinateCalibration {
+    let Ok(Some((bus, path))) = child_at_index(connection, root, 0).await else {
+        return CoordinateCalibration::ByToolkit;
+    };
+    let frame = AtspiElement::new(&bus, &path, root.pid());
+    match desktop_extents(connection, &frame).await {
+        Some(_) => CoordinateCalibration::DesktopFrames,
+        None => CoordinateCalibration::ByToolkit,
+    }
 }
 
 /// The toolkit an application root advertises, read one property at a time.
@@ -45,16 +59,13 @@ pub(crate) async fn read_toolkit(
     connection: &Connection,
     root: &AtspiElement,
 ) -> Result<ToolkitId, AdapterError> {
-    match super::interface_support::supports(connection, root, APPLICATION_INTERFACE).await {
+    match super::interface_reads::supports(connection, root, APPLICATION_INTERFACE).await {
         Ok(true) => {}
         Err(error) if crate::system::is_connection_failure(&error) => {
             return Err(crate::system::classify(&error));
         }
         _ => {
-            return Ok(ToolkitId {
-                name: None,
-                version: None,
-            });
+            return Ok(ToolkitId::default());
         }
     }
     let (name, version) = join(
@@ -62,10 +73,21 @@ pub(crate) async fn read_toolkit(
         application_text(connection, root, "Version"),
     )
     .await;
-    Ok(ToolkitId {
+    let mut toolkit = ToolkitId {
         name: name?,
         version: version?,
-    })
+        calibration: CoordinateCalibration::ByToolkit,
+    };
+    if kind(&toolkit) == ToolkitKind::Other {
+        toolkit.calibration = observe_calibration(connection, root).await;
+    }
+    Ok(toolkit)
+}
+
+/// Whether the application reports view ids under the `id` attribute outside
+/// a web document, measured on this toolkit only (L3-32).
+pub(crate) fn reports_view_ids(toolkit: &ToolkitId) -> bool {
+    kind(toolkit) == ToolkitKind::Chromium
 }
 
 /// The web engine the application reports, independent of process identity.
@@ -155,14 +177,17 @@ pub(crate) fn insert_length_unit(toolkit: &ToolkitId) -> LengthUnit {
     }
 }
 
-/// Whether the toolkit reports screen positions that are global: GTK 3, Qt and
-/// Chromium. GTK 4 reports `[0, 0, w, h]` for nearly every node, and a toolkit
-/// that could not be read is not assumed to report anything.
+/// Whether the application reports screen positions that are global: GTK 3,
+/// Qt and Chromium, and any application whose top-level frame was observed to
+/// report desktop extents where its screen extents are unreadable. GTK 4
+/// reports `[0, 0, w, h]` for nearly every node, and a toolkit that could not
+/// be read is not assumed to report anything.
 pub(crate) fn reports_global_position(toolkit: &ToolkitId) -> bool {
-    matches!(
-        kind(toolkit),
-        ToolkitKind::Gtk3 | ToolkitKind::Qt | ToolkitKind::Chromium
-    )
+    toolkit.calibration == CoordinateCalibration::DesktopFrames
+        || matches!(
+            kind(toolkit),
+            ToolkitKind::Gtk3 | ToolkitKind::Qt | ToolkitKind::Chromium
+        )
 }
 
 /// Whether window-coordinate descent is usable after sibling overlap has

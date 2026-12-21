@@ -1,15 +1,21 @@
 use std::path::{Path, PathBuf};
+
 use std::time::Duration;
+use windows_sys::Win32::Foundation::HANDLE;
 
 use super::*;
-use super::{directory, identity};
-use crate::system::fixture::test_support::with_interaction_lease_test_lock;
+use super::{dacl, directory};
+use crate::system::test_support::helpers::with_interaction_lease_test_lock;
 
-/// Canonicalized before returning: `validate_final_path` compares a lease
-/// directory's resolved final path against the literal root it was joined
-/// from, so a scratch root that itself sits behind an ambient reparse point
-/// in `%TEMP%`'s chain (e.g. a redirected profile) would otherwise make
-/// every legitimate test directory look tampered.
+/// Canonicalized before returning: the final-path check compares a lease
+/// directory's resolved path against the literal root it was joined from, so
+/// a scratch root that itself sits behind an ambient reparse point in
+/// `%TEMP%`'s chain (e.g. a redirected profile) would otherwise make every
+/// legitimate test directory look tampered.
+///
+/// Created with the private three-principal DACL, which is the shape the lease
+/// requires of the profile directory above the lease folder and what lets the
+/// suite delete the scratch root again from a normal account.
 pub(super) fn scratch_root(label: &str) -> PathBuf {
     let unique = format!(
         "agent-desktop-interaction-lease-{label}-{}-{}",
@@ -17,8 +23,19 @@ pub(super) fn scratch_root(label: &str) -> PathBuf {
         unique_token()
     );
     let root = std::env::temp_dir().join(unique);
-    std::fs::create_dir_all(&root).unwrap();
+    let acl = dacl::leaf_directory_acl().expect("the private directory DACL must be buildable");
+    crate::system::private_directory::create_protected(&root, &acl)
+        .expect("the scratch root must be creatable with a private DACL");
     directory::strip_extended_prefix(&std::fs::canonicalize(&root).unwrap())
+}
+
+/// The per-user leaf a lease rooted at `root` uses.
+pub(super) fn leaf_path(root: &Path) -> PathBuf {
+    super::canonical_lock_path_at(root)
+        .expect("the lock path must resolve")
+        .parent()
+        .expect("the lock path must have a leaf directory")
+        .to_path_buf()
 }
 
 fn unique_token() -> u64 {
@@ -113,6 +130,11 @@ fn cross_process_contention_times_out_with_lock_timeout_kind() {
         let details = error.details.as_ref().unwrap();
         assert_eq!(details["kind"], "lock_timeout");
         assert!(details["contention_count"].as_u64().unwrap() >= 1);
+        assert_eq!(
+            error.disposition,
+            agent_desktop_core::DeliverySemantics::not_delivered()
+        );
+        assert!(error.message.contains("Another agent-desktop command held"));
 
         let _ = child.kill();
         reap_child(&mut child, Duration::from_secs(60));
@@ -156,8 +178,8 @@ fn success_path_reports_earned_contention_count() {
     with_interaction_lease_test_lock(|| {
         let root = scratch_root("earned-contention");
         let path = canonical_lock_path_at(&root).unwrap();
-        directory::ensure_private(lock_directory(&path).unwrap()).unwrap();
-        let wide = identity::to_wide(&path);
+        directory::ensure_private(&root).unwrap();
+        let wide = crate::system::private_directory::wide_null(&path).unwrap();
         let holder = unsafe {
             windows_sys::Win32::Storage::FileSystem::CreateFileW(
                 wide.as_ptr(),
@@ -215,6 +237,51 @@ fn success_path_includes_process_guard_contention() {
         );
         releaser.join().unwrap();
         drop(lease);
+        std::fs::remove_dir_all(&root).unwrap();
+    });
+}
+
+fn acquire_app_at(
+    root: &Path,
+    pid: u32,
+    deadline: Deadline,
+) -> Result<InteractionLease, AdapterError> {
+    let scope = InteractionLeaseScope::app(None, Some(agent_desktop_core::ProcessId::new(pid)));
+    acquire_impl(root, &scope, deadline)
+}
+
+/// The lock files are opened directly here, as another process would hold them,
+/// so what this proves is the file layer and not the in-process guard.
+#[test]
+fn application_leases_share_the_machine_lock_and_exclude_only_their_own_application() {
+    with_interaction_lease_test_lock(|| {
+        let root = scratch_root("app-leases");
+        let path = canonical_lock_path_at(&root).unwrap();
+        directory::ensure_private(&root).unwrap();
+        let brief = || Deadline::after(50).unwrap();
+        let other = |path: &Path, share| {
+            lock::acquire(path, share, Deadline::after(1_000).unwrap())
+                .unwrap()
+                .0
+        };
+
+        let machine_shared = other(&path, lock::SHARED);
+        let blocked = acquire_at(&root, brief()).err().unwrap();
+        assert_eq!(blocked.details.unwrap()["kind"], "lock_timeout");
+        drop(acquire_app_at(&root, 7, brief()).unwrap());
+
+        let app_held = other(&path.with_file_name("app-p-7.lock"), lock::EXCLUSIVE);
+        let blocked = acquire_app_at(&root, 7, brief()).err().unwrap();
+        assert_eq!(blocked.details.unwrap()["kind"], "lock_timeout");
+        drop(acquire_app_at(&root, 8, brief()).unwrap());
+        drop(app_held);
+        drop(machine_shared);
+
+        let machine_held = other(&path, lock::EXCLUSIVE);
+        let blocked = acquire_app_at(&root, 8, brief()).err().unwrap();
+        assert_eq!(blocked.details.unwrap()["kind"], "lock_timeout");
+        drop(machine_held);
+        drop(acquire_app_at(&root, 8, brief()).unwrap());
         std::fs::remove_dir_all(&root).unwrap();
     });
 }

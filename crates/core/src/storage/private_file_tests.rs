@@ -4,36 +4,26 @@ use std::ffi::CString;
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
 #[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::sync::{Mutex, MutexGuard};
+use std::process::Command;
 
-static CURRENT_DIRECTORY_LOCK: Mutex<()> = Mutex::new(());
-
-struct CurrentDirectoryGuard {
-    previous: PathBuf,
-    _lock: MutexGuard<'static, ()>,
-}
-
-impl CurrentDirectoryGuard {
-    fn enter(target: &Path) -> Self {
-        let lock = CURRENT_DIRECTORY_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let previous = std::env::current_dir().unwrap();
-        std::env::set_current_dir(target).unwrap();
-        Self {
-            previous,
-            _lock: lock,
+#[test]
+fn fsync_is_enabled_by_default_and_restored_after_an_override() {
+    assert!(!should_skip_fsync());
+    {
+        let _no_fsync = without_fsync_for_test();
+        assert!(should_skip_fsync());
+        {
+            let _nested_no_fsync = without_fsync_for_test();
+            assert!(should_skip_fsync());
         }
+        assert!(should_skip_fsync());
     }
-}
-
-impl Drop for CurrentDirectoryGuard {
-    fn drop(&mut self) {
-        let _ = std::env::set_current_dir(&self.previous);
-    }
+    assert!(!should_skip_fsync());
 }
 
 fn directory(label: &str) -> PathBuf {
@@ -110,17 +100,71 @@ fn private_writes_and_locks_reject_group_accessible_parent() {
     std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o770)).unwrap();
     let path = directory.join("data");
 
+    for error in [
+        write_atomic(&path, b"private").unwrap_err(),
+        open_private_lock(&path, true).unwrap_err(),
+    ] {
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        let payload = crate::ErrorPayload::from_app_error(&crate::AppError::Io(error));
+        assert_eq!(payload.code, "PERM_DENIED");
+        assert_eq!(
+            payload.details.unwrap()["path"],
+            directory.to_str().unwrap()
+        );
+        let suggestion = payload.suggestion.unwrap();
+        assert!(suggestion.contains("chmod 700"), "{suggestion}");
+        assert!(
+            suggestion.contains(directory.to_str().unwrap()),
+            "{suggestion}"
+        );
+        assert!(suggestion.contains("remove"), "{suggestion}");
+    }
+    let error = crate::FileLock::acquire(&path, crate::Deadline::standard().unwrap(), "state")
+        .err()
+        .unwrap();
+    let payload = crate::ErrorPayload::from_app_error(&crate::AppError::Adapter(error));
+    assert_eq!(payload.code, "PERM_DENIED");
     assert_eq!(
-        write_atomic(&path, b"private").unwrap_err().kind(),
-        std::io::ErrorKind::PermissionDenied
+        payload.details.unwrap()["path"],
+        directory.to_str().unwrap()
     );
-    assert_eq!(
-        open_private_lock(&path, true).unwrap_err().kind(),
-        std::io::ErrorKind::PermissionDenied
-    );
+    assert!(payload.suggestion.unwrap().contains("chmod 700"));
 
     std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
     std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn private_file_privacy_errors_serialize_non_utf8_paths() {
+    let temp = crate::refs::refs_test_support::TempDir::new();
+    let directory = temp.path().join(std::ffi::OsStr::from_bytes(b"state-\xff"));
+    assert!(directory.to_str().is_none());
+    let expected_code = match std::fs::create_dir(&directory) {
+        Ok(()) => {
+            std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o770)).unwrap();
+            "PERM_DENIED"
+        }
+        Err(error) => {
+            assert_eq!(error.raw_os_error(), Some(libc::EILSEQ));
+            "INTERNAL"
+        }
+    };
+    let error = crate::storage::private_file_parent::ensure_private(&directory).unwrap_err();
+    let payload = crate::ErrorPayload::from_app_error(&crate::AppError::Io(error));
+    let response = crate::Response::err("snapshot", payload);
+    let serialized = serde_json::to_string(&response).unwrap();
+    let envelope: serde_json::Value = serde_json::from_str(&serialized).unwrap();
+    assert_eq!(envelope["version"], "2.7");
+    assert_eq!(envelope["ok"], false);
+    assert_eq!(envelope["error"]["code"], expected_code);
+    assert_eq!(
+        envelope["error"]["details"]["path"],
+        directory.to_string_lossy().as_ref()
+    );
+    let suggestion = envelope["error"]["suggestion"].as_str().unwrap();
+    assert!(suggestion.contains("chmod 700"), "{suggestion}");
+    assert!(suggestion.contains(directory.to_string_lossy().as_ref()));
 }
 
 #[cfg(unix)]
@@ -271,15 +315,33 @@ fn private_lock_creates_and_reopens_the_lock_file() {
 
 #[test]
 fn user_write_accepts_a_bare_relative_filename() {
+    const CHILD_DIR: &str = "AGENT_DESKTOP_BARE_FILENAME_TEST_DIR";
+    if let Some(directory) = std::env::var_os(CHILD_DIR) {
+        write_user_atomic(Path::new("bare-name.txt"), b"relative").unwrap();
+
+        assert_eq!(std::fs::read("bare-name.txt").unwrap(), b"relative");
+        assert!(Path::new(&directory).join("bare-name.txt").is_file());
+        return;
+    }
+
     let directory = directory("bare-relative");
-    let guard = CurrentDirectoryGuard::enter(&directory);
-
-    write_user_atomic(Path::new("bare-name.txt"), b"relative").unwrap();
-
-    assert_eq!(std::fs::read("bare-name.txt").unwrap(), b"relative");
-    assert!(directory.join("bare-name.txt").is_file());
-    drop(guard);
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "storage::private_file::tests::user_write_accepts_a_bare_relative_filename",
+            "--nocapture",
+        ])
+        .env(CHILD_DIR, &directory)
+        .current_dir(&directory)
+        .output()
+        .unwrap();
     std::fs::remove_dir_all(directory).unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed; 0 failed"),
+        "relative-path subprocess failed\nstdout: {stdout}\nstderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
@@ -295,5 +357,18 @@ fn ensure_private_creates_the_nested_parent_chain() {
         read_private_bounded(&nested.join("data"), 16).unwrap(),
         b"nested"
     );
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn a_cache_write_replaces_atomically_and_leaves_a_private_file() {
+    let directory = std::env::temp_dir().join(format!("ad-cache-write-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    let path = directory.join("cache.json");
+    write_cache_atomic_portable(&path, b"one").unwrap();
+    write_cache_atomic_portable(&path, b"two").unwrap();
+    assert_eq!(read_private_bounded_portable(&path, 16).unwrap(), b"two");
+    let leftovers = std::fs::read_dir(&directory).unwrap().count();
+    assert_eq!(leftovers, 1);
     std::fs::remove_dir_all(directory).unwrap();
 }

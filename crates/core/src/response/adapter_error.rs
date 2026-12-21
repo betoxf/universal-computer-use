@@ -1,7 +1,6 @@
+use crate::{DeliverySemantics, ErrorCode, InteractionPolicy};
 use serde_json::Value;
 use thiserror::Error;
-
-use crate::{DeliverySemantics, ErrorCode, InteractionPolicy};
 
 #[derive(Debug, Error, Clone)]
 #[error("{message}")]
@@ -16,6 +15,10 @@ pub struct AdapterError {
 }
 
 impl AdapterError {
+    pub(crate) fn from_io(error: &std::io::Error) -> Option<&Self> {
+        error.get_ref()?.downcast_ref()
+    }
+
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
         Self {
             code,
@@ -38,16 +41,22 @@ impl AdapterError {
         self
     }
 
+    /// Adds `details`, merging two objects; a key in `details` wins.
     pub fn with_details(mut self, details: Value) -> Self {
         let retryability = crate::response::retryability::Retryability::from_details(&details);
         if retryability != crate::response::retryability::Retryability::Unspecified {
             self.retryability = retryability;
         }
-        self.details = Some(details);
+        self.details = Some(crate::response::details::merged(
+            self.details.take(),
+            details,
+        ));
         self
     }
 
     pub fn with_disposition(mut self, disposition: DeliverySemantics) -> Self {
+        self.suggestion =
+            super::timeout_advice::reconcile(self.suggestion.take(), disposition.retry());
         self.disposition = disposition;
         self
     }
@@ -79,10 +88,10 @@ impl AdapterError {
         self.retryability != crate::response::retryability::Retryability::NonRetryable
     }
 
-    /// Marks a lookup refusal raised before anything was sent to the
-    /// application as `not_delivered`, keeping any stronger evidence the
-    /// error already carries.
-    pub(crate) fn unsent(mut self) -> Self {
+    /// Marks an error raised before anything was sent to the application as
+    /// `not_delivered`, keeping any stronger evidence the error already
+    /// carries.
+    pub fn unsent(mut self) -> Self {
         if self.disposition == DeliverySemantics::unknown() {
             self.disposition = DeliverySemantics::not_delivered();
         }
@@ -119,24 +128,22 @@ impl AdapterError {
             .with_disposition(DeliverySemantics::not_delivered())
     }
 
-    /// `AMBIGUOUS_TARGET` for a process resolved by name alone - `launch` and
-    /// the shared app lookup behind `close-app`, `wait`, `screenshot`, and
-    /// friends. None of those commands take a pid, an instance token, or a
-    /// ref, so the suggestion names the candidates instead of pointing at a
-    /// flag none of them have.
+    /// `AMBIGUOUS_TARGET` for `launch`, which cannot pick an instance.
     pub fn ambiguous_process_target(message: impl Into<String>, pids: &[crate::ProcessId]) -> Self {
-        Self::ambiguous_process_target_with_details(
-            message,
-            pids,
-            serde_json::json!({ "candidate_pids": pids }),
-        )
+        let numeric: Vec<u32> = pids.iter().map(|pid| pid.get()).collect();
+        let suggestion = format!(
+            "{} running instances match (pids {numeric:?}); launch takes no instance \
+             selector and --no-attach fails on a running app. Run list-windows, then act on \
+             one instance with `snapshot`, `press`, `focus-window` or `close-app` and its \
+             --window-id",
+            pids.len()
+        );
+        let details = serde_json::json!({ "candidate_pids": pids });
+        Self::ambiguous_process_target_with_details(message, pids, details)
+            .with_suggestion(suggestion)
     }
 
-    /// As [`Self::ambiguous_process_target`], but for a caller that already
-    /// has a richer details object of its own (candidate summaries, a
-    /// truncation flag) - built directly rather than through the plain
-    /// constructor's own details, which `with_details` would otherwise
-    /// discard wholesale in favor of this one.
+    /// `AMBIGUOUS_TARGET` for the shared app lookup, with the caller's details.
     pub fn ambiguous_process_target_with_details(
         message: impl Into<String>,
         pids: &[crate::ProcessId],
@@ -145,8 +152,10 @@ impl AdapterError {
         let numeric: Vec<u32> = pids.iter().map(|pid| pid.get()).collect();
         Self::new(ErrorCode::AmbiguousTarget, message)
             .with_suggestion(format!(
-                "{} running instances match (pids {numeric:?}); this command selects a \
-                 process by name and has no pid or instance flag to disambiguate",
+                "{} running instances match (pids {numeric:?}); run list-windows to read the \
+                 window ids of each, then repeat with --window-id <id> of the instance you mean. \
+                 snapshot, find, screenshot, press, focus-window, close-app, list-surfaces and \
+                 wait take it; a command without it cannot pick an instance",
                 pids.len()
             ))
             .with_details(details)
@@ -194,8 +203,7 @@ impl AdapterError {
     }
 
     pub fn timeout(message: impl Into<String>) -> Self {
-        Self::new(ErrorCode::Timeout, message)
-            .with_suggestion("The target application may be busy or unresponsive")
+        Self::new(ErrorCode::Timeout, message).with_suggestion(super::timeout_advice::RETRY_ONCE)
     }
 
     pub fn notification_not_found(index: usize) -> Self {
@@ -252,9 +260,6 @@ impl AdapterError {
 
     pub fn policy_denied(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::PolicyDenied, message)
-            .with_suggestion(
-                "Use an explicit mouse/focus command if physical interaction is intended",
-            )
             .with_disposition(DeliverySemantics::not_delivered())
     }
 
@@ -281,17 +286,18 @@ impl AdapterError {
     }
 }
 
-fn policy_denied_suggestion(policy: InteractionPolicy) -> &'static str {
+fn policy_denied_suggestion(policy: InteractionPolicy) -> String {
     if policy.allow_focus_steal && !policy.allow_cursor_move {
-        "Enable cursor movement in the interaction policy to permit cursor-driven actions \
-         (CLI: --headed; FFI: set allow_cursor_move in the policy), \
-         or use an explicit mouse command if physical input is intended"
+        crate::headed_mode_suggestion("moves the pointer")
     } else if !policy.allow_focus_steal && !policy.allow_cursor_move {
-        "Headless mode allows only accessibility-backed actions; \
-         enable physical interaction in the policy (CLI: --headed) only if cursor/focus movement is intended, \
-         otherwise refresh the snapshot or target an element with the needed semantic action"
+        format!(
+            "{} A headless alternative is to target an element with the needed semantic action in a fresh snapshot.",
+            crate::headed_mode_suggestion(
+                "can take the foreground, move the pointer and send synthetic keys"
+            )
+        )
     } else {
-        "Use an explicit mouse/focus command if physical interaction is intended"
+        "The requested interaction is unavailable under this policy; choose a supported semantic action".into()
     }
 }
 
@@ -370,8 +376,10 @@ mod tests {
             ErrorCode::InvalidArgs,
             ErrorCode::NotificationNotFound,
             ErrorCode::SnapshotNotFound,
+            ErrorCode::SandboxNotFound,
             ErrorCode::PolicyDenied,
             ErrorCode::AppUnresponsive,
+            ErrorCode::TreeTooLarge,
             ErrorCode::Internal,
         ];
         let retryable = [

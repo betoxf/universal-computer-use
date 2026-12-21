@@ -63,7 +63,13 @@ def stale_verdict(envelope, display_before: str, display_after: str) -> list[str
         problems.append(f"expected {EXPECTED_STALE_CODE}, got ok={envelope.ok} code={error.get('code')!r}")
     if (error.get("disposition") or {}).get("delivery") != "not_delivered":
         problems.append("a stale ref must be reported not_delivered")
-    if (error.get("recovery") or {}).get("strategy") != STALE_RECOVERY:
+    recovery = (error.get("recovery") or {}).get("strategy")
+    if (error.get("details") or {}).get("retryable") is False:
+        if recovery is not None:
+            problems.append("a non-retryable stale ref must carry no recovery strategy")
+        if not error.get("suggestion"):
+            problems.append("a non-retryable stale ref must carry a suggestion")
+    elif recovery != STALE_RECOVERY:
         problems.append(f"stale envelope recovery strategy is not {STALE_RECOVERY!r}")
     if envelope.exit_code != 1:
         problems.append(f"structured error must exit 1, got {envelope.exit_code}")
@@ -102,7 +108,7 @@ def stale_ref_after_ui_change(ctx: LegContext) -> None:
 
 
 def preferences_showing(tree) -> bool:
-    return any("SHOWING" in node.states for node in tree.find(name="Preferences"))
+    return any("SHOWING" in node.states for node in tree.find(role=35))
 
 
 @implementation("observation.selector_wait_resolves")

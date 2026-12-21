@@ -1,32 +1,122 @@
-use super::native_group::{self, unproven};
-use crate::system::process::protected::{DisplayOwner, is_helper_surface};
-use crate::system::registry::listed_window;
+use super::frame_match::same_geometry;
+use crate::system::display::session_capabilities::SessionCapabilities;
+use crate::system::registry::listed_window::ListedWindow;
 use crate::system::x11::X11Client;
-use crate::tree::Field;
-use crate::tree::vocabulary::state_bits::{ACTIVE, ICONIFIED, MODAL, SHOWING, StateBits};
-use std::cell::OnceCell;
+use crate::system::x11::{control, popups, protocol::WindowKind};
+use agent_desktop_core::{AdapterError, Deadline};
 use std::collections::{HashMap, HashSet};
 
-fn reads_x11(
-    server: crate::system::display::display_server::DisplayServer,
+const UNPROVEN_KIND: &str = "native_window_unproven";
+
+pub(crate) fn unproven(pid: u32) -> agent_desktop_core::AdapterError {
+    agent_desktop_core::AdapterError::new(
+        agent_desktop_core::ErrorCode::ActionNotSupported,
+        format!(
+            "The native window type of accessibility frame owned by pid {pid} could not be proven"
+        ),
+    )
+    .with_details(serde_json::json!({ "kind": UNPROVEN_KIND }))
+    .with_disposition(agent_desktop_core::DeliverySemantics::not_delivered())
+}
+
+/// Whether the error is the refusal for a frame whose native window could not
+/// be proven. A window that changes while the listing reads gives it for that
+/// moment, so a caller that waits for a window reads again instead of ending
+/// on it.
+pub(crate) fn is_unproven(error: &agent_desktop_core::AdapterError) -> bool {
+    error
+        .details
+        .as_ref()
+        .and_then(|details| details.get("kind"))
+        .and_then(serde_json::Value::as_str)
+        == Some(UNPROVEN_KIND)
+}
+
+/// Classify a complete, uniform group without choosing a native window identity.
+pub(super) fn classify(
+    window: &ListedWindow,
+    windows: &[ListedWindow],
+    clients: &[crate::system::x11::X11Client],
+    user_ids: &std::collections::HashSet<u32>,
+    helper_ids: &std::collections::HashSet<u32>,
+    complete_process: bool,
 ) -> Result<bool, agent_desktop_core::AdapterError> {
-    use crate::system::display::display_server::DisplayServer;
-    match server {
-        DisplayServer::Wayland => Ok(false),
-        DisplayServer::X11(_) => Ok(true),
-        DisplayServer::Unavailable(why) => Err(crate::system::display::unreachable(why)
-            .with_disposition(agent_desktop_core::DeliverySemantics::not_delivered())),
+    let frame = &window.frame;
+    let frames: Vec<_> = windows
+        .iter()
+        .filter(|other| !other.unshown)
+        .map(|other| &other.frame)
+        .collect();
+    if !complete_process {
+        return Err(unproven(frame.pid));
     }
+    let owned: std::collections::HashSet<_> = clients
+        .iter()
+        .filter(|client| client.pid == Some(frame.pid))
+        .map(|client| client.id)
+        .collect();
+    if owned.is_empty() {
+        return Err(unproven(frame.pid));
+    }
+    if let Some(user) =
+        super::embedded_group::classify(window, windows, clients, user_ids, helper_ids)
+    {
+        return Ok(user);
+    }
+    if owned.is_subset(user_ids) {
+        return (owned.len() == frames.iter().filter(|other| other.pid == frame.pid).count())
+            .then_some(true)
+            .ok_or_else(|| unproven(frame.pid));
+    }
+    if owned
+        .iter()
+        .any(|id| !user_ids.contains(id) && !helper_ids.contains(id))
+    {
+        return Err(unproven(frame.pid));
+    }
+    let matching = |frame: &crate::system::x11::FrameFacts| -> std::collections::HashSet<u32> {
+        clients
+            .iter()
+            .filter(|client| client.pid == Some(frame.pid) && same_geometry(frame, client))
+            .map(|client| client.id)
+            .collect()
+    };
+    let ids = matching(frame);
+    if owned.intersection(user_ids).any(|id| {
+        !frames
+            .iter()
+            .filter(|other| other.pid == frame.pid)
+            .any(|other| matching(other).contains(id))
+    }) {
+        return Err(unproven(frame.pid));
+    }
+    let user = !ids.is_empty() && ids.is_subset(user_ids);
+    if !user && (ids.is_empty() || !ids.is_subset(helper_ids)) {
+        return Err(unproven(frame.pid));
+    }
+    let mut claims = 0;
+    for other in frames.iter().filter(|other| other.pid == frame.pid) {
+        let other_ids = matching(other);
+        if !ids.is_disjoint(&other_ids) {
+            if ids != other_ids {
+                return Err(unproven(frame.pid));
+            }
+            claims += 1;
+        }
+    }
+    (claims == ids.len())
+        .then_some(user)
+        .ok_or_else(|| unproven(frame.pid))
 }
 
 /// What the window listing proved about the processes that own the windows.
-struct Population {
-    clients: Vec<X11Client>,
-    users: HashMap<u32, HashSet<u32>>,
-    helper_ids: HashSet<u32>,
-    complete: HashSet<u32>,
-    absent: HashSet<u32>,
-    windowed: HashSet<u32>,
+pub(super) struct Population {
+    pub(super) clients: Vec<X11Client>,
+    pub(super) users: HashMap<u32, HashSet<u32>>,
+    pub(super) helper_ids: HashSet<u32>,
+    pub(super) complete: HashSet<u32>,
+    pub(super) absent: HashSet<u32>,
+    pub(super) windowed: HashSet<u32>,
 }
 
 /// Keeps the windows that belong to an application. A frame whose native
@@ -36,12 +126,12 @@ struct Population {
 /// accessibility evidence alone: a window that cannot be classified must never
 /// be hidden, and one process whose native surfaces cannot all be accounted
 /// for must not refuse the listing of every other application.
-fn classified(
-    windows: &[listed_window::ListedWindow],
+pub(super) fn classified(
+    windows: &[ListedWindow],
     population: &Population,
     is_helper: impl Fn(u32) -> bool,
     deadline: agent_desktop_core::Deadline,
-) -> Result<Vec<listed_window::ListedWindow>, agent_desktop_core::AdapterError> {
+) -> Result<Vec<ListedWindow>, agent_desktop_core::AdapterError> {
     let mut listed = Vec::new();
     let mut proven = HashMap::new();
     let no_users = HashSet::new();
@@ -55,7 +145,7 @@ fn classified(
         if population.absent.contains(&pid) {
             continue;
         }
-        match native_group::classify(
+        match classify(
             window,
             windows,
             &population.clients,
@@ -79,56 +169,12 @@ fn classified(
     Ok(listed)
 }
 
-/// Drops the frames of the process that owns the display socket. On Wayland
-/// that is the compositor, whose frames are the shell's own surfaces; every
-/// other application keeps its accessibility classification. An owner that
-/// cannot be proven drops nothing, so no window is hidden without proof.
-fn without_owner_frames(
-    windows: Vec<listed_window::ListedWindow>,
-    is_owner: impl Fn(u32) -> bool,
-    deadline: agent_desktop_core::Deadline,
-) -> Result<Vec<listed_window::ListedWindow>, agent_desktop_core::AdapterError> {
-    let pids: HashSet<u32> = windows.iter().map(|window| window.frame.pid).collect();
-    let mut owners = HashSet::new();
-    for pid in pids {
-        deadline.ensure_remaining()?;
-        if is_owner(pid) {
-            owners.insert(pid);
-        }
-    }
-    deadline.ensure_remaining()?;
-    Ok(windows
-        .into_iter()
-        .filter(|window| !owners.contains(&window.frame.pid))
-        .collect())
-}
-
-pub(in crate::system) fn without_helpers(
-    windows: Vec<listed_window::ListedWindow>,
-    deadline: agent_desktop_core::Deadline,
-) -> Result<Vec<listed_window::ListedWindow>, agent_desktop_core::AdapterError> {
-    use crate::system::display::display_server::session_server;
-    use crate::system::x11::{
-        DisplayReader, X11Source, X11State, control, window::window_kind::WindowKind,
-    };
-    deadline.ensure_remaining()?;
-    if windows.iter().all(|window| window.unshown) {
-        return Ok(windows);
-    }
-    if !reads_x11(session_server())? {
-        let owner = DisplayOwner::read(deadline);
-        return without_owner_frames(
-            windows,
-            |pid| owner.is_owner(pid).unwrap_or(false),
-            deadline,
-        );
-    }
-    let pending = crate::system::x11::start(|| DisplayReader.read());
-    let read = pending.finish(deadline);
-    deadline.ensure_remaining()?;
-    let Some(X11State::Ready { mut clients, .. }) = read else {
-        return Err(unproven(windows[0].frame.pid));
-    };
+pub(super) fn read_population(
+    caps: &SessionCapabilities,
+    windows: &[ListedWindow],
+    mut clients: Vec<crate::system::x11::X11Client>,
+    deadline: Deadline,
+) -> Result<Population, AdapterError> {
     let pids: HashSet<_> = windows.iter().map(|window| window.frame.pid).collect();
     let mut user_ids = HashMap::new();
     let mut helper_ids = HashSet::new();
@@ -145,12 +191,9 @@ pub(in crate::system) fn without_helpers(
         if !managed.is_empty() {
             windowed.insert(pid);
         }
-        let population =
-            crate::system::x11::native_population::read(pid, managed.clone(), deadline);
+        let population = popups::read_native_population(caps, pid, managed.clone(), deadline);
         deadline.ensure_remaining()?;
-        if let crate::system::x11::native_population::NativePopulation::Complete { menus } =
-            population
-        {
+        if let popups::NativePopulation::Complete { menus } = population {
             if managed.is_empty() && menus.is_empty() {
                 absent.insert(pid);
                 continue;
@@ -159,7 +202,7 @@ pub(in crate::system) fn without_helpers(
             helper_ids.extend(menus.iter().map(|menu| menu.id));
             clients.extend(menus);
         }
-        let native = control::toplevels_of(pid, deadline);
+        let native = control::toplevels_of(caps, pid, deadline);
         deadline.ensure_remaining()?;
         let Some(native) = native.ready() else {
             return Err(unproven(pid));
@@ -177,43 +220,14 @@ pub(in crate::system) fn without_helpers(
             }
         }
     }
-    let population = Population {
+    Ok(Population {
         clients,
         users: user_ids,
         helper_ids,
         complete,
         absent,
         windowed,
-    };
-    let owner = OnceCell::new();
-    classified(
-        &windows,
-        &population,
-        |pid| {
-            let owner = owner.get_or_init(|| DisplayOwner::read(deadline));
-            is_helper_surface(pid, owner).unwrap_or(false)
-        },
-        deadline,
-    )
-}
-
-/// What a frame's state set says. `None` is a state read that failed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct FrameState {
-    pub(crate) visible: Option<bool>,
-    pub(crate) minimized: Option<bool>,
-    pub(crate) active: Option<bool>,
-    pub(crate) modal: Option<bool>,
-}
-
-pub(crate) fn frame_state(states: &Field<Vec<u32>>) -> FrameState {
-    let bits = states.present().map(|words| StateBits::new(words));
-    FrameState {
-        visible: bits.map(|bits| bits.has(SHOWING)),
-        minimized: bits.map(|bits| bits.has(ICONIFIED)),
-        active: bits.map(|bits| bits.has(ACTIVE)),
-        modal: bits.map(|bits| bits.has(MODAL)),
-    }
+    })
 }
 
 #[cfg(test)]
@@ -221,17 +235,5 @@ pub(crate) fn frame_state(states: &Field<Vec<u32>>) -> FrameState {
 mod tests;
 
 #[cfg(test)]
-#[path = "window_filter_display_tests.rs"]
-mod display_tests;
-
-#[cfg(test)]
 #[path = "window_filter_helper_tests.rs"]
 mod helper_tests;
-
-#[cfg(test)]
-#[path = "window_filter_live_tests.rs"]
-mod live_tests;
-
-#[cfg(test)]
-#[path = "window_filter_deadline_tests.rs"]
-mod deadline_tests;

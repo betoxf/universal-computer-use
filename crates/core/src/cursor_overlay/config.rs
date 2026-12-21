@@ -1,3 +1,4 @@
+use super::timing::CURSOR_IDLE_REST_MS;
 use super::{CursorMotionProfile, CursorOverlayStyle};
 use crate::{AdapterError, ErrorCode};
 use serde::{Deserialize, Serialize};
@@ -21,6 +22,11 @@ pub struct CursorOverlayConfig {
     multi_agent: bool,
     #[serde(default, skip_serializing_if = "CursorMotionProfile::is_default")]
     motion: CursorMotionProfile,
+    #[serde(
+        default = "default_rest_ms",
+        skip_serializing_if = "is_default_rest_ms"
+    )]
+    rest_ms: u64,
 }
 
 impl CursorOverlayConfig {
@@ -32,6 +38,7 @@ impl CursorOverlayConfig {
             style: CursorOverlayStyle::default(),
             multi_agent: false,
             motion: CursorMotionProfile::default(),
+            rest_ms: CURSOR_IDLE_REST_MS,
         }
         .validated()
     }
@@ -48,6 +55,17 @@ impl CursorOverlayConfig {
 
     pub const fn motion(&self) -> &CursorMotionProfile {
         &self.motion
+    }
+
+    /// How long the cursor stays after its last action before it fades; 0
+    /// keeps it until the session ends or the overlay is disabled.
+    pub const fn rest_ms(&self) -> u64 {
+        self.rest_ms
+    }
+
+    pub fn with_rest_ms(mut self, rest_ms: u64) -> Self {
+        self.rest_ms = rest_ms;
+        self
     }
 
     pub fn with_multi_agent(mut self, enabled: bool) -> Self {
@@ -125,8 +143,17 @@ impl Default for CursorOverlayConfig {
             style: CursorOverlayStyle::default(),
             multi_agent: false,
             motion: CursorMotionProfile::default(),
+            rest_ms: CURSOR_IDLE_REST_MS,
         }
     }
+}
+
+const fn default_rest_ms() -> u64 {
+    CURSOR_IDLE_REST_MS
+}
+
+fn is_default_rest_ms(value: &u64) -> bool {
+    *value == CURSOR_IDLE_REST_MS
 }
 
 fn default_word_limit() -> usize {
@@ -144,4 +171,20 @@ fn limit_words(value: &str, max_words: usize) -> Option<String> {
     let mut limited = words[..max_words].join(" ");
     limited.push('…');
     Some(limited)
+}
+
+/// The label as a renderer may draw it: cut to the byte ceiling on a
+/// character boundary, then to the word ceiling with an ellipsis. A renderer
+/// applies this again on the reading side because a control can reach it
+/// without passing the configuration.
+pub fn clamp_cursor_label(label: &str) -> Option<String> {
+    limit_words(within_byte_ceiling(label.trim()), MAX_CURSOR_LABEL_WORDS)
+}
+
+fn within_byte_ceiling(value: &str) -> &str {
+    let mut end = value.len().min(MAX_CURSOR_LABEL_BYTES);
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    &value[..end]
 }

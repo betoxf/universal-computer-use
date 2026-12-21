@@ -11,8 +11,13 @@ UNIMPLEMENTED = "unimplemented"
 FAIL = "fail"
 ERROR = "error"
 TIER_UNAVAILABLE = "tier-unavailable"
+SKIPPED = "skipped"
 
-_NONFAILING = {PASS, REFUSED}
+_NONFAILING = {PASS, REFUSED, SKIPPED}
+
+
+class LegSkipped(Exception):
+    """The leg needs something this session does not have, and says what."""
 
 
 @dataclass

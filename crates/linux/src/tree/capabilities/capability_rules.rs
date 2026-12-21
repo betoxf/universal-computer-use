@@ -1,22 +1,18 @@
-use agent_desktop_core::actions::capability;
-
-use super::scroll_capability::{eligible, wheel_target};
-use crate::system::display::display_server::{DisplayServer, session_server};
+use crate::system::display::session_capabilities::{DesktopTransport, SessionCapabilities};
+use crate::tree::interfaces::{SELECTION_INTERFACE, TEXT_INTERFACE, VALUE_INTERFACE};
 use crate::tree::properties::node_read::COMPONENT_INTERFACE;
 use crate::tree::vocabulary::role_numbers::{
-    CHECK_BOX, CHECK_MENU_ITEM, COMBO_BOX, DIAL, ENTRY, LIST, LIST_ITEM, PAGE_TAB, PASSWORD_TEXT,
-    PUSH_BUTTON, RADIO_BUTTON, RADIO_MENU_ITEM, SCROLL_BAR, SLIDER, SPIN_BUTTON, TERMINAL, TEXT,
-    TOGGLE_BUTTON, is_menu_item,
+    CHECK_BOX, COMBO_BOX, DOCUMENT_FRAME, DOCUMENT_WEB, ENTRY, LIST, LIST_ITEM, PAGE_TAB,
+    PASSWORD_TEXT, PUSH_BUTTON, SCROLL_PANE, TABLE, TABLE_CELL, TERMINAL, TEXT, TREE, TREE_TABLE,
+    VIEWPORT, carries_checked, is_menu_item, is_numeric_control,
 };
-use crate::tree::vocabulary::state_bits::{
+use crate::tree::vocabulary::states::{
     EDITABLE, EXPANDABLE, EXPANDED, FOCUSABLE, HAS_POPUP, READ_ONLY, SELECTABLE, StateBits,
 };
 use crate::tree::{Field, RawNode};
+use agent_desktop_core::actions::capability;
 
-const VALUE: &str = "org.a11y.atspi.Value";
-const TEXT_INTERFACE: &str = "org.a11y.atspi.Text";
 const EDITABLE_TEXT: &str = "org.a11y.atspi.EditableText";
-const SELECTION: &str = "org.a11y.atspi.Selection";
 const TOGGLE_EXPAND: &str = "listitem.toggle-expand";
 const EXPAND: &str = "listitem.expand";
 const COLLAPSE: &str = "listitem.collapse";
@@ -34,20 +30,22 @@ pub(crate) struct Facts<'a> {
     pub(crate) interfaces: &'a [String],
     pub(crate) names: &'a [String],
     pub(crate) child_count: Option<i32>,
+    pub(crate) parent_selects: bool,
 }
 
 fn interface_decides(role: u32, bits: &StateBits) -> bool {
     is_text_entry(role)
         || is_numeric_control(role)
+        || role == TABLE_CELL
         || matches!(role, LIST | COMBO_BOX)
         || bits.has(FOCUSABLE)
 }
 
-fn confirmed(field: &Field<Vec<String>>) -> Option<&[String]> {
+pub(super) fn confirmed(field: &Field<Vec<String>>) -> Option<&[String]> {
     match field {
         Field::Present(list) => Some(list),
         Field::Absent => Some(&[]),
-        Field::Failed(_) => None,
+        Field::NotRequested | Field::Failed(_) => None,
     }
 }
 
@@ -74,8 +72,9 @@ impl<'a> Facts<'a> {
             interfaces,
             names,
             child_count,
+            parent_selects: node.element.ancestry().selecting_parent(),
         };
-        if facts.advertises(SELECTION) && node.properties.child_count.is_failed() {
+        if facts.advertises(SELECTION_INTERFACE) && node.properties.child_count.is_unread() {
             return None;
         }
         Some(facts)
@@ -100,8 +99,21 @@ fn is_text_entry(role: u32) -> bool {
     matches!(role, TEXT | TERMINAL | ENTRY | PASSWORD_TEXT)
 }
 
-fn is_numeric_control(role: u32) -> bool {
-    matches!(role, SLIDER | SPIN_BUTTON | DIAL | SCROLL_BAR)
+/// A selectable table cell whose parent advertises `Selection`: the table
+/// can select its cell, and a click that finds no action of its own on the
+/// cell ends there. Only a table cell has this route: the table interface
+/// gives the cell its place, so the parent can name it by index.
+fn selected_by_parent(facts: &Facts) -> bool {
+    facts.role == TABLE_CELL && facts.bits.has(SELECTABLE) && facts.parent_selects
+}
+
+/// A table cell that holds a number through its `Value` interface and can be
+/// edited: the same write a slider takes, a number and nothing else.
+fn is_numeric_cell(facts: &Facts) -> bool {
+    facts.role == TABLE_CELL
+        && facts.bits.has(EDITABLE)
+        && !facts.bits.has(READ_ONLY)
+        && facts.advertises(VALUE_INTERFACE)
 }
 
 fn popup_button_children(facts: &Facts) -> bool {
@@ -119,17 +131,10 @@ fn menu_button(facts: &Facts) -> bool {
         && !facts.has_any_name(&DISCLOSURE_CLICKS)
 }
 
-pub(crate) fn carries_checked(role: u32) -> bool {
-    matches!(
-        role,
-        CHECK_BOX | RADIO_BUTTON | CHECK_MENU_ITEM | RADIO_MENU_ITEM | TOGGLE_BUTTON
-    )
-}
-
 fn popup_dropdown(facts: &Facts) -> bool {
     facts.role == COMBO_BOX
         && facts.bits.has(HAS_POPUP)
-        && !facts.advertises(SELECTION)
+        && !facts.advertises(SELECTION_INTERFACE)
         && popup_button_children(facts)
 }
 
@@ -153,7 +158,7 @@ fn pointer_combo(facts: &Facts) -> bool {
         pointer_only_combo(
             facts.role,
             facts.bits.has(HAS_POPUP),
-            facts.advertises(SELECTION),
+            facts.advertises(SELECTION_INTERFACE),
             facts.names,
             count,
         )
@@ -188,14 +193,18 @@ pub(crate) fn rule_tokens(facts: &Facts) -> Vec<&'static str> {
             capability::TYPE_TEXT,
         ),
         (
-            is_numeric_control(facts.role) && facts.advertises(VALUE),
+            is_numeric_control(facts.role) && facts.advertises(VALUE_INTERFACE)
+                || is_numeric_cell(facts),
             capability::SET_VALUE,
         ),
         (expand, capability::EXPAND),
         (collapse, capability::COLLAPSE),
+        (selected_by_parent(facts), capability::CLICK),
         (
-            facts.advertises(SELECTION) && facts.child_count.is_some_and(|count| count > 0)
+            facts.advertises(SELECTION_INTERFACE)
+                && facts.child_count.is_some_and(|count| count > 0)
                 || matches!(facts.role, LIST_ITEM | PAGE_TAB) && facts.bits.has(SELECTABLE)
+                || selected_by_parent(facts)
                 || popup_dropdown(facts)
                 || pointer_combo(facts),
             capability::SELECT,
@@ -220,22 +229,27 @@ pub(crate) fn rule_tokens(facts: &Facts) -> Vec<&'static str> {
         .collect()
 }
 
-/// The tokens a scroll target carries: `Scroll` for a node a wheel at its
-/// centre can move, on a session that has a pointer leg. The session is only
-/// probed for a node whose role and interfaces already qualify.
-pub(crate) fn scroll_tokens(node: &RawNode) -> Vec<&'static str> {
-    let (Some(role), Some(interfaces)) =
-        (node.traits.role.present(), node.traits.interfaces.present())
-    else {
-        return Vec::new();
-    };
-    if !wheel_target(*role, interfaces) {
-        return Vec::new();
-    }
-    scroll_tokens_with(node, &session_server())
+/// A check box that advertises no verb the capability table knows, as a GTK 4
+/// check button does: only the pointer can change it, so `Click` is offered
+/// where the session has a pointer leg. A headless request is still refused
+/// by the action itself, which finds no verb.
+pub(crate) fn pointer_checkable(facts: &Facts, session: &SessionCapabilities) -> bool {
+    facts.role == CHECK_BOX
+        && facts
+            .names
+            .iter()
+            .all(|name| super::action_names::capability_of(name).is_empty())
+        && facts.advertises(COMPONENT_INTERFACE)
+        && !facts.bits.is_disabled()
+        && matches!(session.desktop(), DesktopTransport::X11Native(_))
 }
 
-pub(crate) fn scroll_tokens_with(node: &RawNode, session: &DisplayServer) -> Vec<&'static str> {
+/// The tokens a scroll target carries: `Scroll` for a node a wheel at its
+/// centre can move, on a session that has a pointer leg.
+pub(crate) fn scroll_tokens_with(
+    node: &RawNode,
+    session: &SessionCapabilities,
+) -> Vec<&'static str> {
     match (node.traits.role.present(), node.traits.interfaces.present()) {
         (Some(role), Some(interfaces)) if eligible(*role, interfaces, session) => {
             vec![capability::SCROLL]
@@ -244,6 +258,34 @@ pub(crate) fn scroll_tokens_with(node: &RawNode, session: &DisplayServer) -> Vec
     }
 }
 
+const WHEEL_TARGETS: [u32; 8] = [
+    SCROLL_PANE,
+    VIEWPORT,
+    LIST,
+    TABLE,
+    TREE,
+    TREE_TABLE,
+    DOCUMENT_FRAME,
+    DOCUMENT_WEB,
+];
+
+/// Whether a node can take a wheel at its centre as a scroll: its role moves
+/// content under a wheel, it has bounds to aim at, and the session has a
+/// pointer leg. A Wayland session has none, so no node is eligible there.
+pub(crate) fn eligible(role: u32, interfaces: &[String], session: &SessionCapabilities) -> bool {
+    matches!(session.desktop(), DesktopTransport::X11Native(_)) && wheel_target(role, interfaces)
+}
+
+/// The part of eligibility a node decides alone: a role that moves content
+/// under a wheel and a `Component` interface to take bounds from.
+pub(crate) fn wheel_target(role: u32, interfaces: &[String]) -> bool {
+    WHEEL_TARGETS.contains(&role) && interfaces.iter().any(|name| name == COMPONENT_INTERFACE)
+}
+
 #[cfg(test)]
 #[path = "capability_rules_tests.rs"]
-mod tests;
+mod capability_rules_tests;
+
+#[cfg(test)]
+#[path = "pointer_check_tests.rs"]
+mod pointer_check_tests;

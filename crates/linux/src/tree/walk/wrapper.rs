@@ -1,7 +1,8 @@
 use agent_desktop_core::refs::ref_alloc::is_ref_able_role_actions;
 use agent_desktop_core::{LocatorField, Role};
 
-use crate::tree::capabilities::action_names::capabilities;
+use crate::system::display::session_capabilities::SessionCapabilities;
+use crate::tree::capabilities::action_names::capabilities_in;
 use crate::tree::capabilities::value_read::ValueRead;
 use crate::tree::vocabulary::role_numbers::{
     FILLER, PANEL, SECTION, is_bulk_container, is_web_document,
@@ -33,9 +34,14 @@ pub(crate) fn is_wrapper_shape(
 }
 
 /// Classifies one read for the walk.
+#[cfg(test)]
 pub(crate) fn classify(read: &ObservedRead) -> NodeClass {
+    classify_in(read, &SessionCapabilities::current())
+}
+
+pub(crate) fn classify_in(read: &ObservedRead, session: &SessionCapabilities) -> NodeClass {
     let node = &read.node;
-    let caps = capabilities(node);
+    let caps = capabilities_in(node, session);
     NodeClass {
         wrapper: is_wrapper_shape(&node.traits.role, &node.properties, &read.value, &caps),
         web_document: is_web_document(node.traits.role.present().copied()),

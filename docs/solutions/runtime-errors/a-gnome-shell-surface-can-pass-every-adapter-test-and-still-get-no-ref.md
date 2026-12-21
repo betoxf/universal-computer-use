@@ -2,7 +2,7 @@
 title: A GNOME Shell surface can pass every adapter test and still get no ref
 date: 2026-10-19
 category: runtime-errors
-module: crates/linux/src/system/tray, crates/linux/src/system/shell, crates/linux/src/notifications, scripts/notification-oracle.sh
+module: crates/linux/src/system/tray, crates/linux/src/system/shell, crates/linux/src/notifications, tests/e2e-linux/oracle/notification-oracle.sh
 problem_type: runtime_error
 component: gnome-shell-surfaces
 symptoms:
@@ -26,7 +26,7 @@ The shell surfaces (tray, notifications, quick settings) are built from virtual 
 
 1. **Core drops an entry whose identifier kind is `Unknown`.** `validate_ref_entry` rejects it, and allocation returns `SkippedInvalidEntry` with no error. A platform node without a native id must carry a typed kind. The tray uses `RuntimeId` (`crates/linux/src/system/tray/node_evidence.rs:20-28`), which passes the gate at `crates/core/src/refs/refs_validate.rs:38-45`. Hand-built `RefEntry` values in adapter tests never reach this gate, so only the CLI's `ref_count` shows the drop.
 2. **Shell landmarks sit several levels below the container you expect.** The tray panel is two levels above the `System` menu button. The direct children of the panel are nameless groups, and the item buttons are `menu` nodes under them. A lookup by direct child finds nothing, so every item reads as offscreen and unbound (L32-35). The tray no longer binds items to panel nodes. A tray node carries no bounds of its own and an unknown offscreen state (`crates/linux/src/system/tray/live.rs:21-61`).
-3. **The shell emits notification signals from its own unique name.** A monitor filtered on the destination `org.freedesktop.Notifications` sees none of them. Match on the interface instead, as `scripts/notification-oracle.sh` does with `dbus-monitor`. The daemon keeps no replay, so a rule added after the click receives nothing (L32-15).
+3. **The shell emits notification signals from its own unique name.** A monitor filtered on the destination `org.freedesktop.Notifications` sees none of them. Match on the interface instead, as `tests/e2e-linux/oracle/notification-oracle.sh` does with `dbus-monitor`. The daemon keeps no replay, so a rule added after the click receives nothing (L32-15).
 4. **The tray popup is not an application menu surface.** A headed click on an item opens the shell's popup, but the shell tree has no popup node and `list-surfaces` lists none. Its entries are virtual children of the item, read through dbusmenu and picked with `Event(id, "clicked")` (L32-36, L32-37). Do not wait for a `menu` surface after a tray click.
 
 ## Prevention

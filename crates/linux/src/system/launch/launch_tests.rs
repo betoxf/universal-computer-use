@@ -14,7 +14,7 @@ fn owner() -> Running {
     Running {
         executable: None,
         pid: 4_000_000,
-        instance: "boot:9".to_owned(),
+        instance: "0123456789abcdef0123456789abcdef:9".to_owned(),
         name: "tool".to_owned(),
     }
 }
@@ -25,10 +25,14 @@ fn window() -> WindowInfo {
         title: "Tool".to_owned(),
         app: "tool".to_owned(),
         pid: ProcessId::new(4_000_000),
-        process_instance: Some("boot:9".to_owned()),
+        process_instance: Some("0123456789abcdef0123456789abcdef:9".to_owned()),
         bounds: None,
         state: Default::default(),
     }
+}
+
+fn focus_answer(window: Option<WindowInfo>, dispatched: bool) -> FocusAnswer {
+    FocusAnswer { window, dispatched }
 }
 
 fn plan_of(argv: &[&str]) -> Plan {
@@ -36,6 +40,9 @@ fn plan_of(argv: &[&str]) -> Plan {
         argv: argv.iter().map(|word| (*word).to_owned()).collect(),
         cwd: None,
         identity: None,
+        launcher: None,
+        takes_documents: false,
+        aliases: Vec::new(),
     }
 }
 
@@ -44,15 +51,15 @@ fn an_expired_baseline_deadline_prevents_spawning() {
     let bus = SharedBus::default();
     let options = options();
     let lease = InteractionLease::guarded(Deadline::after(1_000).unwrap(), ()).unwrap();
-    let launch = Launch {
+    let mut launch = Launch {
         bus: &bus,
         id: "true",
         options: &options,
-        lease: &lease,
+        lease,
         deadline: Deadline::after(0).unwrap(),
     };
     let error = launch
-        .start(&plan_of(&["/bin/true"]), &None, &[])
+        .start(&plan_of(&["/bin/true"]), &[])
         .expect_err("an expired launch must not start the process");
     assert_eq!(error.code, ErrorCode::Timeout);
     assert_eq!(error.disposition, DeliverySemantics::not_delivered());
@@ -60,28 +67,6 @@ fn an_expired_baseline_deadline_prevents_spawning() {
 
 fn kill(spawned: &Spawned) {
     let _ = Command::new("kill").arg(spawned.pid.to_string()).status();
-}
-
-#[test]
-fn a_bad_argument_environment_or_directory_is_invalid_before_any_spawn() {
-    let nul = LaunchOptions {
-        args: vec!["a\0b".to_owned()],
-        ..options()
-    };
-    let env = |key: &str, value: &str| LaunchOptions {
-        env: BTreeMap::from([(key.to_owned(), value.to_owned())]),
-        ..options()
-    };
-    let missing = LaunchOptions {
-        cwd: Some(PathBuf::from("/nonexistent/dir")),
-        ..options()
-    };
-    for bad in [nul, env("", "v"), env("A=B", "v"), env("A", "v\0"), missing] {
-        let error = validate(&bad).expect_err("invalid");
-        assert_eq!(error.code, ErrorCode::InvalidArgs);
-        assert_eq!(error.disposition, DeliverySemantics::not_delivered());
-    }
-    assert!(validate(&env("FINE", "1")).is_ok());
 }
 
 #[test]
@@ -104,8 +89,9 @@ stdin=$(readlink /proc/$$/fd/0)
 stdout=$(readlink /proc/$$/fd/1)
 stderr=$(readlink /proc/$$/fd/2)
 group=$(cut -d' ' -f5 /proc/$$/stat)
+session=$(cut -d' ' -f6 /proc/$$/stat)
 printf '%s
-' "$stdin" "$stdout" "$stderr" "$group" > "$report/facts"
+' "$stdin" "$stdout" "$stderr" "$group" "$session" > "$report/facts"
 env -0 > "$report/environ"
 : > "$report/done""#;
 
@@ -116,12 +102,8 @@ struct Report {
 
 impl Report {
     fn of(launch: &LaunchOptions) -> Self {
-        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let directory = std::env::temp_dir().join(format!(
-            "launch-report-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
+        let directory =
+            crate::system::test_support::scratch_dir::ScratchDir::new("launch-report").into_path();
         std::fs::create_dir_all(&directory).expect("report directory");
         let directory_argument = directory.to_string_lossy().into_owned();
         let plan = plan_of(&["/bin/sh", "-c", REPORTER, "sh", &directory_argument]);
@@ -157,7 +139,7 @@ impl Drop for Report {
 }
 
 #[test]
-fn the_app_gets_the_null_device_its_own_group_and_the_caller_environment_plus_the_additions() {
+fn the_app_gets_the_null_device_its_own_session_and_the_caller_environment_plus_the_additions() {
     let launch = LaunchOptions {
         env: BTreeMap::from([("LAUNCH_TEST_ADDED".to_owned(), "yes".to_owned())]),
         ..options()
@@ -170,6 +152,7 @@ fn the_app_gets_the_null_device_its_own_group_and_the_caller_environment_plus_th
             "/dev/null",
             "/dev/null",
             "/dev/null",
+            &report.spawned.pid.to_string(),
             &report.spawned.pid.to_string()
         ]
     );
@@ -221,13 +204,23 @@ fn a_refused_focus_still_reports_the_launch_and_says_why() {
         ..options()
     };
     let original = window();
-    let result = conclude(&owner(), Some(original.clone()), &asked, true, |_| {
-        Err(AdapterError::new(ErrorCode::ActionFailed, "no focus"))
-    });
+    let result = conclude(
+        &owner(),
+        Some(original.clone()),
+        &asked,
+        LaunchArrival::Spawned,
+        |_| Err(AdapterError::new(ErrorCode::ActionFailed, "no focus")),
+    );
     let reported = result.window.expect("window");
     assert_eq!(reported.id, original.id);
     assert!(!reported.state.is_focused);
-    assert!(result.suggestion.expect("note").contains("no focus"));
+    assert!(
+        result
+            .guidance
+            .suggestion
+            .expect("note")
+            .contains("no focus")
+    );
 }
 
 #[test]
@@ -238,9 +231,13 @@ fn a_successful_activation_reports_the_window_read_after_the_request() {
     };
     let mut focused = window();
     focused.state.is_focused = true;
-    let result = conclude(&owner(), Some(window()), &asked, true, |_| {
-        Ok(Some(focused.clone()))
-    });
+    let result = conclude(
+        &owner(),
+        Some(window()),
+        &asked,
+        LaunchArrival::Spawned,
+        |_| Ok(focus_answer(Some(focused.clone()), true)),
+    );
     let reported = result.window.expect("window");
     assert_eq!(reported.id, focused.id);
     assert!(reported.state.is_focused);
@@ -253,10 +250,16 @@ fn an_activation_with_no_window_read_after_it_keeps_the_window_it_had() {
         ..options()
     };
     let original = window();
-    let result = conclude(&owner(), Some(original.clone()), &asked, true, |_| Ok(None));
+    let result = conclude(
+        &owner(),
+        Some(original.clone()),
+        &asked,
+        LaunchArrival::Spawned,
+        |_| Ok(focus_answer(None, true)),
+    );
     let reported = result.window.expect("window");
     assert_eq!(reported.id, original.id);
-    assert!(result.suggestion.is_none());
+    assert!(result.guidance.suggestion.is_none());
 }
 
 #[test]
@@ -265,12 +268,28 @@ fn a_reused_instance_says_the_environment_and_directory_were_dropped() {
         env: BTreeMap::from([("A".to_owned(), "1".to_owned())]),
         ..options()
     };
-    let reused = conclude(&owner(), None, &with_env, false, |_| Ok(None));
-    assert!(reused.suggestion.expect("note").contains("not applied"));
-    let created = conclude(&owner(), None, &with_env, true, |_| Ok(None));
-    assert!(created.suggestion.is_none());
-    let plain = conclude(&owner(), None, &options(), false, |_| Ok(None));
-    assert!(plain.suggestion.is_none());
+    let reused = conclude(&owner(), None, &with_env, LaunchArrival::Attached, |_| {
+        Ok(focus_answer(None, true))
+    });
+    assert!(
+        reused
+            .guidance
+            .suggestion
+            .expect("note")
+            .contains("not applied")
+    );
+    let created = conclude(&owner(), None, &with_env, LaunchArrival::Spawned, |_| {
+        Ok(focus_answer(None, true))
+    });
+    assert!(created.guidance.suggestion.is_none());
+    let appeared = conclude(&owner(), None, &with_env, LaunchArrival::Appeared, |_| {
+        Ok(focus_answer(None, true))
+    });
+    assert!(appeared.guidance.suggestion.is_none());
+    let plain = conclude(&owner(), None, &options(), LaunchArrival::Attached, |_| {
+        Ok(focus_answer(None, true))
+    });
+    assert!(plain.guidance.suggestion.is_none());
 }
 
 fn listed(id: &str) -> WindowInfo {
@@ -344,12 +363,12 @@ fn successful_focus_keeps_its_window_without_a_failure_note_when_refresh_is_unav
                 activate: true,
                 ..options()
             },
-            true,
-            |target| Ok(same_window(observation, target)),
+            LaunchArrival::Spawned,
+            |target| Ok(focus_answer(same_window(observation, target), true)),
         );
         let retained = result.window.unwrap();
         assert_eq!(retained.id, original.id);
         assert_eq!(retained.process_instance, original.process_instance);
-        assert!(result.suggestion.is_none());
+        assert!(result.guidance.suggestion.is_none());
     }
 }

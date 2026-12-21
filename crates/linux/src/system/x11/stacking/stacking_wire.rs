@@ -1,4 +1,3 @@
-use x11rb::connection::Connection;
 use x11rb::cookie::Cookie;
 use x11rb::errors::ReplyError;
 use x11rb::protocol::xproto::{
@@ -7,28 +6,28 @@ use x11rb::protocol::xproto::{
 };
 use x11rb::rust_connection::RustConnection;
 
+use self::layers::{layers_above, titles};
 use self::selection::{frame_of, read_override_selection};
-use super::overlays::Overlays;
-use crate::system::x11::snapshot::{
-    decode_cardinals, decode_frame_extents, decode_shadow, decode_title,
-};
-use crate::system::x11::stacking::stacked_window::StackedWindow;
-use crate::system::x11::stacking::stacking_atoms::{WindowAtoms, names};
-use crate::system::x11::stacking::stacking_decode::{
+use super::types::Overlays;
+use crate::system::x11::X11Read;
+use crate::system::x11::protocol::WindowFlags;
+use crate::system::x11::protocol::{DesktopPlacement, open};
+use crate::system::x11::protocol::{decode_frame_extents, decode_shadow};
+use crate::system::x11::stacking::decode::{WindowAtoms, names};
+use crate::system::x11::stacking::decode::{
     complete_value, decode_current_desktop, decode_desktop, decode_kind, decode_state, exceeds_cap,
 };
-use crate::system::x11::stacking::stacking_read::StackingRead;
-use crate::system::x11::stacking::stacking_snapshot::StackingSnapshot;
-use crate::system::x11::window::desktop_placement::DesktopPlacement;
-use crate::system::x11::window::window_flags::WindowFlags;
+use crate::system::x11::stacking::types::StackedWindow;
+use crate::system::x11::stacking::types::StackingSnapshot;
 use crate::tree::Extents;
 
-const MAX_STACK: u32 = 4_096;
 const MAX_OVERLAYS: usize = 64;
 const TYPE_LONGS: u32 = 8;
 const STATE_LONGS: u32 = 64;
 const MAX_TITLE_LONGS: u32 = 1_024;
 
+#[path = "stacking_wire_layers.rs"]
+mod layers;
 #[path = "stacking_wire_select.rs"]
 mod selection;
 
@@ -203,7 +202,7 @@ fn overlays_from_siblings(
             (
                 connection.get_window_attributes(*window).ok(),
                 connection.get_geometry(*window).ok(),
-                super::stacking_input::request(connection, *window),
+                super::types::request(connection, *window),
             )
         })
         .collect();
@@ -234,16 +233,18 @@ fn overlays_from_siblings(
             continue;
         }
         let border = i32::from(size.border_width) * 2;
-        found.bounds.push(Extents {
+        let outer = Extents {
             x: i32::from(size.x),
             y: i32::from(size.y),
             width: i32::from(size.width) + border,
             height: i32::from(size.height) + border,
-        });
+        };
+        found.windows.push((*window, outer));
+        found.bounds.push(outer);
         let inside = i32::from(size.border_width);
         let origin = (i32::from(size.x) + inside, i32::from(size.y) + inside);
         found.receiving.extend(
-            super::stacking_input::rectangles(input, origin)
+            super::types::rectangles(input, origin)
                 .into_iter()
                 .map(|rect| (*window, rect)),
         );
@@ -255,76 +256,18 @@ fn overlays_from_siblings(
     Ok(found)
 }
 
-/// The titles of the windows that take the pointer, `_NET_WM_NAME` first and
-/// `WM_NAME` after, one read per window however many rectangles it has.
-fn titles(connection: &RustConnection, receiving: &[(u32, Extents)]) -> Got<Vec<(u32, String)>> {
-    let mut ids: Vec<u32> = receiving.iter().map(|(id, _)| *id).collect();
-    ids.dedup();
-    if ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let atom = |name: &[u8]| answer(connection.intern_atom(false, name).ok()).map(|r| r.atom);
-    let (wide_name, utf8) = (atom(b"_NET_WM_NAME")?, atom(b"UTF8_STRING")?);
-    let reads: Vec<_> = ids
-        .iter()
-        .map(|id| {
-            (
-                property(connection, *id, wide_name, utf8, MAX_TITLE_LONGS),
-                property(
-                    connection,
-                    *id,
-                    AtomEnum::WM_NAME.into(),
-                    AtomEnum::STRING,
-                    MAX_TITLE_LONGS,
-                ),
-            )
-        })
-        .collect();
-    let mut named = Vec::new();
-    for (id, (wide, narrow)) in ids.into_iter().zip(reads) {
-        let (wide, narrow) = match (value(wide), value(narrow)) {
-            (Ok(wide), Ok(narrow)) => (wide, narrow),
-            (Err(Stop::Failed), _) | (_, Err(Stop::Failed)) => return Err(Stop::Failed),
-            _ => continue,
-        };
-        let title = decode_title(
-            Some((wide.0, wide.1.as_slice())),
-            Some((narrow.0, narrow.1.as_slice())),
-        );
-        if !title.is_empty() {
-            named.push((id, title));
-        }
-    }
-    Ok(named)
-}
-
 /// The stacking evidence for one client on the display `display`: the
 /// target and every managed client above it, bottom to top, and the mapped
 /// override-redirect windows above the target's frame. Evidence that is short
 /// by a failed reply or a cap is `Unavailable`, never a smaller `Ready`.
-pub(in crate::system::x11) fn read_stacking(display: &str, target: u32) -> StackingRead {
-    let Ok((connection, screen)) = crate::system::x11::bounded::connect(display) else {
-        return StackingRead::Unavailable;
-    };
-    let Some(root) = connection
-        .setup()
-        .roots
-        .get(screen)
-        .map(|screen| screen.root)
-    else {
-        return StackingRead::Unavailable;
+pub(crate) fn read_stacking(display: &str, target: u32) -> X11Read<StackingSnapshot> {
+    let Some((connection, root)) = open(display) else {
+        return X11Read::Unavailable;
     };
     let Some(names) = names(&connection) else {
-        return StackingRead::Unavailable;
+        return X11Read::Unavailable;
     };
     let manager = property(&connection, root, names.root.wm_check, AtomEnum::WINDOW, 1);
-    let stack = property(
-        &connection,
-        root,
-        names.root.stacking,
-        AtomEnum::WINDOW,
-        MAX_STACK,
-    );
     let desktop = property(
         &connection,
         root,
@@ -334,13 +277,10 @@ pub(in crate::system::x11) fn read_stacking(display: &str, target: u32) -> Stack
     );
     let has_manager = value(manager).is_ok_and(|(_, bytes)| !bytes.is_empty());
     if !has_manager {
-        return StackingRead::NoManager;
+        return X11Read::NoManager;
     }
-    let Some(listed) = value(stack)
-        .ok()
-        .and_then(|(format, bytes)| decode_cardinals(format, &bytes))
-    else {
-        return StackingRead::Unavailable;
+    let Some(listed) = super::managed_stack(&connection, root, &names.root) else {
+        return X11Read::Unavailable;
     };
     let current_desktop = value(desktop)
         .ok()
@@ -350,12 +290,12 @@ pub(in crate::system::x11) fn read_stacking(display: &str, target: u32) -> Stack
             (listed[position..].to_vec(), false, None)
         } else {
             let Ok(selection) = read_override_selection(&connection, root, target, &listed) else {
-                return StackingRead::Unavailable;
+                return X11Read::Unavailable;
             };
             (selection.ids, true, Some(selection.overlays))
         };
     if exceeds_cap(selected_ids.len()) {
-        return StackingRead::Unavailable;
+        return X11Read::Unavailable;
     }
     let pending: Vec<_> = selected_ids
         .iter()
@@ -366,15 +306,15 @@ pub(in crate::system::x11) fn read_stacking(display: &str, target: u32) -> Stack
         match collect(entry, &names.window) {
             Ok(window) => stack.push(window),
             Err(Stop::Gone) => {}
-            Err(Stop::Failed) => return StackingRead::Unavailable,
+            Err(Stop::Failed) => return X11Read::Unavailable,
         }
     }
     if stack.first().is_none_or(|window| window.id != target) {
-        return StackingRead::Unavailable;
+        return X11Read::Unavailable;
     }
     if is_override_target {
         let Some(target_window) = stack.first_mut().filter(|window| window.flags.mapped) else {
-            return StackingRead::Unavailable;
+            return X11Read::Unavailable;
         };
         target_window.desktop =
             current_desktop.map_or(DesktopPlacement::Unknown, DesktopPlacement::On);
@@ -385,15 +325,17 @@ pub(in crate::system::x11) fn read_stacking(display: &str, target: u32) -> Stack
         let Ok(overlays) = frame_of(&connection, root, target)
             .and_then(|frame| overlays(&connection, root, frame))
         else {
-            return StackingRead::Unavailable;
+            return X11Read::Unavailable;
         };
         overlays
     };
-    StackingRead::Ready(StackingSnapshot {
+    let layers = layers_above(&connection, root, &stack, &overlays.windows).unwrap_or_default();
+    X11Read::Ready(StackingSnapshot {
         current_desktop,
         stack,
         override_redirect_above: overlays.bounds,
         override_redirect_receiving: overlays.receiving,
         override_redirect_names: overlays.names,
+        layers,
     })
 }

@@ -7,3 +7,9 @@ pub struct KeyCombo {
     pub key: String,
     pub modifiers: Vec<Modifier>,
 }
+
+impl KeyCombo {
+    pub fn side_modifier_key(&self) -> Option<Modifier> {
+        Modifier::side_from_name(&self.key)
+    }
+}

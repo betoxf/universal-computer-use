@@ -23,8 +23,9 @@ pub(crate) fn button_code(button: &MouseButton) -> u8 {
 }
 
 pub(crate) fn point_xy(point: &Point) -> Result<(i32, i32), AdapterError> {
+    let point = point.clone().pixel();
     point.validate()?;
-    Ok((point.x.round() as i32, point.y.round() as i32))
+    Ok((point.x as i32, point.y as i32))
 }
 
 pub(crate) fn pause(duration: Duration) -> Option<Step> {
@@ -36,6 +37,7 @@ pub(crate) fn plan_move(at: Point) -> Result<Plan, AdapterError> {
     Ok(Plan {
         steps: vec![Step::MoveTo { x, y }],
         release_origin: None,
+        receiver: None,
     })
 }
 
@@ -50,21 +52,38 @@ pub(crate) fn plan_click(
     let (x, y) = point_xy(&at)?;
     let held = modifier_codes(map, mods)?;
     let code = button_code(button);
-    let mut steps = key_down_steps(&held);
+    Ok(button_plan(
+        &held,
+        (x, y),
+        code,
+        count,
+        (CLICK_HOLD, CLICK_GAP),
+    ))
+}
+
+pub(crate) fn button_plan(
+    held: &[(Modifier, u8)],
+    (x, y): (i32, i32),
+    code: u8,
+    count: u32,
+    (hold, gap): (Duration, Duration),
+) -> Plan {
+    let mut steps = key_down_steps(held);
     steps.push(Step::MoveTo { x, y });
     for index in 0..count {
         steps.push(Step::Button { code, down: true });
-        steps.extend(pause(CLICK_HOLD));
+        steps.extend(pause(hold));
         steps.push(Step::Button { code, down: false });
         if index + 1 < count {
-            steps.extend(pause(CLICK_GAP));
+            steps.extend(pause(gap));
         }
     }
-    steps.extend(key_up_steps(&held));
-    Ok(Plan {
+    steps.extend(key_up_steps(held));
+    Plan {
         steps,
         release_origin: Some((x, y)),
-    })
+        receiver: None,
+    }
 }
 
 #[cfg(test)]

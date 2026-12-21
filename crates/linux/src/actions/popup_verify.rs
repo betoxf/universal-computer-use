@@ -1,10 +1,10 @@
-use super::click::{POLL_STEP, POPUP_SETTLE, opens_popup, poll_until};
-use super::context::Target;
+use super::call::Target;
+use super::click::{POLL_STEP, POPUP_SETTLE, opens_popup};
 use crate::system::focus::focus_cause::Cause;
 use crate::system::menu::menu_surface::roots_below;
 use crate::system::menu::overview::overview_open;
-use crate::system::x11::control::ControlRead;
-use crate::system::x11::window::toplevel::Toplevel;
+use crate::system::x11::X11Read;
+use crate::system::x11::protocol::Toplevel;
 use crate::tree::AtspiElement;
 use crate::tree::capabilities::action_read::{NodeView, read_node_view};
 use crate::tree::vocabulary::role_numbers::{PUSH_BUTTON, PUSH_BUTTON_MENU, TOGGLE_BUTTON};
@@ -24,7 +24,7 @@ fn opener(target: &Target<'_>, view: &NodeView) -> Result<Option<AtspiElement>, 
     let view = read_node_view(target.bus, &handle, target.deadline)
         .map_err(|error| error.with_disposition(DeliverySemantics::not_delivered()))?;
     if view
-        .state(crate::tree::vocabulary::state_bits::HAS_POPUP)
+        .state(crate::tree::vocabulary::states::HAS_POPUP)
         .is_none()
     {
         return Err(AdapterError::new(
@@ -63,7 +63,7 @@ pub(super) fn name_open_overview(mut error: AdapterError, overview: Option<bool>
 /// `popup_not_observed`. A failure with no popup on screen reads the Overview
 /// once: an open Overview explains a popup that never appeared, not one that
 /// stayed open or one that could not be read.
-fn confirm(
+pub(crate) fn confirm(
     result: ActionResult,
     wanted: Option<bool>,
     before: &[AtspiElement],
@@ -104,12 +104,12 @@ fn confirm(
 
 fn require_qt_popup_backend(
     display_configured: bool,
-    windows: ControlRead<Vec<Toplevel>>,
+    windows: X11Read<Vec<Toplevel>>,
 ) -> Result<(), AdapterError> {
     let native = match windows {
-        ControlRead::Ready(windows) if !windows.is_empty() => return Ok(()),
-        ControlRead::Ready(_) => true,
-        ControlRead::NotX11 if !display_configured => true,
+        X11Read::Ready(windows) if !windows.is_empty() => return Ok(()),
+        X11Read::Ready(_) => true,
+        X11Read::NotX11 if !display_configured => true,
         _ => false,
     };
     let (code, message, kind) = if native {
@@ -136,14 +136,15 @@ pub(super) fn run(
     wanted: Option<bool>,
     invoke: impl FnOnce() -> Result<ActionResult, AdapterError>,
 ) -> Result<ActionResult, AdapterError> {
-    use crate::system::display::display_server::{DisplayServer, session_server};
+    use crate::system::display::session_capabilities::DesktopTransport;
     use crate::tree::properties::toolkit_trust::{ToolkitKind, kind};
-    use crate::tree::vocabulary::{role_numbers::COMBO_BOX, state_bits::EXPANDED};
+    use crate::tree::vocabulary::{role_numbers::COMBO_BOX, states::EXPANDED};
 
+    let session = target.caps;
     if view.role() == Some(COMBO_BOX)
         && wanted != Some(false)
         && view.state(EXPANDED) != Some(true)
-        && matches!(session_server(), DisplayServer::Wayland)
+        && matches!(session.desktop(), DesktopTransport::Wayland(_))
         && kind(&crate::tree::live_read::live_offscreen::toolkit_of(
             target.bus,
             target.element,
@@ -151,10 +152,12 @@ pub(super) fn run(
         )) == ToolkitKind::Qt
     {
         require_qt_popup_backend(
-            crate::system::display::display_env::DisplayEnv::from_process()
-                .display
-                .is_some(),
-            crate::system::x11::control::toplevels_of(target.element.pid(), target.deadline),
+            session.scope().display().is_some(),
+            crate::system::x11::control::toplevels_of(
+                session,
+                target.element.pid(),
+                target.deadline,
+            ),
         )?;
     }
     let Some(opener) = opener(target, view)? else {
@@ -165,8 +168,7 @@ pub(super) fn run(
         || roots_below(target.bus, &opener, target.deadline),
         invoke,
         |before| {
-            poll_until(
-                target.deadline,
+            target.deadline.poll_until(
                 POPUP_SETTLE,
                 POLL_STEP,
                 || roots_below(target.bus, &opener, target.deadline),

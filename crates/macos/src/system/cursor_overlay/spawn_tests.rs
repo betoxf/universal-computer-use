@@ -1,4 +1,5 @@
 use super::*;
+use agent_desktop_core::Deadline;
 use std::os::unix::net::UnixListener;
 
 #[test]
@@ -57,8 +58,7 @@ fn unacknowledged_failure(phase: agent_desktop_core::CursorPhase) -> AdapterErro
         .unwrap()
         .with_phase(phase);
         let control = CursorOverlayControl::present("run-budget".into(), instruction);
-        let started = Instant::now();
-        let error = send_until(&path, &control, started + Duration::from_millis(30))
+        let error = send_until(&path, &control, Deadline::after(30).unwrap())
             .expect_err("an unacknowledged control must fail");
         release.send(()).unwrap();
         assert!(
@@ -69,4 +69,109 @@ fn unacknowledged_failure(phase: agent_desktop_core::CursorPhase) -> AdapterErro
     });
     let _ = std::fs::remove_file(path);
     result.unwrap()
+}
+
+#[test]
+fn a_foreign_image_is_refused_rather_than_reported_as_rendered() {
+    for foreign in [
+        "/usr/bin/true",
+        "/opt/agent-desktop-darwin-x86",
+        "/opt/agent-desktop-win32-x64",
+        "/opt/agent-desktop-darwin-arm64.sha256",
+        "/opt/agent-desktop-ffi",
+    ] {
+        let error = require_renderer_image(Path::new(foreign))
+            .expect_err("a foreign image must not claim a renderer");
+        assert_eq!(error.code, ErrorCode::PlatformNotSupported, "{foreign}");
+    }
+}
+
+#[test]
+fn an_enable_for_an_inactive_session_is_not_reported_as_rendered() {
+    let session = "run-inactive".to_owned();
+    let style = agent_desktop_core::CursorOverlayConfig::enabled(None, 6)
+        .unwrap()
+        .style()
+        .clone();
+    let error = inactive_session(&CursorOverlayControl::enable(session.clone(), style))
+        .expect_err("an enable with nothing active must not claim a renderer");
+    assert_eq!(error.code, ErrorCode::PlatformNotSupported);
+    assert!(inactive_session(&CursorOverlayControl::hide(session.clone())).is_ok());
+    assert!(inactive_session(&CursorOverlayControl::disable(session)).is_ok());
+}
+
+fn scratch_socket(tag: &str) -> std::path::PathBuf {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    std::path::PathBuf::from(format!(
+        "/tmp/ce-{}-{unique:x}-{tag}.sock",
+        std::process::id()
+    ))
+}
+
+fn enable_control() -> CursorOverlayControl {
+    let style = agent_desktop_core::CursorOverlayConfig::enabled(None, 6)
+        .unwrap()
+        .style()
+        .clone();
+    CursorOverlayControl::enable("run-reenable".into(), style)
+}
+
+#[test]
+fn a_re_enable_against_a_listener_that_is_not_our_image_is_not_rendered() {
+    let path = scratch_socket("foreign");
+    let listener = UnixListener::bind(&path).unwrap();
+    let served = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = stream.write_all(&[1]);
+    });
+
+    let error = send_until(&path, &enable_control(), Deadline::after(500).unwrap())
+        .expect_err("a peer outside our image must not satisfy an enable");
+
+    assert_eq!(error.code, ErrorCode::PlatformNotSupported);
+    let _ = served.join();
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn an_enable_exchange_succeeds_only_when_the_renderer_acknowledges() {
+    let acknowledging = scratch_socket("acks");
+    let silent = scratch_socket("silent");
+    let listener = UnixListener::bind(&acknowledging).unwrap();
+    let ack = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut payload = Vec::new();
+        stream.read_to_end(&mut payload).unwrap();
+        stream.write_all(&[1]).unwrap();
+    });
+    let quiet = UnixListener::bind(&silent).unwrap();
+    let mute = thread::spawn(move || {
+        let (mut stream, _) = quiet.accept().unwrap();
+        let mut payload = Vec::new();
+        stream.read_to_end(&mut payload).unwrap();
+        thread::sleep(Duration::from_millis(400));
+    });
+
+    let acknowledged = exchange(
+        UnixStream::connect(&acknowledging).unwrap(),
+        &enable_control(),
+        Deadline::after(1_000).unwrap(),
+    );
+    let unanswered = exchange(
+        UnixStream::connect(&silent).unwrap(),
+        &enable_control(),
+        Deadline::after(150).unwrap(),
+    );
+
+    match &acknowledged {
+        Ok(true) => {}
+        other => panic!("the acknowledging peer must complete the exchange: {other:?}"),
+    }
+    assert!(unanswered.is_err());
+    let _ = (ack.join(), mute.join());
+    let _ = std::fs::remove_file(acknowledging);
+    let _ = std::fs::remove_file(silent);
 }
