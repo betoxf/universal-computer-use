@@ -4,6 +4,7 @@ They build `native/ucu-island.swift` with `-D UCU_TESTING`, which makes a daemon
 app, and reads the user's answers at the notch from a file. Every path, the socket and the key are relocated, so the
 tests never touch the vault of whoever runs them.
 """
+import base64
 import hashlib
 import json
 import os
@@ -25,6 +26,14 @@ from test_windows import load_proxy  # noqa: E402
 
 SOURCE = ROOT / "native/ucu-island.swift"
 KEY, OTHER_KEY = "ab" * 32, "cd" * 32
+# A vault as version 1 of its file, saved by the ucu-island of 2026-12-12 with KEY: `openai`, a made-up key that is
+# bound to platform.openai.com and was allowed on vercel.com.
+VAULT_BEFORE_2 = """
+WpEvLm0eEWJIylMNDRDk2fID31G8TN41ujfA6Gan8ex4ivTtCdXeKWgH7Ld5STZZHRO0fXBITl5uxtInzKq4GPIeEdQ1XP5TBMw3
+ur9W5aQqQ8YYVmtkYY+NN3dqvylZB2+B7iZnkT8PctZZAnwzA/jesobkua54l18yix9PnUdoc9Z2sBbZopdjeo0mTAmc+TNLpwBw
+ASGQ3Ngs1pR2U3M/5Xadyo32HJh5f4wVHFcVnJf/4GIXuQ+PWBDHyoPrM11Avm+UCIDsqgkUrmUqOjnYK8pO/dbEMrbTbVt9awOe
+SGh62iPmiuzs7nGt9OZA3pX3W8Hqgn+rfdWUn9JAnpJDLpeUUMNdc66YvOkKG9B0SQlyfnTSvg==
+"""
 
 
 def built_island():
@@ -135,7 +144,7 @@ class Island:
         return self.send(op="vault_resolve", id=entry_id, timeout_seconds=1, **target)
 
     def remembered(self):
-        return json.loads(self.approvals.read_text()) if self.approvals.exists() else []
+        return json.loads(self.approvals.read_text())["approved"] if self.approvals.exists() else []
 
     # --- the command line, which opens the vault without a daemon ------------
     def cli(self, *arguments, stdin=""):
@@ -394,6 +403,24 @@ class ApprovalTest(unittest.TestCase):
         self.assertEqual((again["decision"], again["remembered"]), ("approved", True))
         self.assertEqual(len(island.asked()), 1)
         self.assertEqual(island.restart().send(**asking)["decision"], "approved")  # and it is kept
+
+    def test_what_was_kept_while_always_was_on_by_itself_is_asked_about_again(self):
+        island = Island(self)
+        island.vault.write_bytes(base64.b64decode(VAULT_BEFORE_2))
+        island.approvals.write_text(json.dumps(["oauth:google", "paste:openai:domain:vercel.com"]))
+        (island.home / "auth-prefs.json").write_text(json.dumps({
+            "github.com": {"method": "oauth", "provider": "google", "updatedAt": 1.0},
+            "linear.app": {"method": "passkey", "updatedAt": 1.0}}))
+        island.start()
+        self.assertEqual(island.resolve("openai", target_domain="platform.openai.com")["decision"], "approved")
+        self.assertEqual(island.resolve("openai", target_domain="vercel.com")["decision"], "timeout")
+        self.assertEqual(island.send(op="auth_plan", domain="github.com", oauth=["Google"])["action"], "ask")
+        self.assertEqual(island.send(op="auth_plan", domain="linear.app", passkey=True)["source"], "site_pref")
+        # What the user chooses from now on is kept, beside what was there.
+        island.answer("always")
+        island.resolve("openai", target_domain="vercel.com")
+        island.restart()
+        self.assertEqual(island.resolve("openai", target_domain="vercel.com")["decision"], "approved")
 
     def test_a_callers_key_never_stands_for_a_destination_of_the_vault(self):
         for key in ("remember_key", "global_key"):

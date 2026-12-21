@@ -705,6 +705,9 @@ each site's way to sign in. Both are beside the vault. To make UCU forget them, 
 `pkill -x ucu-island` and delete the files: the next call starts the daemon again. A destination remembered for a
 secret is inside it, shows as `allowed_destinations` in `./ucu vault list`, and goes when you remove the secret.
 
+Until 2026-12-22 **Always** was on in every prompt unless you turned it off. What was remembered that way isn't
+followed any more, so UCU asks you about it once more. Saved secrets stay, and so do the sites and apps they are for.
+
 ### Several agents
 
 Each chat has its own engine, so chats on different apps work at the same time. Each also keeps a small file in

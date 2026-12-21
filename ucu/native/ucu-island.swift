@@ -186,6 +186,7 @@ struct AuthPref: Codable {
     var account: String?        // optional email / profile name to pick automatically
     var updatedAt: Double
     var kind: String? = nil     // of a "saved_account", the browser's own: "passkey" | "password"
+    var chosen: Bool? = nil     // the user turned on that this is used without asking: see `STORED`
 
     func toDict() -> [String: Any] {
         var d: [String: Any] = ["method": method, "updated_at": updatedAt]
@@ -223,9 +224,19 @@ struct AccountProfile: Codable {
     }
 }
 
+// The version of what is kept of the user's answers. Before version 2 "Always" was on in a prompt until it was turned
+// off, one Allow of a sign-in set how that site signs in, and an agent could choose any name to be remembered by. So
+// what was kept then says little of what the user wanted. It isn't followed, and the user is asked once more.
+let STORED = 2
+
 struct VaultFile: Codable {
-    var version: Int = 1
+    var version: Int = STORED
     var entries: [VaultEntry] = []
+}
+
+struct ApprovalsFile: Codable {  // a plain list of names before version 2
+    var version: Int = STORED
+    var approved: [String] = []
 }
 
 // A vault that can't be read or saved says why, and that it was left as it is.
@@ -375,7 +386,13 @@ final class VaultStore {
 
     private static func open(_ cipher: Data, with key: SymmetricKey) throws -> [VaultEntry] {
         let plain = try AES.GCM.open(try AES.GCM.SealedBox(combined: cipher), using: key)
-        return try JSONDecoder().decode(VaultFile.self, from: plain).entries
+        let file = try JSONDecoder().decode(VaultFile.self, from: plain)
+        guard file.version < STORED else { return file.entries }
+        return file.entries.map { entry in
+            var entry = entry
+            entry.allowedDestinations = []
+            return entry
+        }
     }
 
     // What is in memory is replaced, and the file counted as read, only once the file has opened. A file that
@@ -416,7 +433,7 @@ final class VaultStore {
             throw vaultError(4, "\(VAULT_PATH) changed while it was being saved, so nothing was saved. Try again.")
         }
         let persisted = entries.values.filter { !$0.ephemeral }.sorted { $0.id < $1.id }
-        let file = VaultFile(version: 1, entries: persisted)
+        let file = VaultFile(entries: persisted)
         let plain = try JSONEncoder().encode(file)
         let key = try masterKey()
         let sealed = try AES.GCM.seal(plain, using: key)
@@ -617,13 +634,12 @@ final class VaultStore {
         guard !approvalsLoaded else { return }
         approvalsLoaded = true
         guard let data = try? Data(contentsOf: URL(fileURLWithPath: APPROVALS_PATH)),
-              let list = try? JSONDecoder().decode([String].self, from: data) else { return }
-        rememberedKeys.formUnion(list)
+              let file = try? JSONDecoder().decode(ApprovalsFile.self, from: data), file.version >= STORED else { return }
+        rememberedKeys.formUnion(file.approved)
     }
 
     private func persistApprovalsLocked() {
-        let sorted = Array(rememberedKeys).sorted()
-        guard let data = try? JSONEncoder().encode(sorted) else { return }
+        guard let data = try? JSONEncoder().encode(ApprovalsFile(approved: rememberedKeys.sorted())) else { return }
         let dir = (APPROVALS_PATH as NSString).deletingLastPathComponent
         try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
         let tmp = APPROVALS_PATH + ".tmp-\(ProcessInfo.processInfo.processIdentifier)"
@@ -654,7 +670,7 @@ final class VaultStore {
         authPrefsLoaded = true
         guard let data = try? Data(contentsOf: URL(fileURLWithPath: AUTH_PREFS_PATH)),
               let map = try? JSONDecoder().decode([String: AuthPref].self, from: data) else { return }
-        authPrefs = map
+        authPrefs = map.filter { $0.value.method != "oauth" || $0.value.chosen == true }
     }
 
     private func persistAuthPrefsLocked() {
@@ -694,7 +710,8 @@ final class VaultStore {
             provider: (provider?.isEmpty == false) ? provider?.lowercased() : nil,
             account: chosenAccount,
             updatedAt: Date().timeIntervalSince1970,
-            kind: (kind?.isEmpty == false) ? kind : nil
+            kind: (kind?.isEmpty == false) ? kind : nil,
+            chosen: true
         )
         persistAuthPrefsLocked()
         return true
