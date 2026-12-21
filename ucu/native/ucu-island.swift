@@ -21,7 +21,7 @@ import QuartzCore
 import Security
 
 // 2: a notice for a macOS dialog, in the banner's place. 3: asks which of several, and keeps a site's saved account
-let VERSION = "ucu-island 3"
+let VERSION = "ucu-island 4"
 let APP_SUPPORT = NSHomeDirectory() + "/Library/Application Support/ucu"
 let SOCKET_PATH = ProcessInfo.processInfo.environment["UCU_ISLAND_SOCKET"] ?? (APP_SUPPORT + "/island.sock")
 let LOCK_PATH = ProcessInfo.processInfo.environment["UCU_ISLAND_LOCK"] ?? (APP_SUPPORT + "/island.lock")

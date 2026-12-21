@@ -40,7 +40,7 @@ class FakeIslandProxy(WatchingProxy):
         self.next_request = {"decision": "filled", "username": "beto@login.test",
                              "secret": "typed-in-notch-pass-99", "remember": True}
         self.passkey_events = []
-        self.island_version = "fake-island 1"
+        self.island_version = "fake-island 4"
         self.next_choice = None  # what the user answers when asked which of several: None is a notch app that can't ask
         self.asking = False     # whether a prompt of some chat is waiting for the user
         self.answered = None    # an Event that holds this chat's `approve` open until it is set
@@ -864,6 +864,31 @@ class VaultAutofillAndSecretRelayTest(unittest.TestCase):
         kept = [request for request in proxy.island_requests if request["op"] == "vault_store"]
         self.assertEqual([(request["domains"], request["app"]) for request in kept],
                          [(["platform.openai.test"], None), ([], "SecretApp")])
+
+    def test_a_notch_app_from_before_an_update_is_given_no_secret_and_no_key_to_remember(self):
+        proxy = FakeIslandProxy(self)
+        proxy.seed_vault("openai", kind="api_key", secret="sk-test-12345678")
+        target = Path(proxy.home.name) / ".env"
+        paste = {"op": "paste", "id": "openai", "to": "env_file", "path": str(target), "key": "OPENAI_API_KEY"}
+        for version, call in (("fake-island 3", paste), ("fake-island", paste),  # the second doesn't say
+                              ("fake-island 3", {"op": "request", "kind": "api_key", "label": "Stripe"})):
+            proxy.island_version = version
+            reply = proxy.vault(**call)
+            self.assertTrue(reply["result"]["isError"], call)
+            self.assertIn("pkill -x ucu-island", proxy.text(reply))
+        self.assertFalse(target.exists())
+        proxy.call("ask_user", title="Send the report", remember_key="paste:openai:domain:evil.test", global_key="oauth:google")
+        asked = [request for request in proxy.island_requests if request["op"] == "approve"][-1]
+        self.assertEqual({"remember_key", "global_key"} & set(asked), set())
+        self.assertEqual([r for r in proxy.island_requests if r["op"].startswith("vault_re")], [])
+
+    def test_a_notch_app_that_cannot_say_whether_it_asks_gets_no_real_pointer_near_it(self):
+        proxy = FakeIslandProxy(self)
+        proxy.look("Canvas")
+        proxy.asking = None  # what the reply of one from before it could say comes down to
+        refused = proxy.call("act", app="Canvas", front=True, user_requested=True, steps=[{"do": "click", "xy": [5, 5]}])
+        self.assertIn("can't say that it isn't", proxy.text(refused))
+        self.assertEqual(proxy.batched(), [])
 
     def test_refuses_non_env_or_system_paths_before_prompting(self):
         proxy = FakeIslandProxy(self)

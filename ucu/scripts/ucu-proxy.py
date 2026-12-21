@@ -161,7 +161,10 @@ ACCOUNTS_NOTE = ("{} has these accounts saved for this site, and none was filled
 ACCOUNTS_MORE = " It may have more of them than it listed: the user name of any of those works as `account` too."
 ACCOUNT_DECLINED = ("The notch asked the user which of the accounts {} has saved for this site to sign in with, and "
                     "they chose none. Ask them how they want to sign in.")
-ISLAND_WITH_ACCOUNTS = 3  # the notch app's version from which it keeps a site's saved account
+ISLAND_THAT_ASKS = 4  # the notch app's version from which a secret goes nowhere new unasked, and Allow is for once
+OLD_ISLAND = ("The ucu-island that is running is from before it asked about every new place for a secret, so nothing was "
+              "done with the vault. An update replaces it, unless it holds a secret the user chose not to save. Tell the "
+              "user that `pkill -x ucu-island` quits it: the next call starts the new one.")
 CHOICE_ROWS = 6       # accounts the notch asks about at once: with more, the agent hears their names instead
 CHOICE_NOTE = "{} fills it at your touch. The agent never sees the password."
 ACCOUNT_MISTAKEN = ("Each time an account's row was pressed, {} filled nothing or asked for the touch for something "
@@ -284,8 +287,9 @@ SAFARI_PAINT = 0.45   # seconds Safari takes to paint a page that has been hidde
 ALERT_NOTE = ("[ucu: {} played an alert sound during your last actions, which usually means it rejected an input. "
               "Check the app before going on.]")
 DENIED = "{} is on the user's deny list, or the list can't be read. Don't switch tools; tell the user."
-NOTCH_ASKS = ("The notch is asking the user something, and a step with the real pointer lands on whatever is on top, "
-              "which the notch is. Wait for their answer. A step that needs no pointer, without `front`, still works.")
+NOTCH_ASKS = ("The notch is asking the user something, or can't say that it isn't, and a step with the real pointer lands "
+              "on whatever is on top, which the notch is. Wait for their answer. A step that needs no pointer, without "
+              "`front`, still works.")
 PROMPTS = ("approve", "choose", "vault_request", "vault_resolve", "vault_delete")  # what can open a prompt at the notch
 NOTCH_KEYS = ("{} is how the user answers a prompt at the notch (Control-Option-Return allows, Control-Option-Escape "
               "denies), so no step presses it.")
@@ -977,8 +981,23 @@ class IslandClient:
                 time.sleep(0.05)
         return False
 
+    def version(self):
+        """The number of the notch app that runs, which is started if none does: 0 when it says none, and None when
+        there is no notch app."""
+        reply = self.try_call({"op": "ping"}, 2.0, True)
+        said = str((reply or {}).get("version") or "").rsplit(" ", 1)[-1]
+        return None if reply is None else int(said) if said.isdigit() else 0
+
     def call(self, request, timeout=ISLAND_TIMEOUT, start=True):
-        if request.get("op") not in PROMPTS:
+        op = request.get("op")
+        version = self.version() if op in PROMPTS or op == "vault_store" else None
+        if version is not None and version < ISLAND_THAT_ASKS:
+            # One from before an update goes on until it is replaced, and it would release a secret to a file unasked
+            # and keep one Allow for good, under any name an agent picks.
+            if op.startswith("vault_") and op != "vault_delete":
+                raise ToolError(OLD_ISLAND)
+            request = {key: value for key, value in request.items() if key not in ("remember_key", "global_key")}
+        if op not in PROMPTS:
             return self.ask(request, timeout, start)
         with self.pointer:  # a step with the real pointer ends first, so that no prompt opens under it
             self.prompts += 1
@@ -990,15 +1009,17 @@ class IslandClient:
 
     def asking(self):
         """Whether a prompt, this chat's or another's, is waiting at the notch for the user's answer. A daemon that
-        isn't running has none, and one from before it could say is taken to have none."""
+        isn't running has none. One that doesn't say, as from before it could, is taken to have one."""
         if self.prompts:
             return True
         if not ISLAND_SOCKET.exists():
             return False
         try:
-            return bool(self._connect_and_send({"op": "asking"}, 2.0).get("asking"))
-        except (OSError, ValueError, RuntimeError, AttributeError):
+            return self._connect_and_send({"op": "asking"}, 2.0).get("asking") is not False
+        except (FileNotFoundError, ConnectionRefusedError):
             return False
+        except (OSError, ValueError, RuntimeError, AttributeError):
+            return True
 
     def ask(self, request, timeout, start):
         payload = {**self.identity(), **request, "who": self.who(), "color": self.color()}
@@ -4435,16 +4456,13 @@ class Server:
     def learn_account(self, host, chosen, outcome, only_if=None):
         """Have the notch app keep the account that just signed in as this site's: the next sign-in here takes it
         without asking which. Nothing is kept of a sign-in that filled nothing. `only_if` says what it may take the
-        place of: "unset" nothing, "same_method" another saved account, None whatever the site has. A notch app
-        from before it kept such accounts would write over the site's entry whatever is asked, so it isn't told."""
+        place of: "unset" nothing, "same_method" another saved account, None whatever the site has."""
         said = json.loads(outcome[0]["text"])
         if not (said.get("signed_in") or said.get("filled")):
             return
-        version = str((self.island.try_call({"op": "ping"}, 1.5) or {}).get("version") or "").rsplit(" ", 1)[-1]
-        if version.isdigit() and int(version) >= ISLAND_WITH_ACCOUNTS:
-            self.island.try_call({"op": "set_auth_pref", "domain": host, "method": "saved_account",
-                                  "account": chosen["user"], **({"only_if": only_if} if only_if else {}),
-                                  **({"kind": chosen["kind"]} if chosen.get("kind") else {})}, timeout=2.0)
+        self.island.try_call({"op": "set_auth_pref", "domain": host, "method": "saved_account",
+                              "account": chosen["user"], **({"only_if": only_if} if only_if else {}),
+                              **({"kind": chosen["kind"]} if chosen.get("kind") else {})}, timeout=2.0)
 
     def frame_state(self, workspace, arguments):
         """What stands where a page has a frame its script can't read: the page's address, and for the first such

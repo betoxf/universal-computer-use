@@ -240,6 +240,11 @@ class DaemonTest(unittest.TestCase):
         self.assertEqual(island.asked("choose")[-1]["options"], ["beto@company.test", "team@company.test"])
 
 
+    def test_is_of_the_version_the_server_trusts_with_secrets(self):
+        version = Island(self).start().send(op="ping")["version"]
+        self.assertGreaterEqual(int(version.rsplit(" ", 1)[-1]), load_proxy().ISLAND_THAT_ASKS)
+
+
 class FileDestinationTest(unittest.TestCase):
     """A file is a destination like any other: a secret goes there once the user has allowed it at the notch."""
 

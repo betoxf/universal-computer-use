@@ -24,7 +24,6 @@ class AccountChoiceTest(unittest.TestCase):
                  **saved):
         with mock.patch.dict(os.environ, {"UCU_FRAME_SETTLES": "1.5"}):
             proxy = FakeIslandProxy(self)
-        proxy.island_version = "fake-island 3"
         home = Path(proxy.home.name)
         if plan:
             (home / "touch").write_text(plan)
@@ -184,12 +183,14 @@ class AccountChoiceTest(unittest.TestCase):
         self.fill(proxy)
         self.assertEqual(self.kept(proxy), ("saved_account", "bob@a.test", None))
 
-    def test_a_notch_app_from_before_is_told_to_keep_nothing(self):
+    def test_a_notch_app_from_before_is_asked_for_no_login_and_told_to_keep_nothing(self):
         proxy = self.at_login([ANA])
-        proxy.island_version = "fake-island 2"
-        said, _reply = self.fill(proxy)
-        self.assertEqual(said["filled"], ["username", "password"])
-        self.assertEqual([request for request in proxy.island_requests if request["op"] == "set_auth_pref"], [])
+        proxy.island_version = "fake-island 3"
+        reply = proxy.vault(op="fill", browser="safari")
+        self.assertTrue(reply["result"]["isError"])
+        self.assertIn("from before it asked about every new place", proxy.text(reply))
+        asked = {request["op"] for request in proxy.island_requests}
+        self.assertEqual(asked & {"vault_resolve", "vault_request", "vault_store", "set_auth_pref"}, set())
 
     def test_in_a_frame_the_kind_chosen_is_the_row_pressed_and_kept(self):
         proxy = self.at_login([KEY, ANA_HERE, BOB_HERE], url=FRAMED, choice=1)
