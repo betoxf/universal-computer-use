@@ -758,8 +758,10 @@ every 10 minutes and in the background. It fast-forwards the clone and rebuilds 
 commits of its own alone, and undoes an update whose engine doesn't build. What it did is in
 `~/Library/Logs/ucu/update.log`.
 
-A `ucu-island` that is running keeps its old build until every chat that uses UCU has ended and it has been idle for
-five minutes. To run the new one at once, quit it with `pkill -x ucu-island`: the next call starts it again.
+Once it has built a new `ucu-island`, UCU quits the one that is running. The next call starts the new one, which asks
+again what was waiting for your answer. A `ucu-island` that holds a secret you chose not to save, or doesn't say what
+it holds, is left running, because the secret would go with it. It keeps its old build until every chat that uses UCU
+has ended and it has been idle for five minutes, or until you quit it with `pkill -x ucu-island`.
 
 Run `./ucu update` to update now. With `./ucu update --client codex`, UCU first checks that Codex uses this
 checkout. All clients that use the checkout share the update.

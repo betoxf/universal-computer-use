@@ -7,6 +7,7 @@ import fcntl
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -50,6 +51,20 @@ built.chmod(0o755)
 """
 
 
+# A ucu-island that is running: it answers every request with the same reply.
+FAKE_ISLAND = """
+import socket, sys
+listener = socket.socket(socket.AF_UNIX)
+listener.bind(sys.argv[1])
+listener.listen()
+while True:
+    link, _ = listener.accept()
+    with link:
+        if link.makefile().readline():
+            link.sendall((sys.argv[2] + "\\n").encode())
+"""
+
+
 class CliTest(unittest.TestCase):
     def setUp(self):
         home = tempfile.TemporaryDirectory()
@@ -90,6 +105,42 @@ class CliTest(unittest.TestCase):
 
     def stop_hooks(self):
         return self.read_json(".claude/settings.json")["hooks"]["Stop"]
+
+    def running_island(self, *secrets):
+        """Start a ucu-island for this HOME, by a name short enough for a socket's path."""
+        short = Path(tempfile.mkdtemp(prefix="ucu-c-", dir="/tmp"))
+        self.addCleanup(shutil.rmtree, short, True)
+        (short / "home").symlink_to(self.home)
+        self.env["HOME"] = str(short / "home")
+        address = short / "home/Library/Application Support/ucu/island.sock"
+        island = subprocess.Popen([sys.executable, "-c", FAKE_ISLAND, str(address),
+                                   json.dumps({"ok": True, "items": list(secrets)} if secrets != (None,) else
+                                              {"ok": False, "error": "the vault could not be read"})])
+        self.addCleanup(island.wait)
+        self.addCleanup(island.kill)
+        until = time.monotonic() + 10
+        while not address.exists() and time.monotonic() < until:
+            time.sleep(0.02)
+        return island
+
+    def test_a_new_notch_app_takes_the_place_of_the_one_that_is_running(self):
+        now = time.time()
+        island = self.running_island({"id": "openai", "ephemeral": False, "created_at": now},
+                                     {"id": "code", "ephemeral": True, "created_at": now - 7200})
+        code, output = self.ucu("install", "--python", sys.executable)
+        self.assertEqual(code, 0, output)
+        self.assertIn("quit the ucu-island that was running", output)
+        self.assertEqual(island.wait(5), -signal.SIGTERM)
+
+    def test_a_notch_app_that_holds_a_secret_nobody_saved_is_left_running(self):
+        for held in ({"id": "openai", "ephemeral": True, "created_at": time.time()}, None):  # or can't say what it holds
+            island = self.running_island(held)
+            code, output = self.ucu("install", "--python", sys.executable)
+            self.assertEqual(code, 0, output)
+            self.assertIn("it holds a secret you didn't save, or doesn't say", output)
+            self.assertIsNone(island.poll())
+            island.kill()
+            (self.home / "Library/Application Support/ucu/island.sock").unlink()
 
     def test_install_doctor_uninstall(self):
         self.opencode()

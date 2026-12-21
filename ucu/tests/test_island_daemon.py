@@ -7,7 +7,9 @@ tests never touch the vault of whoever runs them.
 import hashlib
 import json
 import os
+import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -18,6 +20,9 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "tests"))
+from test_windows import load_proxy  # noqa: E402
+
 SOURCE = ROOT / "native/ucu-island.swift"
 KEY, OTHER_KEY = "ab" * 32, "cd" * 32
 
@@ -179,6 +184,35 @@ class DaemonTest(unittest.TestCase):
         self.assertIs(island.send(op="asking")["asking"], True)
         prompt.join()
         self.assertIs(island.send(op="asking")["asking"], False)
+
+    def test_a_prompt_is_asked_again_by_the_daemon_that_takes_the_place_of_the_one_that_quit(self):
+        island = Island(self).start()
+        proxy = load_proxy()
+        helper = island.home / "ucu-island"
+        kept = " ".join(f"{name}={shlex.quote(value)}" for name, value in island.env.items())
+        helper.write_text(f'#!/bin/sh\nexec env {kept} "{island.binary}" "$@"\n')
+        helper.chmod(0o755)
+        proxy.ISLAND_SOCKET, proxy.ISLAND_HELPER = island.socket, helper
+        client = proxy.IslandClient(lambda: "test client", lambda: "#0A84FF")
+        replies = []
+        call = threading.Thread(target=lambda: replies.append(
+            client.call({"op": "approve", "title": "Send it", "timeout_seconds": 10}, timeout=15)))
+        call.start()
+        self.wait_until(lambda: len(island.asked()) == 1)
+        island.answer("allow")
+        island.process.terminate()  # as an update does once it has built a new one
+        call.join(15)
+        self.assertEqual([reply["decision"] for reply in replies], ["approved"])
+        self.assertEqual([prompt["title"] for prompt in island.asked()], ["Send it", "Send it"])
+        with socket.socket(socket.AF_UNIX) as link:
+            link.connect(str(island.socket))
+            os.kill(link.getsockopt(0, 2), signal.SIGTERM)  # the one the client started, by the socket's peer
+
+    def wait_until(self, check):
+        until = time.monotonic() + 10
+        while not check():
+            self.assertLess(time.monotonic(), until)
+            time.sleep(0.02)
 
     def test_a_question_of_which_account_waits_for_the_user_too(self):
         island = Island(self).start()
