@@ -583,6 +583,59 @@ class VaultFailsClosedTest(unittest.TestCase):
         island.vault.write_bytes(backup.read_bytes())  # the backup is a vault: put back, it opens
         self.assertEqual(island.listed(), ["openai", "stripe"])
 
+    def test_a_vault_that_is_out_of_reach_is_not_an_empty_one(self):
+        away = Island(self)
+        away.vault.symlink_to(away.home / "not-mounted" / "vault.enc")
+        away.start()
+        closed = Island(self)
+        folder = closed.home / "kept"
+        folder.mkdir()
+        closed.env["UCU_VAULT_PATH"] = str(folder / "vault.enc")
+        closed.start().store("github", "gh-password-1234", kind="login", domains=["github.com"])
+        folder.chmod(0)
+        self.addCleanup(folder.chmod, 0o700)
+        for island in (away, closed):
+            for reply in (island.send(op="vault_list"),
+                          island.send(op="vault_store", id="openai", secret="sk-proj-supersecret987654", toast=False),
+                          island.send(op="vault_request", kind="login", domain="a.test", timeout_seconds=1)):
+                self.assertFalse(reply["ok"], reply)
+                self.assertIn("could not be read", reply["error"])
+            self.assertEqual(island.asked("credential"), [])  # nobody types what couldn't be kept
+        self.assertTrue(away.vault.is_symlink())
+        folder.chmod(0o700)
+        self.assertEqual([entry["id"] for entry in closed.send(op="vault_list")["items"]], ["github"])
+
+    def test_what_could_not_be_saved_is_not_saved_later(self):
+        island = Island(self).start()
+        island.store("github", "gh-password-1234", kind="login", domains=["github.com"])
+        blocked = Path(f"{island.vault}.bak")
+        (blocked / "in-the-way").mkdir(parents=True)  # so the vault can't be kept as it was
+        self.assertFalse(island.send(op="vault_delete", id="github", confirm=False)["ok"])
+        self.assertEqual(island.resolve("github", target_domain="github.com")["decision"], "approved")
+        shutil.rmtree(blocked)
+        island.store("openai", "sk-proj-supersecret987654", kind="api_key")
+        saved = island.restart().send(op="vault_list")["items"]
+        self.assertEqual([entry["id"] for entry in saved], ["github", "openai"])
+
+    def test_a_vault_that_came_while_the_key_was_read_is_not_written_over(self):
+        island = Island(self, key=None).start()
+        island.store("github", "gh-password-1234", kind="login", domains=["github.com"])
+        theirs = island.vault.read_bytes()
+        island.stop()
+        island.vault.unlink()
+        (island.keychain / "mode").write_text("slow")
+        island.start()
+        replies = []
+        saving = threading.Thread(target=lambda: replies.append(
+            island.send(op="vault_store", id="openai", secret="sk-proj-supersecret987654", toast=False)))
+        saving.start()
+        time.sleep(0.3)
+        island.vault.write_bytes(theirs)
+        saving.join()
+        self.assertFalse(replies[0]["ok"], replies)
+        self.assertIn("changed while it was being saved", replies[0]["error"])
+        self.assertEqual(island.vault.read_bytes(), theirs)
+
     def test_a_use_is_not_recorded_over_a_vault_that_changed_meanwhile(self):
         island = Island(self).start()
         island.store("github", "gh-password-1234", kind="login", domains=["github.com"])

@@ -378,10 +378,29 @@ final class VaultStore {
         return status == 0
     }
 
-    private func diskStamp() -> String? {
+    // Tells one state of the vault file from another, and nil only where there is none. A folder that can't be
+    // searched, or a link whose file is away, hides a vault that may well exist.
+    private func diskStamp() throws -> String? {
         var st = stat()
-        guard stat(VAULT_PATH, &st) == 0 else { return nil }
-        return "\(st.st_ino)-\(st.st_size)-\(st.st_mtimespec.tv_sec)-\(st.st_mtimespec.tv_nsec)"
+        if stat(VAULT_PATH, &st) == 0 {
+            return "\(st.st_ino)-\(st.st_size)-\(st.st_mtimespec.tv_sec)-\(st.st_mtimespec.tv_nsec)"
+        }
+        let reason = errno
+        if reason == ENOENT, lstat(VAULT_PATH, &st) != 0 { return nil }
+        throw vaultError(6, "\(VAULT_PATH) could not be read (\(String(cString: strerror(reason)))). Nothing was changed.")
+    }
+
+    // Change what is in memory and save it. What couldn't be saved is taken back, or the next save would write it.
+    private func changeLocked(_ id: String, to entry: VaultEntry?) throws {
+        let before = entries[id]
+        entries[id] = entry
+        guard [before, entry].contains(where: { $0?.ephemeral == false }) else { return }
+        do {
+            try persistLocked()
+        } catch {
+            entries[id] = before
+            throw error
+        }
     }
 
     private static func open(_ cipher: Data, with key: SymmetricKey) throws -> [VaultEntry] {
@@ -398,7 +417,7 @@ final class VaultStore {
     // What is in memory is replaced, and the file counted as read, only once the file has opened. A file that
     // didn't open is tried again at the next call, which fails the same way, so nothing is ever saved over it.
     private func ensureLoadedLocked() throws {
-        let current = diskStamp()
+        let current = try diskStamp()
         if current == loadedStamp { return }
         var persisted: [VaultEntry] = []
         if current != nil {
@@ -428,10 +447,6 @@ final class VaultStore {
     }
 
     private func persistLocked() throws {
-        // Only the vault this process read is replaced: what is in memory is not what another file holds.
-        guard diskStamp() == loadedStamp else {
-            throw vaultError(4, "\(VAULT_PATH) changed while it was being saved, so nothing was saved. Try again.")
-        }
         let persisted = entries.values.filter { !$0.ephemeral }.sorted { $0.id < $1.id }
         let file = VaultFile(entries: persisted)
         let plain = try JSONEncoder().encode(file)
@@ -452,6 +467,12 @@ final class VaultStore {
             _ = unlink(tmp)
             throw vaultError(4, "The new vault file could not be written, so \(VAULT_PATH) was left as it is.")
         }
+        // Only the vault this process read is replaced: what is in memory is not what another file holds. It is looked
+        // at last, because reading the key and writing the new file take a while.
+        guard try diskStamp() == loadedStamp else {
+            _ = unlink(tmp)
+            throw vaultError(4, "\(VAULT_PATH) changed while it was being saved, so nothing was saved. Try again.")
+        }
         // A save that removes or replaces a secret keeps the vault as it was, beside it.
         let saving = Dictionary(uniqueKeysWithValues: persisted.map { ($0.id, $0.secret) })
         if savedSecrets.contains(where: { saving[$0.key] != $0.value }) {
@@ -469,7 +490,7 @@ final class VaultStore {
         }
         _ = chmod(VAULT_PATH, 0o600)
         savedSecrets = saving
-        loadedStamp = diskStamp()
+        loadedStamp = try? diskStamp()
     }
 
     func hasSecrets() throws -> Bool {
@@ -547,10 +568,7 @@ final class VaultStore {
             lastUsedAt: same?.lastUsedAt,
             ephemeral: ephemeral
         )
-        entries[id] = entry
-        if !ephemeral {
-            try persistLocked()
-        }
+        try changeLocked(id, to: entry)
         return entry
     }
 
@@ -592,21 +610,14 @@ final class VaultStore {
             entry.allowedDestinations.append(addDestination)
             entry.allowedDestinations.sort()
         }
-        entries[id] = entry
-        if !entry.ephemeral {
-            try? persistLocked()
-        }
+        try? changeLocked(id, to: entry)
     }
 
     func delete(id: String) throws -> Bool {
         lock.lock(); defer { lock.unlock() }
         try ensureLoadedLocked()
-        guard let removed = entries.removeValue(forKey: id) ?? entries.removeValue(forKey: slugify(id)) else {
-            return false
-        }
-        if !removed.ephemeral {
-            try persistLocked()
-        }
+        guard let found = [id, slugify(id)].first(where: { entries[$0] != nil }) else { return false }
+        try changeLocked(found, to: nil)
         return true
     }
 
