@@ -676,8 +676,9 @@ def own_app(name):
 
 
 def answers_notch(keys):
-    """Whether a shortcut is one the notch takes as the user's answer to a prompt, whichever app it is pressed in."""
-    *held, key = [part.strip().casefold() for part in str(keys or "").split("+")]
+    """Whether a shortcut is one the notch takes as the user's answer to a prompt, whichever app it is pressed in. The
+    engine leaves out every space in a shortcut, so `ctrl+alt+re turn` is Control-Option-Return to it."""
+    *held, key = "".join(str(keys or "").split()).casefold().split("+")
     names = {"ctrl": "control", "alt": "option", "opt": "option"}
     return {names.get(name, name) for name in held} == {"control", "option"} and key in ("return", "enter", "escape", "esc")
 

@@ -50,7 +50,7 @@ class PolicyTest(unittest.TestCase):
         server = self.server(deny=[])
         server.window_helper()
         for keys in ("ctrl+alt+Return", "Control+Option+Enter", "option+ctrl+escape", "alt+control+Esc",
-                     "ctrl + opt + return"):
+                     "ctrl + opt + return", "ctrl+alt+re turn", "c trl+alt+esc ape"):
             reply = server.act({"do": "click", "on": 1}, {"do": "press", "keys": keys})
             self.assertTrue(reply["result"]["isError"], keys)
             self.assertIn("how the user answers a prompt at the notch", server.text(reply))
