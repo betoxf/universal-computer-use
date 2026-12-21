@@ -32,6 +32,16 @@ class PolicyTest(unittest.TestCase):
         server = self.server(deny=["\u200eWhatsApp"])
         self.assertTrue(server.look(app="whatsapp")["result"]["isError"])
 
+    def test_refuses_a_name_with_nothing_visible_in_it(self):
+        server = self.server(deny=[])
+        server.window_helper()
+        for name in ("\u200e", " ", "\u200b\n"):
+            for reply in (server.look(app=name), server.call("list_windows", app=name),
+                          server.call("focus_window", app=name, title="x"), server.call("move_to_desktop", app=name)):
+                self.assertTrue(reply["result"]["isError"], (name, server.text(reply)))
+                self.assertIn("Name an app.", server.text(reply))
+        self.assertEqual(server.engine_calls(), [])
+
     def test_never_reads_or_touches_its_own_notch_app_whatever_the_policy_says(self):
         server = self.server(deny=[])
         server.window_helper()

@@ -3530,6 +3530,8 @@ class Server:
         return notes
 
     def run_tool(self, name, arguments):
+        if arguments.get("app") and not app_key(arguments["app"]):  # the helper would take it for some app or other
+            raise ToolError("Name an app.")
         if own_app(arguments.get("app")):
             raise ToolError(OWN_APP.format(arguments["app"]))
         activate = name == "focus_window" and arguments.get("activate") is True
