@@ -666,11 +666,15 @@ While an agent works through UCU's tools, the vault holds to these:
   removes it from what `look` and the browser tools return, wherever it appears as it is.
 - A saved login is typed unasked only on the site, or in the app, it was saved for, and never on another site. One
   that was saved for neither is asked about every time.
-- A secret that isn't a login goes unasked to the site or app it is bound to, such as the site a key was captured
-  on. Every other destination is asked about at the notch, a `.env` file included. That prompt is made from the vault
+- A secret that isn't a login goes unasked to the one site or app it is bound to: where a key was captured, or the
+  place named on the form you typed it into. An agent can't add another. Every other destination is asked about at the
+  notch, a `.env` file included. That prompt is made from the vault
   itself: its second line begins with the secret's name and ends with where it goes. Where the two don't fit, a
   long name is cut at its end and a long path at its start, so that the folder and file name stay. A destination is
-  remembered for one secret, and only when you answer **Always**.
+  remembered for one secret, and only when you answer **Always**. It goes with that secret: another one saved under
+  the same id is asked about anew.
+- A key an agent captures, or a code for one use, never takes the place of a secret you saved. It gets an id of its
+  own, which the tool returns.
 - The title of an `ask_user` prompt is the agent's wording, and a key the agent passes with it is kept apart from
   what the vault and sign-in remember, so such a prompt never stands for one of those. Among approval prompts,
   **Always** for a sign-in is offered only by one whose own title asks for it, such as `"Continue with Google"`. The
@@ -696,10 +700,10 @@ It doesn't protect a secret from an agent that sets out to get it:
   at a site or app it is bound to, and a secret at a destination you answered **Always** for. It can save or replace
   a secret and set a site's way to sign in as well, which nothing asks you about.
 
-`approvals.json` holds what you answered **Always** for and `auth-prefs.json` holds each site's way to sign in. Both
-are beside the vault. To make UCU forget them, quit the daemon with `pkill -x ucu-island` and delete the files: the
-next call starts the daemon again. A destination remembered inside a secret shows as `allowed_destinations` in
-`./ucu vault list`, and goes when you remove the secret and add it again.
+`approvals.json` holds the prompts of agents and the sign-ins you answered **Always** for, and `auth-prefs.json` holds
+each site's way to sign in. Both are beside the vault. To make UCU forget them, quit the daemon with
+`pkill -x ucu-island` and delete the files: the next call starts the daemon again. A destination remembered for a
+secret is inside it, shows as `allowed_destinations` in `./ucu vault list`, and goes when you remove the secret.
 
 ### Several agents
 

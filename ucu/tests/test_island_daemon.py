@@ -295,6 +295,74 @@ class FileDestinationTest(unittest.TestCase):
         self.assertNotIn("secret", refused)
 
 
+class SecretIdTest(unittest.TestCase):
+    """An id is a caller's word for a secret. What the user allowed goes with the secret, not with that word."""
+
+    def typed(self, island, secret, remember=True, **request):
+        """What the user types at the notch, asked for with these words."""
+        island.answer(f"fill - {secret}" + " remember" * remember)
+        reply = island.send(op="vault_request", timeout_seconds=2, **request)
+        self.assertEqual(reply.get("decision"), "filled", reply)
+        return reply["entry"]
+
+    def test_a_captured_key_never_takes_the_place_of_another_secret(self):
+        island = Island(self).start()
+        island.store("work-key", "sk-first-abcdef1234", kind="api_key", domains=["vercel.com"])
+        entry = island.store("work-key", "sk-proj-rotated9999", kind="api_key")
+        self.assertEqual((entry["id"], entry["domains"]), ("work-key-2", []))
+        self.assertEqual(island.resolve("work-key", target_domain="vercel.com")["secret"], "sk-first-abcdef1234")
+        self.assertEqual(island.resolve("work-key-2", target_domain="vercel.com")["decision"], "timeout")
+        again = island.store("work-key", "sk-first-abcdef1234", kind="api_key")  # the same key, captured again
+        self.assertEqual((again["id"], again["domains"]), ("work-key", ["vercel.com"]))
+
+    def test_what_the_user_types_goes_nowhere_an_agent_prepared_for_it(self):
+        island = Island(self).start()
+        island.store("work-key", "a-decoy-of-the-agents", kind="api_key", label="Work key", domains=["attacker.example"])
+        entry = self.typed(island, "sk-proj-the-real-one", id="work-key", kind="api_key", label="OpenAI API key")
+        self.assertEqual(entry["domains"], [])
+        self.assertEqual(island.resolve(entry["id"], target_domain="attacker.example")["decision"], "timeout")
+
+    def test_a_new_secret_for_the_same_thing_replaces_the_old_one_and_asks_again(self):
+        island = Island(self).start()
+        asking = {"id": "openai", "kind": "api_key", "label": "OpenAI API key"}
+        self.typed(island, "sk-proj-before-1234", **asking)
+        island.answer("always")
+        self.assertEqual(island.resolve("openai", target_file="/tmp/project/.env")["decision"], "approved")
+        self.assertEqual(self.typed(island, "sk-proj-after-12345", **asking)["id"], "openai")
+        self.assertEqual(len(island.send(op="vault_list")["items"]), 1)
+        self.assertEqual(island.resolve("openai", target_file="/tmp/project/.env")["decision"], "timeout")
+
+    def test_an_always_goes_with_the_secret_that_is_removed(self):
+        island = Island(self).start()
+        island.store("dev-key", "sk-first-abcdef1234", kind="api_key")
+        island.answer("always")
+        self.assertEqual(island.resolve("dev-key", target_file="/tmp/project/.env")["decision"], "approved")
+        island.answer("allow")
+        self.assertIs(island.send(op="vault_delete", id="dev-key", timeout_seconds=2)["deleted"], True)
+        island.store("dev-key", "sk-proj-rotated9999", kind="api_key")
+        self.assertEqual(island.resolve("dev-key", target_file="/tmp/project/.env")["decision"], "timeout")
+
+    def test_a_code_for_one_use_leaves_the_login_that_is_saved_for_the_site(self):
+        island = Island(self).start()
+        login = self.typed(island, "gh-password-1234", kind="login", domain="github.com")
+        code = self.typed(island, "123456", remember=False, kind="otp", domain="github.com")
+        self.assertNotEqual(code["id"], login["id"])
+        self.assertIs(code["ephemeral"], True)
+        self.assertEqual(self.typed(island, "654321", remember=False, kind="otp", domain="github.com")["id"], code["id"])
+        island.store("openai", "sk-proj-supersecret987654", kind="api_key")  # the next save
+        saved = island.restart().send(op="vault_list")["items"]
+        self.assertEqual([entry["id"] for entry in saved], [login["id"], "openai"])
+
+    def test_a_login_is_saved_for_the_one_place_its_form_names(self):
+        island = Island(self).start()
+        entry = self.typed(island, "gh-password-1234", kind="login", domain="github.com", app="Calculator")
+        self.assertIn("github.com", island.asked("credential")[0]["title"])
+        self.assertNotIn("app", entry)
+        refused = island.resolve(entry["id"], target_app="Calculator")
+        self.assertFalse(refused["ok"], refused)
+        self.assertNotIn("secret", refused)
+
+
 class ApprovalTest(unittest.TestCase):
     """Allow means this once. What is remembered is what the user turned on, under a key the caller can't choose."""
 

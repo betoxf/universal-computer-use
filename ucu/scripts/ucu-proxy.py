@@ -503,7 +503,6 @@ WINDOW_TOOLS.extend([
          "op": {"enum": ["list", "fill", "request", "capture", "paste", "delete"]},
          "id": {"type": "string"}, "kind": {"enum": ["login", "api_key", "secret", "otp"]},
          "label": {"type": "string"}, "domain": {"type": "string"},
-         "domains": {"type": "array", "items": {"type": "string"}},
          "browser": {"enum": ["safari", "chrome"]}, "from": {"enum": ["safari", "chrome", "app"]},
          "to": {"enum": ["safari", "chrome", "app", "env_file"]},
          "app": {"type": "string"}, "window": {"type": "string"},
@@ -4739,6 +4738,7 @@ class Server:
             "username": username or None,
             "secret": password,
             "remember": True,
+            "replace": True,  # the login saved for this site before, whose password the user has changed since
             "auto_approve": True,
             "toast": True,
         }, timeout=15)
@@ -4813,16 +4813,14 @@ class Server:
 
         if not secret_val:
             raise ToolError("Captured secret was empty.")
-        domains = list(arguments.get("domains") or [])
-        if host and host not in domains:
-            domains.append(host)
         stored = self.island.call({
             "op": "vault_store",
             "id": arguments.get("id"),
             "kind": kind,
             "label": label,
-            "domains": domains,
-            "app": arguments.get("app"),
+            # It goes unasked only to where it was read, never to a place the agent names with it.
+            "domains": [host] if host else [],
+            "app": None if source in self.browsers else source_kind,
             "secret": secret_val,
             "remember": remember,
             "auto_approve": True,

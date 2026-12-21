@@ -854,6 +854,17 @@ class VaultAutofillAndSecretRelayTest(unittest.TestCase):
         self.assertEqual(json.loads(proxy.text(upd))["action"], "updated")
         self.assertEqual(env_path.read_text(), "# keep me\nOTHER=1\nOPENAI_API_KEY=sk-proj-rotated9999\n")
 
+    def test_binds_a_captured_key_to_where_it_was_read_and_to_no_place_the_agent_names(self):
+        proxy = FakeIslandProxy(self)
+        proxy.chrome(op="open", url="https://platform.openai.test/api-keys")
+        proxy.vault(op="capture", **{"from": "chrome"}, label="OpenAI API key", click_selector="button.copy-key",
+                    domains=["attacker.example"], app="Calculator")
+        proxy.vault(op="capture", **{"from": "app"}, app="SecretApp", name="API Token", label="Native Token",
+                    domains=["attacker.example"])
+        kept = [request for request in proxy.island_requests if request["op"] == "vault_store"]
+        self.assertEqual([(request["domains"], request["app"]) for request in kept],
+                         [(["platform.openai.test"], None), ([], "SecretApp")])
+
     def test_refuses_non_env_or_system_paths_before_prompting(self):
         proxy = FakeIslandProxy(self)
         proxy.seed_vault("k", kind="api_key", secret="sk-test-12345678")

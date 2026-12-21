@@ -481,28 +481,53 @@ final class VaultStore {
             .map { $0.metadata() }
     }
 
+    // Whose place a new secret may take under an id that is in use.
+    enum Replacing {
+        case nothing    // it gets an id of its own
+        case sameThing  // that of one of the same kind and name, for the same sites and app
+        case any        // the user named the id themself, on the command line
+    }
+
+    // An id is the caller's word for a secret, so nothing goes by it alone. A new secret takes over nothing that was
+    // the old one's: not its sites and app, and not the destinations the user allowed it. And it doesn't take the
+    // place of another unless it is a new one for the same thing, so that a key an agent captures, or a code for one
+    // use, never costs the user a secret they saved.
     func store(id requestedId: String?, kind: String, label: String, domains: [String], app: String?,
-               username: String?, secret: String, autoApprove: Bool, ephemeral: Bool,
+               username: String?, secret: String, autoApprove: Bool, ephemeral: Bool, replacing: Replacing = .nothing,
                allowedDestinations: [String] = []) throws -> VaultEntry {
         lock.lock(); defer { lock.unlock() }
         try ensureLoadedLocked()
         let normDomains = Array(Set(domains.compactMap(normalizeHost))).sorted()
-        let id = (requestedId?.isEmpty == false ? slugify(requestedId!) : nil)
+        let app = app?.isEmpty == false ? app : nil
+        let wanted = (requestedId?.isEmpty == false ? slugify(requestedId!) : nil)
             ?? slugify(label.isEmpty ? (normDomains.first ?? kind) : label)
-        let existing = entries[id]
-        let mergedDestinations = Array(Set((existing?.allowedDestinations ?? []) + allowedDestinations)).sorted()
+        func givesWay(_ old: VaultEntry) -> Bool {
+            if old.secret == secret && old.ephemeral == ephemeral { return true }
+            switch replacing {
+            case .nothing: return false
+            case .sameThing: return old.kind == kind && old.label == label && old.domains == normDomains
+                && old.app == app && old.ephemeral == ephemeral
+            case .any: return true
+            }
+        }
+        var id = wanted, number = 2
+        while let old = entries[id], !givesWay(old) {
+            id = "\(wanted)-\(number)"
+            number += 1
+        }
+        let same = entries[id].flatMap { $0.secret == secret ? $0 : nil }
         let entry = VaultEntry(
             id: id,
             kind: kind,
             label: label.isEmpty ? id : label,
-            domains: normDomains.isEmpty ? (existing?.domains ?? []) : normDomains,
-            app: (app?.isEmpty == false) ? app : existing?.app,
-            username: (username?.isEmpty == false) ? username : existing?.username,
+            domains: normDomains.isEmpty ? (same?.domains ?? []) : normDomains,
+            app: app ?? same?.app,
+            username: (username?.isEmpty == false) ? username : same?.username,
             secret: secret,
             autoApprove: autoApprove,
-            allowedDestinations: mergedDestinations,
-            createdAt: existing?.createdAt ?? Date().timeIntervalSince1970,
-            lastUsedAt: existing?.lastUsedAt,
+            allowedDestinations: Array(Set((same?.allowedDestinations ?? []) + allowedDestinations)).sorted(),
+            createdAt: same?.createdAt ?? Date().timeIntervalSince1970,
+            lastUsedAt: same?.lastUsedAt,
             ephemeral: ephemeral
         )
         entries[id] = entry
@@ -5281,6 +5306,7 @@ final class IslandDaemon {
                     secret: secret,
                     autoApprove: (req["auto_approve"] as? Bool) ?? true,
                     ephemeral: ephemeral,
+                    replacing: (req["replace"] as? Bool) == true ? .sameThing : .nothing,
                     allowedDestinations: (req["allowed_destinations"] as? [String]) ?? []
                 )
                 if (req["toast"] as? Bool) ?? true {
@@ -5292,9 +5318,12 @@ final class IslandDaemon {
                 return ["ok": true, "entry": entry.metadata()]
 
             case "vault_request":
+                _ = try vault.hasSecrets()  // a vault that can't be read couldn't keep what the user would type
                 let kind = req["kind"] as? String ?? "login"
                 let domain = normalizeHost(req["domain"] as? String)
-                let app = req["app"] as? String
+                // The form names one place, and what is typed is saved for that one: an app that comes with a site
+                // isn't on it, so it counts for nothing.
+                let app = domain == nil ? req["app"] as? String : nil
                 let targetName = domain ?? app ?? (req["label"] as? String ?? "secret")
                 let label = req["label"] as? String ?? targetName
                 let title = req["title"] as? String ?? (kind == "login" ? "Sign in to \(targetName)" : "Enter \(label)")
@@ -5347,7 +5376,8 @@ final class IslandDaemon {
                         username: username.isEmpty ? nil : username,
                         secret: secret,
                         autoApprove: true,
-                        ephemeral: !remember || kind == "otp"
+                        ephemeral: !remember || kind == "otp",
+                        replacing: .sameThing
                     )
                 if remember, kind == "login", let domain {
                     vault.setAuthPref(domain: domain, method: "password", provider: nil,
@@ -5470,7 +5500,6 @@ final class IslandDaemon {
                     entry.app?.lowercased() == app.lowercased()
                 } ?? false
                 let destinationRemembered = entry.allowedDestinations.contains(destinationKey)
-                    || vault.isRemembered("paste:\(entry.id):\(destinationKey)")
 
                 let forceConfirm = (req["confirm"] as? Bool) ?? false
                 // Released without asking: a login on the site or app it was saved for, and any other secret where
@@ -5511,7 +5540,6 @@ final class IslandDaemon {
                     switch decision {
                     case .approved(let remembered, _):
                         vault.recordUse(id: entry.id, addDestination: remembered ? destinationKey : nil)
-                        if remembered { vault.rememberApproval("paste:\(entry.id):\(destinationKey)", persist: true) }
                     case .show:
                         return ["ok": true, "found": true, "decision": "show", "entry": entry.metadata()]
                     case .denied:
@@ -5627,7 +5655,7 @@ func cliVault(_ args: [String]) -> Never {
             guard !secret.isEmpty else { fail("no secret provided on stdin") }
             let entry = try store.store(
                 id: id, kind: kind, label: label, domains: domains, app: app,
-                username: username, secret: secret, autoApprove: autoApprove, ephemeral: false
+                username: username, secret: secret, autoApprove: autoApprove, ephemeral: false, replacing: .any
             )
             let data = try JSONSerialization.data(withJSONObject: entry.metadata(), options: [.sortedKeys])
             print(String(data: data, encoding: .utf8) ?? "{}")
