@@ -7,6 +7,7 @@ import fcntl
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -50,6 +51,23 @@ built.chmod(0o755)
 """
 
 
+# A ucu-island that is running. It has replies for each `op` and gives them in turn, the last one from then on.
+FAKE_ISLAND = """
+import json, socket, sys
+replies = json.loads(sys.argv[2])
+listener = socket.socket(socket.AF_UNIX)
+listener.bind(sys.argv[1])
+listener.listen()
+while True:
+    link, _ = listener.accept()
+    with link:
+        line = link.makefile().readline()
+        if line:
+            left = replies[json.loads(line)["op"]]
+            link.sendall((json.dumps(left.pop(0) if len(left) > 1 else left[0]) + "\\n").encode())
+"""
+
+
 class CliTest(unittest.TestCase):
     def setUp(self):
         home = tempfile.TemporaryDirectory()
@@ -90,6 +108,60 @@ class CliTest(unittest.TestCase):
 
     def stop_hooks(self):
         return self.read_json(".claude/settings.json")["hooks"]["Stop"]
+
+    def running_island(self, held=(), asking=(False,)):
+        """Start a ucu-island for this HOME, by a name short enough for a socket's path. `held` are its secrets, or
+        None when it can't say, and `asking` what it says in turn of a prompt: None is one from before it could."""
+        short = Path(tempfile.mkdtemp(prefix="ucu-c-", dir="/tmp"))
+        self.addCleanup(shutil.rmtree, short, True)
+        (short / "home").symlink_to(self.home)
+        self.env["HOME"] = str(short / "home")
+        address = short / "home/Library/Application Support/ucu/island.sock"
+        failed = {"ok": False, "error": "unknown op, or a vault that can't be read"}
+        island = subprocess.Popen([sys.executable, "-c", FAKE_ISLAND, str(address), json.dumps({
+            "vault_list": [failed if held is None else {"ok": True, "items": list(held)}],
+            "asking": [failed if said is None else {"ok": True, "asking": said} for said in asking]})])
+        self.addCleanup(island.wait)
+        self.addCleanup(island.kill)
+        until = time.monotonic() + 10
+        while not address.exists() and time.monotonic() < until:
+            time.sleep(0.02)
+        return island
+
+    def test_a_new_notch_app_takes_the_place_of_the_one_that_is_running(self):
+        now = time.time()
+        held = ({"id": "openai", "ephemeral": False, "created_at": now},
+                {"id": "code", "ephemeral": True, "created_at": now - 7200})
+        # One that asks nothing, one that is done with the user after a second, and one from before it could say.
+        for asking, wait in ((False,), "60"), ((True, False), "60"), ((None,), "0"):
+            self.env["UCU_QUIT_WAIT"] = wait
+            island = self.running_island(held, asking)
+            code, output = self.ucu("install", "--python", sys.executable)
+            self.assertEqual(code, 0, output)
+            self.assertIn("quit the ucu-island that was running", output)
+            self.assertEqual(island.wait(5), -signal.SIGTERM)
+            (self.home / "Library/Application Support/ucu/island.sock").unlink()
+
+    def test_a_notch_app_that_is_asking_the_user_is_left_running(self):
+        self.env["UCU_QUIT_WAIT"] = "1"
+        island = self.running_island(asking=(True,))  # what they type there would go on into the app behind it
+        code, output = self.ucu("install", "--python", sys.executable)
+        self.assertEqual(code, 0, output)
+        self.assertIn("keeps its old build, because it is asking you something", output)
+        self.assertIsNone(island.poll())
+
+    def test_a_notch_app_that_holds_a_secret_nobody_saved_is_left_running(self):
+        now = time.time()
+        for held in ([{"id": "openai", "ephemeral": True, "created_at": now}],
+                     [{"id": "vpn", "ephemeral": True, "created_at": now - 7200, "last_used_at": now}],
+                     None):  # or can't say what it holds
+            island = self.running_island(held)
+            code, output = self.ucu("install", "--python", sys.executable)
+            self.assertEqual(code, 0, output)
+            self.assertIn("it holds a secret you didn't save, or can't say", output)
+            self.assertIsNone(island.poll())
+            island.kill()
+            (self.home / "Library/Application Support/ucu/island.sock").unlink()
 
     def test_install_doctor_uninstall(self):
         self.opencode()

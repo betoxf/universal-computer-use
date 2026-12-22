@@ -32,6 +32,43 @@ class PolicyTest(unittest.TestCase):
         server = self.server(deny=["\u200eWhatsApp"])
         self.assertTrue(server.look(app="whatsapp")["result"]["isError"])
 
+    def test_refuses_a_name_with_nothing_visible_in_it(self):
+        server = self.server(deny=[])
+        server.window_helper()
+        for name in ("\u200e", " ", "\u200b\n", "\u0890", "\u0378"):  # the last is in no Unicode so far
+            for reply in (server.look(app=name), server.call("list_windows", app=name),
+                          server.call("focus_window", app=name, title="x"), server.call("move_to_desktop", app=name)):
+                self.assertTrue(reply["result"]["isError"], (name, server.text(reply)))
+                self.assertIn("Name an app.", server.text(reply))
+        self.assertEqual(server.engine_calls(), [])
+
+    def test_never_reads_or_touches_its_own_notch_app_whatever_the_policy_says(self):
+        server = self.server(deny=[])
+        server.window_helper()
+        for name in ("ucu-island", "UCU-Island", "\u200eucu-island", "/Users/me/.local/bin/ucu-island",
+                     "ucu-\u0890island", "ucu-\u0378island"):  # marks from after Python 3.9, and in no Unicode so far
+            for reply in (server.look(app=name), server.act({"do": "click", "on": 1}, app=name),
+                          server.call("focus_window", app=name, title="Allow", activate=True),
+                          server.call("list_windows", app=name), server.call("move_to_desktop", app=name),
+                          server.call("vault", op="capture", **{"from": "app"}, app=name, label="x")):
+                self.assertTrue(reply["result"]["isError"], (name, server.text(reply)))
+                self.assertIn("ucu's own notch app", server.text(reply))
+        self.assertEqual(server.engine_calls(), [])
+        self.assertEqual(server.approvals(), [])  # it was never a question for the deny list
+        self.assertFalse(server.look(app="Island")["result"]["isError"])  # another app's name is its own
+
+    def test_never_presses_the_keys_that_answer_a_prompt_at_the_notch(self):
+        server = self.server(deny=[])
+        server.window_helper()
+        for keys in ("ctrl+alt+Return", "Control+Option+Enter", "option+ctrl+escape", "alt+control+Esc",
+                     "ctrl + opt + return", "ctrl+alt+re turn", "c trl+alt+esc ape"):
+            reply = server.act({"do": "click", "on": 1}, {"do": "press", "keys": keys})
+            self.assertTrue(reply["result"]["isError"], keys)
+            self.assertIn("how the user answers a prompt at the notch", server.text(reply))
+        self.assertEqual(server.engine_calls("batch"), [])  # nor the step before it
+        for keys in ("ctrl+alt+shift+Return", "ctrl+Return", "Return"):  # other keys are the app's
+            self.assertFalse(server.act({"do": "press", "keys": keys})["result"]["isError"], keys)
+
     def test_refuses_every_app_when_the_policy_cannot_be_read(self):
         server = Proxy(self, policy=False)
         server.initialize()

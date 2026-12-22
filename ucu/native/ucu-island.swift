@@ -21,7 +21,7 @@ import QuartzCore
 import Security
 
 // 2: a notice for a macOS dialog, in the banner's place. 3: asks which of several, and keeps a site's saved account
-let VERSION = "ucu-island 3"
+let VERSION = "ucu-island 4"
 let APP_SUPPORT = NSHomeDirectory() + "/Library/Application Support/ucu"
 let SOCKET_PATH = ProcessInfo.processInfo.environment["UCU_ISLAND_SOCKET"] ?? (APP_SUPPORT + "/island.sock")
 let LOCK_PATH = ProcessInfo.processInfo.environment["UCU_ISLAND_LOCK"] ?? (APP_SUPPORT + "/island.lock")
@@ -34,6 +34,42 @@ let KEYCHAIN_ACCOUNT = "default"
 let SESSIONS_DIR = APP_SUPPORT + "/sessions"
 let IDLE_EXIT_SECONDS: TimeInterval = 300
 let PERMISSIONS_STAY_SECONDS: TimeInterval = 12
+
+#if UCU_TESTING
+// Built only for the unit tests (`swiftc -D UCU_TESTING`): the daemon then draws nothing and never becomes an app, and
+// takes what a user would answer at the notch from a file. `ucu install` doesn't set the flag, so the installed
+// binary has none of this.
+enum TestSeam {
+    static let answersPath = ProcessInfo.processInfo.environment["UCU_ISLAND_TEST_ANSWERS"]
+    static let promptsPath = ProcessInfo.processInfo.environment["UCU_ISLAND_TEST_PROMPTS"]
+
+    // The next answer, one per line: allow, always, deny, show, `fill <username> <secret> [remember]`, or
+    // `pick <row>`. With none left the prompt waits, as it does for a user who is away.
+    static func nextAnswer() -> String? {
+        guard let answersPath, let text = try? String(contentsOfFile: answersPath, encoding: .utf8) else { return nil }
+        var lines = text.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
+        guard !lines.isEmpty else { return nil }
+        let answer = lines.removeFirst()
+        try? lines.joined(separator: "\n").write(toFile: answersPath, atomically: true, encoding: .utf8)
+        return answer
+    }
+
+    // What the notch would have shown, one JSON object per line.
+    static func record(_ prompt: [String: Any]) {
+        guard let promptsPath, var data = try? JSONSerialization.data(withJSONObject: prompt, options: [.sortedKeys]) else {
+            return
+        }
+        data.append(10)
+        if let handle = FileHandle(forWritingAtPath: promptsPath) {
+            handle.seekToEndOfFile()
+            handle.write(data)
+            handle.closeFile()
+        } else {
+            FileManager.default.createFile(atPath: promptsPath, contents: data)
+        }
+    }
+}
+#endif
 
 func fail(_ message: String, _ code: Int32 = 1) -> Never {
     FileHandle.standardError.write((message + "\n").data(using: .utf8)!)
@@ -93,6 +129,16 @@ func slugify(_ text: String) -> String {
     return trimmed.isEmpty ? "secret-\(Int(Date().timeIntervalSince1970))" : String(trimmed.prefix(48))
 }
 
+// The provider a prompt asks to sign in with, when its title is a sign-in and nothing else, such as `Click "Continue
+// with Google"`. Such a prompt shows the provider's logo, and "Always" in it is for that sign-in.
+func oauthProvider(inTitle title: String) -> String? {
+    let pattern = #"^\W*(?:click\W+)?(?:continue|sign\s*in|log\s*in)\s+with\s+(google|apple|github|microsoft)\W*$"#
+    guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
+          let match = regex.firstMatch(in: title, range: NSRange(title.startIndex..., in: title)),
+          let found = Range(match.range(at: 1), in: title) else { return nil }
+    return title[found].lowercased()
+}
+
 func maskedPreview(_ secret: String, kind: String) -> String {
     if kind == "login" || secret.count <= 8 {
         return "••••••••"
@@ -141,6 +187,7 @@ struct AuthPref: Codable {
     var account: String?        // optional email / profile name to pick automatically
     var updatedAt: Double
     var kind: String? = nil     // of a "saved_account", the browser's own: "passkey" | "password"
+    var chosen: Bool? = nil     // the user turned on that this is used without asking: see `STORED`
 
     func toDict() -> [String: Any] {
         var d: [String: Any] = ["method": method, "updated_at": updatedAt]
@@ -178,45 +225,100 @@ struct AccountProfile: Codable {
     }
 }
 
+// The version of what is kept of the user's answers. Before version 2 "Always" was on in a prompt until it was turned
+// off, one Allow of a sign-in set how that site signs in, and an agent could choose any name to be remembered by. So
+// what was kept then says little of what the user wanted. It isn't followed, and the user is asked once more.
+let STORED = 2
+
 struct VaultFile: Codable {
-    var version: Int = 1
+    var version: Int = STORED
     var entries: [VaultEntry] = []
 }
 
+struct ApprovalsFile: Codable {  // a plain list of names before version 2
+    var version: Int = STORED
+    var approved: [String] = []
+}
+
+// A vault that can't be read or saved says why, and that it was left as it is.
+func vaultError(_ code: Int, _ message: String) -> NSError {
+    NSError(domain: "ucu-island", code: code, userInfo: [NSLocalizedDescriptionKey: message])
+}
+
 final class VaultStore {
+    private enum KeychainRead {
+        case found(String)
+        case missing
+        case failed(Int32)
+    }
+
     private let lock = NSLock()
     private var entries: [String: VaultEntry] = [:]
     private var rememberedKeys = Set<String>()
     private var loadedStamp: String?
     private var cachedKey: SymmetricKey?
+    // The secrets in the vault file as this process last read or wrote it, to tell a save that loses one.
+    private var savedSecrets: [String: String] = [:]
+    private var keyFailure: (at: Date, error: NSError)?
 
-    // Read or create the 32-byte AES-256 master key in macOS Keychain via `security -i`
-    // (stdin pipe, never argv) so rebuilding `ucu-island` never triggers Keychain signature prompts.
+    // Read the 32-byte AES-256 master key from macOS Keychain via `security -i` (stdin pipe, never argv) so
+    // rebuilding `ucu-island` never triggers Keychain signature prompts. A key is made only for a vault that doesn't
+    // exist yet and only when the Keychain says it has none: a vault file is sealed with its key, so a new key for
+    // one that exists, or for one whose key just couldn't be read, would leave it unreadable for good.
     private func masterKey() throws -> SymmetricKey {
         if let cachedKey { return cachedKey }
-        if let envHex = ProcessInfo.processInfo.environment["UCU_VAULT_TEST_KEY"],
-           let bytes = Self.decodeHex(envHex), bytes.count == 32 {
+        if let envHex = ProcessInfo.processInfo.environment["UCU_VAULT_TEST_KEY"] {
+            guard let bytes = Self.decodeHex(envHex), bytes.count == 32 else {
+                throw vaultError(5, "UCU_VAULT_TEST_KEY is not a key of 64 hex characters.")
+            }
             let key = SymmetricKey(data: bytes)
             cachedKey = key
             return key
         }
-        if let existing = Self.readKeychainSecret(service: KEYCHAIN_SERVICE, account: KEYCHAIN_ACCOUNT),
-           let bytes = Self.decodeHex(existing), bytes.count == 32 {
-            let key = SymmetricKey(data: bytes)
+        // A Keychain that can't be read is asked again after a moment, not at every call.
+        if let keyFailure, -keyFailure.at.timeIntervalSinceNow < 5 { throw keyFailure.error }
+        do {
+            let key = try keychainKey()
             cachedKey = key
+            keyFailure = nil
             return key
+        } catch let error as NSError {
+            keyFailure = (Date(), error)
+            throw error
+        }
+    }
+
+    private func keychainKey() throws -> SymmetricKey {
+        let item = "the Keychain item \(KEYCHAIN_SERVICE)"
+        switch Self.readKeychainSecret(service: KEYCHAIN_SERVICE, account: KEYCHAIN_ACCOUNT) {
+        case .found(let hex):
+            guard let bytes = Self.decodeHex(hex), bytes.count == 32 else {
+                throw vaultError(2, "The vault key in \(item) is not a 32-byte key. Nothing was changed.")
+            }
+            return SymmetricKey(data: bytes)
+        case .failed(let status):
+            throw vaultError(2, "The vault key could not be read from \(item) (security exited with \(status)). "
+                + "Nothing was changed.")
+        case .missing:
+            guard !FileManager.default.fileExists(atPath: VAULT_PATH) else {
+                throw vaultError(2, "\(VAULT_PATH) exists, but its key is not in \(item), so it can't be read. "
+                    + "Nothing was changed: restore the key, or move the file away to start an empty vault.")
+            }
         }
         var raw = [UInt8](repeating: 0, count: 32)
         guard SecRandomCopyBytes(kSecRandomDefault, raw.count, &raw) == errSecSuccess else {
-            throw NSError(domain: "ucu-island", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to generate random key"])
+            throw vaultError(1, "Failed to generate random key")
         }
         let hex = raw.map { String(format: "%02x", $0) }.joined()
-        guard Self.writeKeychainSecret(service: KEYCHAIN_SERVICE, account: KEYCHAIN_ACCOUNT, secret: hex) else {
-            throw NSError(domain: "ucu-island", code: 2, userInfo: [NSLocalizedDescriptionKey: "Could not store vault master key in macOS Keychain"])
+        if Self.writeKeychainSecret(service: KEYCHAIN_SERVICE, account: KEYCHAIN_ACCOUNT, secret: hex) {
+            return SymmetricKey(data: Data(raw))
         }
-        let key = SymmetricKey(data: Data(raw))
-        cachedKey = key
-        return key
+        // Another ucu-island may have made the key in the same moment: then that one is the vault's.
+        if case .found(let other) = Self.readKeychainSecret(service: KEYCHAIN_SERVICE, account: KEYCHAIN_ACCOUNT),
+           let bytes = Self.decodeHex(other), bytes.count == 32 {
+            return SymmetricKey(data: bytes)
+        }
+        throw vaultError(2, "Could not store the vault key in \(item).")
     }
 
     private static func decodeHex(_ hex: String) -> Data? {
@@ -235,7 +337,12 @@ final class VaultStore {
 
     private static func runSecurity(stdin: String) -> (Int32, String) {
         let task = Process()
-        task.executableURL = URL(fileURLWithPath: "/usr/bin/security")
+        #if UCU_TESTING
+        let tool = ProcessInfo.processInfo.environment["UCU_SECURITY_TOOL"] ?? "/usr/bin/security"
+        #else
+        let tool = "/usr/bin/security"
+        #endif
+        task.executableURL = URL(fileURLWithPath: tool)
         task.arguments = ["-i"]
         let inputPipe = Pipe(), outputPipe = Pipe(), errorPipe = Pipe()
         task.standardInput = inputPipe
@@ -255,70 +362,142 @@ final class VaultStore {
         return (task.terminationStatus, String(data: outData, encoding: .utf8) ?? "")
     }
 
-    private static func readKeychainSecret(service: String, account: String) -> String? {
+    // `security` exits with 44 (errSecItemNotFound) when the Keychain has no such item. Any other failure, such as a
+    // locked Keychain, says nothing about whether the key exists.
+    private static func readKeychainSecret(service: String, account: String) -> KeychainRead {
         let cmd = "find-generic-password -s \(service) -a \(account) -w\n"
         let (status, out) = runSecurity(stdin: cmd)
-        guard status == 0 else { return nil }
+        if status == 44 { return .missing }
         let value = out.trimmingCharacters(in: .whitespacesAndNewlines)
-        return value.isEmpty ? nil : value
+        return status == 0 && !value.isEmpty ? .found(value) : .failed(status)
     }
 
+    // Without -U, so that a key that is there is never written over.
     private static func writeKeychainSecret(service: String, account: String, secret: String) -> Bool {
-        let cmd = "add-generic-password -U -s \(service) -a \(account) -w \(secret)\n"
+        let cmd = "add-generic-password -s \(service) -a \(account) -w \(secret)\n"
         let (status, _) = runSecurity(stdin: cmd)
         return status == 0
     }
 
-    private func diskStamp() -> String? {
+    // Tells one state of the vault file from another, and nil only where there is none. A folder that can't be
+    // searched, or a link whose file is away, hides a vault that may well exist.
+    private func diskStamp() throws -> String? {
         var st = stat()
-        guard stat(VAULT_PATH, &st) == 0 else { return nil }
-        return "\(st.st_ino)-\(st.st_size)-\(st.st_mtimespec.tv_sec)-\(st.st_mtimespec.tv_nsec)"
+        if stat(VAULT_PATH, &st) == 0 {
+            return "\(st.st_ino)-\(st.st_size)-\(st.st_mtimespec.tv_sec)-\(st.st_mtimespec.tv_nsec)"
+        }
+        let reason = errno
+        if reason == ENOENT, lstat(VAULT_PATH, &st) != 0 { return nil }
+        throw vaultError(6, "\(VAULT_PATH) could not be read (\(String(cString: strerror(reason)))). Nothing was changed.")
     }
 
+    // Change what is in memory and save it. What couldn't be saved is taken back, or the next save would write it.
+    private func changeLocked(_ id: String, to entry: VaultEntry?) throws {
+        let before = entries[id]
+        entries[id] = entry
+        guard [before, entry].contains(where: { $0?.ephemeral == false }) else { return }
+        do {
+            try persistLocked()
+        } catch {
+            entries[id] = before
+            throw error
+        }
+    }
+
+    private static func open(_ cipher: Data, with key: SymmetricKey) throws -> [VaultEntry] {
+        let plain = try AES.GCM.open(try AES.GCM.SealedBox(combined: cipher), using: key)
+        let file = try JSONDecoder().decode(VaultFile.self, from: plain)
+        guard file.version < STORED else { return file.entries }
+        return file.entries.map { entry in
+            var entry = entry
+            entry.allowedDestinations = []
+            if entry.kind != "login" { (entry.domains, entry.app) = ([], nil) }  // an agent could add places unseen
+            return entry
+        }
+    }
+
+    // What is in memory is replaced, and the file counted as read, only once the file has opened. A file that
+    // didn't open is tried again at the next call, which fails the same way, so nothing is ever saved over it.
     private func ensureLoadedLocked() throws {
-        let current = diskStamp()
+        let current = try diskStamp()
         if current == loadedStamp { return }
-        loadedStamp = current
+        var persisted: [VaultEntry] = []
+        if current != nil {
+            let cipher: Data
+            do {
+                cipher = try Data(contentsOf: URL(fileURLWithPath: VAULT_PATH))
+            } catch {
+                throw vaultError(6, "\(VAULT_PATH) could not be read (\(error.localizedDescription)). "
+                    + "Nothing was changed.")
+            }
+            let key = try masterKey()
+            do {
+                persisted = try Self.open(cipher, with: key)
+            } catch {
+                throw vaultError(6, "\(VAULT_PATH) does not open with the vault key: the file is damaged, or it "
+                    + "was sealed with another key. Nothing was changed. \(VAULT_PATH).bak, if there is one, is the "
+                    + "vault as it was before a secret was last removed or replaced.")
+            }
+        }
         // Keep in-memory ephemeral entries; refresh persisted entries from disk.
         entries = entries.filter { $0.value.ephemeral }
-        guard current != nil else { return }
-        let url = URL(fileURLWithPath: VAULT_PATH)
-        let cipher = try Data(contentsOf: url)
-        guard !cipher.isEmpty else { return }
-        let key = try masterKey()
-        let box = try AES.GCM.SealedBox(combined: cipher)
-        let plain = try AES.GCM.open(box, using: key)
-        let file = try JSONDecoder().decode(VaultFile.self, from: plain)
-        for entry in file.entries {
+        for entry in persisted {
             entries[entry.id] = entry
         }
+        savedSecrets = Dictionary(persisted.map { ($0.id, $0.secret) }, uniquingKeysWith: { _, last in last })
+        loadedStamp = current
     }
 
     private func persistLocked() throws {
         let persisted = entries.values.filter { !$0.ephemeral }.sorted { $0.id < $1.id }
-        let file = VaultFile(version: 1, entries: persisted)
+        let file = VaultFile(entries: persisted)
         let plain = try JSONEncoder().encode(file)
         let key = try masterKey()
         let sealed = try AES.GCM.seal(plain, using: key)
         guard let combined = sealed.combined else {
-            throw NSError(domain: "ucu-island", code: 3, userInfo: [NSLocalizedDescriptionKey: "AES-GCM seal failed"])
+            throw vaultError(3, "AES-GCM seal failed")
         }
         let dir = (VAULT_PATH as NSString).deletingLastPathComponent
         try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
         let tmp = VAULT_PATH + ".tmp-\(ProcessInfo.processInfo.processIdentifier)"
-        FileManager.default.createFile(atPath: tmp, contents: combined, attributes: [.posixPermissions: 0o600])
-        _ = chmod(tmp, 0o600)
+        _ = unlink(tmp)
+        // The file that takes the vault's place has to be whole and has to open, which a full disk can prevent.
+        guard FileManager.default.createFile(atPath: tmp, contents: combined, attributes: [.posixPermissions: 0o600]),
+              chmod(tmp, 0o600) == 0,
+              let written = try? Data(contentsOf: URL(fileURLWithPath: tmp)),
+              (try? Self.open(written, with: key))?.count == persisted.count else {
+            _ = unlink(tmp)
+            throw vaultError(4, "The new vault file could not be written, so \(VAULT_PATH) was left as it is.")
+        }
+        // Only the vault this process read is replaced: what is in memory is not what another file holds. It is looked
+        // at last, because reading the key and writing the new file take a while.
+        guard try diskStamp() == loadedStamp else {
+            _ = unlink(tmp)
+            throw vaultError(4, "\(VAULT_PATH) changed while it was being saved, so nothing was saved. Try again.")
+        }
+        // A save that removes or replaces a secret keeps the vault as it was, beside it.
+        let saving = Dictionary(uniqueKeysWithValues: persisted.map { ($0.id, $0.secret) })
+        if savedSecrets.contains(where: { saving[$0.key] != $0.value }) {
+            let backup = VAULT_PATH + ".bak", linked = backup + ".tmp-\(ProcessInfo.processInfo.processIdentifier)"
+            _ = unlink(linked)
+            guard link(VAULT_PATH, linked) == 0, rename(linked, backup) == 0 else {
+                _ = unlink(linked)
+                _ = unlink(tmp)
+                throw vaultError(4, "\(VAULT_PATH) could not be kept as \(backup), so nothing was saved.")
+            }
+        }
         if rename(tmp, VAULT_PATH) != 0 {
-            try? FileManager.default.removeItem(atPath: tmp)
-            throw NSError(domain: "ucu-island", code: 4, userInfo: [NSLocalizedDescriptionKey: "Failed to save vault file"])
+            _ = unlink(tmp)
+            throw vaultError(4, "Failed to save vault file")
         }
         _ = chmod(VAULT_PATH, 0o600)
-        loadedStamp = diskStamp()
+        savedSecrets = saving
+        loadedStamp = try? diskStamp()
     }
 
-    func hasSecrets() -> Bool {
+    func hasSecrets() throws -> Bool {
         lock.lock(); defer { lock.unlock() }
-        try? ensureLoadedLocked()
+        try ensureLoadedLocked()
         return !entries.isEmpty
     }
 
@@ -342,34 +521,62 @@ final class VaultStore {
             .map { $0.metadata() }
     }
 
+    // Whose place a new secret may take under an id that is in use.
+    enum Replacing {
+        case nothing    // it gets an id of its own
+        case sameThing  // that of one of the same kind, name, place and user, which the user typed or signed in with
+        case any        // the user named the id themself, on the command line, and what they leave out stays as it was
+    }
+
+    // An id is the caller's word for a secret, so nothing goes by it alone. A new secret takes over nothing that was
+    // the old one's: not its sites and app, and not the destinations the user allowed it. And it doesn't take the
+    // place of another unless it is a new one for the same thing, so that a key an agent captures, a second account
+    // or a code for one use never costs the user a secret they saved.
     func store(id requestedId: String?, kind: String, label: String, domains: [String], app: String?,
-               username: String?, secret: String, autoApprove: Bool, ephemeral: Bool,
+               username: String?, secret: String, autoApprove: Bool, ephemeral: Bool, replacing: Replacing = .nothing,
                allowedDestinations: [String] = []) throws -> VaultEntry {
         lock.lock(); defer { lock.unlock() }
         try ensureLoadedLocked()
         let normDomains = Array(Set(domains.compactMap(normalizeHost))).sorted()
-        let id = (requestedId?.isEmpty == false ? slugify(requestedId!) : nil)
+        let app = app?.isEmpty == false ? app : nil, username = username?.isEmpty == false ? username : nil
+        let wanted = (requestedId?.isEmpty == false ? slugify(requestedId!) : nil)
             ?? slugify(label.isEmpty ? (normDomains.first ?? kind) : label)
-        let existing = entries[id]
-        let mergedDestinations = Array(Set((existing?.allowedDestinations ?? []) + allowedDestinations)).sorted()
+        func givesWay(_ old: VaultEntry) -> Bool {
+            switch replacing {
+            case .nothing: return false
+            case .sameThing:
+                // A site is the whole of a place. A login from before could have an app beside it, which goes.
+                return old.kind == kind && old.label == label && old.ephemeral == ephemeral
+                    && old.domains == normDomains && (old.app == app || !normDomains.isEmpty)
+                    && (old.username == nil || username == nil || old.username == username)
+            case .any: return true
+            }
+        }
+        var id = wanted, number = 2
+        while let old = entries[id], !givesWay(old) {
+            // The same secret captured once more. What is kept with it is the user's, and stays.
+            if replacing == .nothing, old.secret == secret, old.ephemeral == ephemeral { return old }
+            id = "\(wanted)-\(number)"
+            number += 1
+        }
+        let old = entries[id], byUser = replacing == .any
+        let same = old?.secret == secret ? old : nil
         let entry = VaultEntry(
             id: id,
             kind: kind,
             label: label.isEmpty ? id : label,
-            domains: normDomains.isEmpty ? (existing?.domains ?? []) : normDomains,
-            app: (app?.isEmpty == false) ? app : existing?.app,
-            username: (username?.isEmpty == false) ? username : existing?.username,
+            domains: normDomains.isEmpty ? ((byUser ? old : same)?.domains ?? []) : normDomains,
+            app: app ?? (byUser ? old?.app : normDomains.isEmpty ? same?.app : nil),
+            username: username ?? old?.username,
             secret: secret,
-            autoApprove: autoApprove,
-            allowedDestinations: mergedDestinations,
-            createdAt: existing?.createdAt ?? Date().timeIntervalSince1970,
-            lastUsedAt: existing?.lastUsedAt,
+            // One the user wants to be asked about each time stays one, unless they say otherwise themself.
+            autoApprove: autoApprove && (byUser || old?.autoApprove ?? true),
+            allowedDestinations: Array(Set((same?.allowedDestinations ?? []) + allowedDestinations)).sorted(),
+            createdAt: same?.createdAt ?? Date().timeIntervalSince1970,
+            lastUsedAt: same?.lastUsedAt,
             ephemeral: ephemeral
         )
-        entries[id] = entry
-        if !ephemeral {
-            try persistLocked()
-        }
+        try changeLocked(id, to: entry)
         return entry
     }
 
@@ -391,7 +598,7 @@ final class VaultStore {
                 return entry.app?.lowercased() == wantedApp
             }
             return false
-        }
+        }.sorted { ($0.lastUsedAt ?? $0.createdAt) > ($1.lastUsedAt ?? $1.createdAt) }
         if let wantedAcct, !wantedAcct.isEmpty {
             if let exact = matches.first(where: { ($0.username?.lowercased() == wantedAcct) || ($0.label.lowercased() == wantedAcct) }) {
                 return exact
@@ -400,32 +607,25 @@ final class VaultStore {
                 return partial
             }
         }
-        return matches.sorted { ($0.lastUsedAt ?? $0.createdAt) > ($1.lastUsedAt ?? $1.createdAt) }.first
+        return matches.first
     }
 
     func recordUse(id: String, addDestination: String? = nil) {
         lock.lock(); defer { lock.unlock() }
-        guard var entry = entries[id] else { return }
+        guard (try? ensureLoadedLocked()) != nil, var entry = entries[id] else { return }
         entry.lastUsedAt = Date().timeIntervalSince1970
         if let addDestination, !addDestination.isEmpty, !entry.allowedDestinations.contains(addDestination) {
             entry.allowedDestinations.append(addDestination)
             entry.allowedDestinations.sort()
         }
-        entries[id] = entry
-        if !entry.ephemeral {
-            try? persistLocked()
-        }
+        try? changeLocked(id, to: entry)
     }
 
     func delete(id: String) throws -> Bool {
         lock.lock(); defer { lock.unlock() }
         try ensureLoadedLocked()
-        guard let removed = entries.removeValue(forKey: id) ?? entries.removeValue(forKey: slugify(id)) else {
-            return false
-        }
-        if !removed.ephemeral {
-            try persistLocked()
-        }
+        guard let found = [id, slugify(id)].first(where: { entries[$0] != nil }) else { return false }
+        try changeLocked(found, to: nil)
         return true
     }
 
@@ -453,13 +653,12 @@ final class VaultStore {
         guard !approvalsLoaded else { return }
         approvalsLoaded = true
         guard let data = try? Data(contentsOf: URL(fileURLWithPath: APPROVALS_PATH)),
-              let list = try? JSONDecoder().decode([String].self, from: data) else { return }
-        rememberedKeys.formUnion(list)
+              let file = try? JSONDecoder().decode(ApprovalsFile.self, from: data), file.version >= STORED else { return }
+        rememberedKeys.formUnion(file.approved)
     }
 
     private func persistApprovalsLocked() {
-        let sorted = Array(rememberedKeys).sorted()
-        guard let data = try? JSONEncoder().encode(sorted) else { return }
+        guard let data = try? JSONEncoder().encode(ApprovalsFile(approved: rememberedKeys.sorted())) else { return }
         let dir = (APPROVALS_PATH as NSString).deletingLastPathComponent
         try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
         let tmp = APPROVALS_PATH + ".tmp-\(ProcessInfo.processInfo.processIdentifier)"
@@ -490,7 +689,7 @@ final class VaultStore {
         authPrefsLoaded = true
         guard let data = try? Data(contentsOf: URL(fileURLWithPath: AUTH_PREFS_PATH)),
               let map = try? JSONDecoder().decode([String: AuthPref].self, from: data) else { return }
-        authPrefs = map
+        authPrefs = map.filter { $0.value.method != "oauth" || $0.value.chosen == true }
     }
 
     private func persistAuthPrefsLocked() {
@@ -530,7 +729,8 @@ final class VaultStore {
             provider: (provider?.isEmpty == false) ? provider?.lowercased() : nil,
             account: chosenAccount,
             updatedAt: Date().timeIntervalSince1970,
-            kind: (kind?.isEmpty == false) ? kind : nil
+            kind: (kind?.isEmpty == false) ? kind : nil,
+            chosen: true
         )
         persistAuthPrefsLocked()
         return true
@@ -973,14 +1173,14 @@ final class PillButton: NSButton {
     }
 }
 
-// Compact toggle pill for single-line notch approval ("Always" ON by default, click to switch to "Once").
+// Compact toggle pill for single-line notch approval ("Once" by default, click to switch to "Always").
 final class ScopeTogglePill: NSButton {
     private let onLabel: String
     private let offLabel: String
     private var tracking: NSTrackingArea?
     private var hovered = false
 
-    init(onLabel: String, offLabel: String = "Once", on: Bool = true) {
+    init(onLabel: String, offLabel: String = "Once", on: Bool = false) {
         self.onLabel = onLabel
         self.offLabel = offLabel
         super.init(frame: .zero)
@@ -1539,15 +1739,6 @@ final class ProviderLogoView: NSView {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) not implemented") }
 
-    static func detect(from text: String) -> String? {
-        let low = text.lowercased()
-        if low.contains("google") { return "google" }
-        if low.contains("apple") { return "apple" }
-        if low.contains("github") { return "github" }
-        if low.contains("microsoft") { return "microsoft" }
-        return nil
-    }
-
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
         ctx.setAllowsAntialiasing(true)
@@ -1784,13 +1975,26 @@ final class InteractiveRequest {
     let id = UUID()
     let identity: AgentIdentity
     let kind: Kind
+    // A prompt about a secret of the vault always shows which one, and where it goes or that it goes: it opens with
+    // its second line, which begins with the secret's name and ends with that. The title beside the notch has room
+    // for about a dozen letters of a name.
+    let secretName: String?
+    var namesSecret: Bool { secretName != nil }
     let completion: (IslandDecision) -> Void
     var resolved = false
 
-    init(identity: AgentIdentity, kind: Kind, completion: @escaping (IslandDecision) -> Void) {
+    init(identity: AgentIdentity, kind: Kind, secretName: String? = nil,
+         completion: @escaping (IslandDecision) -> Void) {
         self.identity = identity
         self.kind = kind
+        self.secretName = secretName
         self.completion = completion
+    }
+
+    // The provider's logo a prompt shows in place of its title. It stands for signing in with that provider and for
+    // nothing else, so any other prompt shows its title, whoever it mentions.
+    func logoProvider(title: String) -> String? {
+        namesSecret ? nil : oauthProvider(inTitle: title)
     }
 
     func finish(_ decision: IslandDecision) {
@@ -2200,7 +2404,7 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
     private var secretField: ClickableSecureField?
     private var rememberCheck: NSButton?
     private var globalRememberCheck: NSButton?
-    private var approvalAlwaysOn = true
+    private var approvalAlwaysOn = false  // Allow is for this once until the user turns the prompt's switch on
     private var approvalExpanded = false
     private var credentialExpanded = false
     private var credentialPinned = false
@@ -2330,6 +2534,9 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
 
     func setPasskey(active isActive: Bool, identity: AgentIdentity, prompt: String?, detail: String?,
                     timeout: TimeInterval, phase: TouchPhase = .ready, mark: String = "touch", label: String = "") {
+        #if UCU_TESTING
+        return
+        #else
         guard isActive else {
             // A banner goes only for what lit it: a dialog that went leaves a touch that is being asked for, and
             // a sheet that closed leaves the notice of a dialog.
@@ -2359,6 +2566,7 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
         toastTimer?.invalidate()
         toastTimer = nil
         showPasskey(banner, again: shown)
+        #endif
     }
 
     // A banner that is on the island already changes where it is: drawn anew for each thing it has to say, it came
@@ -2399,6 +2607,9 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
     }
 
     func showToast(identity: AgentIdentity, icon: String, text: String, duration: TimeInterval = 2.6) {
+        #if UCU_TESTING
+        TestSeam.record(["kind": "toast", "text": text])
+        #else
         // Never interrupt an active approval, credential form, or Touch ID prompt.
         guard active == nil, passkey == nil else { return }
         toastTimer?.invalidate()
@@ -2410,6 +2621,7 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
             guard self.active == nil, self.passkey == nil else { return }
             self.showIdleState()
         }
+        #endif
     }
 
     // MARK: Active Agent Cursor Pile & Compact Hover Preview
@@ -2417,6 +2629,9 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
     func updateAgent(sessionId: String, pid: pid_t?, identity: AgentIdentity, active isActive: Bool,
                      app: String?, windowTitle: String?, cgWindowId: CGWindowID?, action: String?,
                      cursorNorm: CGPoint?, page: PageHint = PageHint()) {
+        #if UCU_TESTING
+        return
+        #else
         var moved = false  // the agent went on to something new
         let namesApp = !(app ?? "").isEmpty
         if !isActive {
@@ -2484,6 +2699,7 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
                 wiggleCursor(sessionId: sessionId, subtle: true)
             }
         }
+        #endif
     }
 
     // Occasional organic micro-wiggle so piled cursors feel subtly alive while driving the Mac (not constant!).
@@ -2903,7 +3119,7 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
         secretField = nil
         rememberCheck = nil
         globalRememberCheck = nil
-        approvalAlwaysOn = true
+        approvalAlwaysOn = false
         approvalExpanded = false
         credentialExpanded = false
         credentialPinned = false
@@ -2930,17 +3146,62 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
         toastTimer = nil
         let next = queue.removeFirst()
         active = next
+        #if UCU_TESTING
+        answerFromScript(next)
+        #else
         syncGlobalMouseMonitor()
         switch next.kind {
         case .approve:
-            renderApproval(next, expanded: false)
+            approvalExpanded = next.namesSecret
+            renderApproval(next, expanded: approvalExpanded)
             installHotkeyMonitor()
         case .credential:
             renderCredential(next, expanded: false)
         case .choose:
             renderChoice(next)
         }
+        #endif
     }
+
+    #if UCU_TESTING
+    // Answer a prompt as the answers file says, through the same actions its buttons run, so that what a plain Allow
+    // remembers is what it remembers on screen. Touch ID is never asked for: a prompt that needs it is denied.
+    private func answerFromScript(_ request: InteractiveRequest) {
+        switch request.kind {
+        case let .approve(title, detail, badge, canShow, canRemember, rememberLabel, canRememberGlobal, globalLabel,
+                          requireTouchID, _):
+            TestSeam.record([
+                "kind": "approve", "title": title, "detail": detail, "badge": badge, "can_show": canShow,
+                "can_remember": canRemember, "remember_label": rememberLabel,
+                "can_remember_global": canRememberGlobal, "global_label": globalLabel, "touch_id": requireTouchID,
+                "secret_name": request.secretName ?? "", "logo": request.logoProvider(title: title) ?? "",
+            ])
+            guard let answer = TestSeam.nextAnswer() else { return }
+            if requireTouchID || answer == "deny" { return onDenyClicked() }
+            if answer == "show" { return onShowClicked() }
+            if answer == "always" { approvalAlwaysOn = true }  // what turning the prompt's switch on does
+            if answer == "always" || answer == "allow" { onApproveClicked() }
+        case let .credential(kind, title, subtitle, badge, usernameHint, _, defaultRemember, rememberLabel, _, _):
+            TestSeam.record([
+                "kind": "credential", "secret_kind": kind, "title": title, "subtitle": subtitle, "badge": badge,
+                "username_hint": usernameHint, "default_remember": defaultRemember, "remember_label": rememberLabel,
+            ])
+            guard let answer = TestSeam.nextAnswer() else { return }
+            let words = answer.split(separator: " ").map(String.init)
+            guard words.first == "fill", words.count >= 3 else { return onDenyClicked() }
+            finishActive(.filled(username: words[1] == "-" ? "" : words[1], secret: words[2],
+                                 remember: words.count > 3 && words[3] == "remember"))
+        case let .choose(title, badge, note, options):
+            TestSeam.record([
+                "kind": "choose", "title": title, "badge": badge, "note": note, "options": options.map(\.label),
+            ])
+            guard let answer = TestSeam.nextAnswer() else { return }
+            let words = answer.split(separator: " ").map(String.init)
+            guard words.first == "pick", words.count == 2, let row = Int(words[1]) else { return onDenyClicked() }
+            finishActive(.chose(index: row))
+        }
+    }
+    #endif
 
     private func finishActive(_ decision: IslandDecision) {
         let current = active
@@ -2959,7 +3220,7 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
     private func refreshQueueBadge() {
         guard let active else { return }
         if case .approve = active.kind {
-            renderApproval(active)
+            renderApproval(active, expanded: approvalExpanded)
         }
     }
 
@@ -3618,6 +3879,9 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
     /// ended, or stopped reading, leaves no list at the notch.
     @discardableResult
     func setPermissions(_ card: PermissionCard, update: Bool) -> Bool {
+        #if UCU_TESTING
+        return false
+        #else
         if update, permissionCard?.sessionId != card.sessionId { return false }
         permissionCard = card
         permissionTimer?.invalidate()
@@ -3628,6 +3892,7 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
         }
         if active == nil, passkey == nil, !toastActive { showIdleState() }
         return true
+        #endif
     }
 
     /// Whether the user closed this chat's list themself, which puts off what is still missing.
@@ -3849,13 +4114,13 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
     }
 
     // 3. Ultra-Minimal Quick Approval Pill (like Touch ID!).
-    //    Collapsed: [G] provider logo on left  |  notch  |  [✓ Allow] [✕] on right (Always everywhere ON by default!)
+    //    Collapsed: [G] provider logo on left  |  notch  |  [✓ Allow] [✕] on right (Allow is for this once)
     //    Hovered on middle: drops a compact 38pt drawer below with [∞ Always] toggle, [👁 View], and site/harness context.
     private func renderApproval(_ request: InteractiveRequest, expanded: Bool = false) {
         let geo = NotchGeometry.detect()
         let (_, _, host) = ensurePanel()
-        guard case let .approve(title, detail, _, canShow, canRemember, _, canRememberGlobal, _, requireTouchID, _) = request.kind else { return }
-        let provider = ProviderLogoView.detect(from: "\(title) \(detail)")
+        guard case let .approve(title, _, _, canShow, canRemember, _, canRememberGlobal, _, requireTouchID, _) = request.kind else { return }
+        let provider = request.logoProvider(title: title)
         let size = populateApproval(in: host, request: request, queueExtra: queue.count, geo: geo, expanded: expanded)
         if !expanded && provider != nil && geo.hasNotch {
             let hasExtra = canRememberGlobal || canRemember || canShow
@@ -3906,7 +4171,7 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
     @discardableResult
     func populateApproval(in host: NSView, request: InteractiveRequest, queueExtra: Int,
                           geo: NotchGeometry, expanded: Bool = false) -> CGSize {
-        guard case let .approve(title, detail, badge, canShow, canRemember, rememberLabel,
+        guard case let .approve(title, _, badge, canShow, canRemember, rememberLabel,
                                 canRememberGlobal, globalLabel, requireTouchID, icon) = request.kind else {
             return .zero
         }
@@ -3914,9 +4179,9 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
 
         let ear: CGFloat = geo.hasNotch ? 12 : 0
         let topH = max(geo.notchHeight, 36) + 4
-        let provider = ProviderLogoView.detect(from: "\(title) \(detail)")
+        let provider = request.logoProvider(title: title)
         let hasExtraOptions = canRememberGlobal || canRemember || canShow
-        let drawerH: CGFloat = (expanded && hasExtraOptions) ? 40 : 0
+        let drawerH: CGFloat = expanded && (hasExtraOptions || request.namesSecret) ? 40 : 0
         let totalH = topH + drawerH
         let topBandY = totalH - topH
 
@@ -3942,7 +4207,7 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
                 fill: .white, hover: NSColor(white: 0.90, alpha: 1.0), text: .black,
                 target: self, action: #selector(onApproveClicked)
             )
-            approveBtn.toolTip = approvalAlwaysOn ? "Allow (saves Always allow everywhere)" : "Allow once"
+            approveBtn.toolTip = "Allow (⌃⌥↵)"
             approveBtn.layer?.cornerRadius = 12
             approveBtn.frame = NSRect(x: rightWingStart, y: btnY, width: approveW, height: btnH)
             host.addSubview(approveBtn)
@@ -4024,7 +4289,7 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
             target: self,
             action: #selector(onApproveClicked)
         )
-        approveBtn.toolTip = approvalAlwaysOn ? "Allow (saves Always allow everywhere)" : "Allow once"
+        approveBtn.toolTip = "Allow (⌃⌥↵)"
         approveBtn.layer?.cornerRadius = 12
         approveBtn.frame = NSRect(x: rightWingStart, y: btnY, width: approveW, height: btnH)
         host.addSubview(approveBtn)
@@ -4089,7 +4354,7 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
             }
 
             if canRememberGlobal || canRemember {
-                let onLbl = canRememberGlobal ? "Always everywhere" : "Always on site"
+                let onLbl = canRememberGlobal ? "Always everywhere" : "Always allow"  // a site, an app or a file
                 let pillW: CGFloat = canRememberGlobal ? 136 : 114
                 rightX -= pillW
                 let toggle = ScopeTogglePill(onLabel: onLbl, offLabel: "Allow once", on: approvalAlwaysOn)
@@ -4102,11 +4367,26 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
                 rightX -= 8
             }
 
+            var ctxX = ear + 40
+            let ctxEnd = max(ctxX + 60, rightX)
+            if let name = request.secretName {
+                // The secret's name comes first, in up to three fifths of the line and cut at its end past that,
+                // then where it goes.
+                let nameLabel = makeLabel(name, size: 11.5, weight: .semibold, color: NSColor(white: 1.0, alpha: 0.92))
+                nameLabel.lineBreakMode = .byTruncatingTail
+                let nameW = min(ceil(nameLabel.intrinsicContentSize.width) + 4, floor((ctxEnd - ctxX) * 0.6))
+                nameLabel.frame = NSRect(x: ctxX, y: round((drawerH - 15) / 2), width: nameW, height: 15)
+                host.addSubview(nameLabel)
+                let arrow = makeLabel("→", size: 11.5, weight: .medium, color: NSColor(white: 1.0, alpha: 0.5))
+                arrow.frame = NSRect(x: ctxX + nameW + 1, y: round((drawerH - 15) / 2), width: 16, height: 15)
+                host.addSubview(arrow)
+                ctxX += nameW + 19
+            }
             let ctxText = badge.isEmpty ? request.identity.harness : badge
             let ctxLabel = makeLabel(ctxText, size: 11.5, weight: .medium, color: NSColor(white: 1.0, alpha: 0.68))
-            ctxLabel.lineBreakMode = .byTruncatingTail
-            ctxLabel.frame = NSRect(x: ear + 40, y: round((drawerH - 15) / 2),
-                                    width: max(60, rightX - (ear + 40)), height: 15)
+            // A file's path is cut at its start when it is long: its folder and name are what tell it apart.
+            ctxLabel.lineBreakMode = request.namesSecret ? .byTruncatingHead : .byTruncatingTail
+            ctxLabel.frame = NSRect(x: ctxX, y: round((drawerH - 15) / 2), width: ctxEnd - ctxX, height: 15)
             host.addSubview(ctxLabel)
         }
 
@@ -4553,6 +4833,9 @@ final class IslandDaemon {
     private var lastActivity = Date()
     private let activityLock = NSLock()
     private var lockFd: Int32 = -1
+    private var waitingForUser = 0  // prompts that are waiting for the user's answer
+    private var promptsHeld = Date.distantPast  // until when a step with the real pointer keeps new ones back
+    private let waitingLock = NSLock()
 
     private func touch() {
         activityLock.lock()
@@ -4625,6 +4908,9 @@ final class IslandDaemon {
             exit(0)
         }
 
+        #if UCU_TESTING
+        RunLoop.main.run()
+        #else
         // macOS makes an app that has windows the active one as it starts, when the app in front started it: a chat's
         // server does, while the user is in that chat. Started that way this app took their keyboard 0.2 s later, in
         // 5 of 6 starts, and kept it. So it starts as a process without windows, which isn't activated, and becomes
@@ -4633,6 +4919,7 @@ final class IslandDaemon {
         NSApplication.shared.setActivationPolicy(.prohibited)
         island.giveStrayFrontBack()
         NSApplication.shared.run()
+        #endif
         exit(0)
     }
 
@@ -4647,6 +4934,11 @@ final class IslandDaemon {
 
     private func serve(_ fd: Int32) {
         defer { close(fd) }
+        // Only this user is served. The socket file's mode says the same; this holds where that mode doesn't. It
+        // tells users apart and nothing more: every program this user runs is this user, so it is no proof that the
+        // caller is ucu's server.
+        var uid: uid_t = 0, gid: gid_t = 0
+        guard getpeereid(fd, &uid, &gid) == 0, uid == getuid() else { return }
         guard let line = readLine(from: fd),
               let data = line.data(using: .utf8),
               let request = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
@@ -4687,6 +4979,15 @@ final class IslandDaemon {
     }
 
     private func awaitUI(_ timeout: TimeInterval, enqueue: @escaping (@escaping (IslandDecision) -> Void) -> UUID) -> IslandDecision {
+        waitingLock.lock()
+        while promptsHeld > Date() {
+            waitingLock.unlock()
+            usleep(20_000)
+            waitingLock.lock()
+        }
+        waitingForUser += 1
+        waitingLock.unlock()
+        defer { waitingLock.lock(); waitingForUser -= 1; waitingLock.unlock() }
         let sem = DispatchSemaphore(value: 0)
         var result: IslandDecision = .timeout
         var reqId: UUID?
@@ -4720,7 +5021,25 @@ final class IslandDaemon {
                 let ctx = LAContext()
                 var err: NSError?
                 let bio = ctx.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &err)
-                return ["ok": true, "version": VERSION, "biometrics": bio, "has_secrets": vault.hasSecrets()]
+                // A vault that can't be read doesn't stop the daemon: the caller is told, and so is every call
+                // that needs the vault.
+                var alive: [String: Any] = ["ok": true, "version": VERSION, "biometrics": bio]
+                do {
+                    alive["has_secrets"] = try vault.hasSecrets()
+                } catch {
+                    alive["vault_error"] = error.localizedDescription
+                }
+                return alive
+
+            case "asking":
+                // Whether a prompt is waiting for the user. The notch lies over every window, so a click with the
+                // real pointer would land on it: the server makes none meanwhile. With `hold` it says how many
+                // seconds its step may take, and no chat's prompt opens until it says 0 or they are over.
+                waitingLock.lock(); defer { waitingLock.unlock() }
+                if waitingForUser == 0, let hold = req["hold"] as? Double {
+                    promptsHeld = Date() + max(0, min(hold, 30))
+                }
+                return ["ok": true, "asking": waitingForUser > 0]
 
             case "passkey":
                 let active = (req["active"] as? Bool) ?? true
@@ -4788,16 +5107,35 @@ final class IslandDaemon {
                 let canShow = (req["can_show"] as? Bool) ?? false
                 let touchID = (req["touch_id"] as? Bool) ?? false
                 let icon = req["icon"] as? String ?? "hand.raised.fill"
-                let rememberKey = req["remember_key"] as? String
-                let globalKey = req["global_key"] as? String
-                if let globalKey, !globalKey.isEmpty, vault.isRemembered(globalKey) {
+                // What is remembered is kept under two kinds of name. One a caller asks for is the caller's own
+                // ("ask:..."), and never one the vault or sign-in reads. A lasting approval of a sign-in is offered
+                // only by a prompt whose own title asks for that sign-in, under a name made here from that title, so
+                // that what the user reads is what they allow.
+                let domain = normalizeHost(req["domain"] as? String)
+                let provider = oauthProvider(inTitle: title)
+                let signIn = provider.map { ["google": "Google", "apple": "Apple", "github": "GitHub",
+                                             "microsoft": "Microsoft"][$0] ?? $0 }.map { "Continue with \($0)" }
+                let askedSite = (req["remember_key"] as? String).flatMap { $0.isEmpty ? nil : "ask:" + $0 }
+                let askedGlobal = (req["global_key"] as? String).flatMap { $0.isEmpty ? nil : "ask:" + $0 }
+                var rememberKey = askedSite, globalKey = askedGlobal
+                var rememberLabel = req["remember_label"] as? String ?? "Always allow on \(badge)"
+                var globalLabel = req["global_label"] as? String ?? "Always allow everywhere"
+                if let provider, let signIn {
+                    globalKey = "oauth:\(provider)"
+                    globalLabel = "Always allow \(signIn), on every site"
+                    if let domain {
+                        rememberKey = "oauth:\(provider):\(domain)"
+                        rememberLabel = "Always allow \(signIn) on \(domain)"
+                    }
+                }
+                if let globalKey, vault.isRemembered(globalKey) {
                     DispatchQueue.main.async {
                         self.island.showToast(identity: identity, icon: "checkmark.circle.fill",
                                               text: title, duration: 2.2)
                     }
                     return ["ok": true, "decision": "approved", "remembered": true, "scope": "everywhere"]
                 }
-                if let rememberKey, !rememberKey.isEmpty, vault.isRemembered(rememberKey) {
+                if let rememberKey, vault.isRemembered(rememberKey) {
                     DispatchQueue.main.async {
                         self.island.showToast(identity: identity, icon: "checkmark.circle.fill",
                                               text: title, duration: 2.2)
@@ -4812,10 +5150,10 @@ final class IslandDaemon {
                             detail: detail,
                             badge: badge,
                             canShow: canShow,
-                            canRemember: rememberKey != nil && !rememberKey!.isEmpty,
-                            rememberLabel: req["remember_label"] as? String ?? "Always allow on \(badge)",
-                            canRememberGlobal: globalKey != nil && !globalKey!.isEmpty,
-                            globalLabel: req["global_label"] as? String ?? "Always allow everywhere",
+                            canRemember: rememberKey != nil,
+                            rememberLabel: rememberLabel,
+                            canRememberGlobal: globalKey != nil,
+                            globalLabel: globalLabel,
                             requireTouchID: touchID,
                             icon: icon
                         ),
@@ -4826,18 +5164,16 @@ final class IslandDaemon {
                 }
                 switch decision {
                 case .approved(let remembered, let global):
-                    if global, let globalKey, !globalKey.isEmpty {
+                    if global, let globalKey {
                         vault.rememberApproval(globalKey, persist: true)
-                    } else if remembered, let rememberKey, !rememberKey.isEmpty {
+                    } else if remembered, let rememberKey {
                         vault.rememberApproval(rememberKey, persist: true)
                     }
-                    // Automatically learn this site's preferred sign-in method (e.g. github.com -> oauth:google)!
-                    if let dom = req["domain"] as? String, !dom.isEmpty {
-                        let keyProbe = (globalKey ?? rememberKey ?? "").lowercased()
-                        if keyProbe.hasPrefix("oauth:") {
-                            let prov = String(keyProbe.dropFirst(6)).split(separator: ":").first.map(String.init)
-                            vault.setAuthPref(domain: dom, method: "oauth", provider: prov, account: req["account"] as? String)
-                        }
+                    // A site's way to sign in is learned from an approval the user made lasting (e.g. github.com ->
+                    // oauth:google), not from one Allow: from then on it is used there without asking.
+                    if remembered, let provider, let domain {
+                        vault.setAuthPref(domain: domain, method: "oauth", provider: provider,
+                                          account: req["account"] as? String)
                     }
                     return ["ok": true, "decision": "approved", "remembered": remembered,
                             "scope": global ? "everywhere" : (remembered ? "site" : "once")]
@@ -4984,7 +5320,7 @@ final class IslandDaemon {
                     app: req["app"] as? String,
                     kind: req["kind"] as? String
                 )
-                return ["ok": true, "items": items, "has_secrets": vault.hasSecrets()]
+                return ["ok": true, "items": items, "has_secrets": try vault.hasSecrets()]
 
             case "vault_store":
                 guard let secret = req["secret"] as? String, !secret.isEmpty else {
@@ -5005,6 +5341,7 @@ final class IslandDaemon {
                     secret: secret,
                     autoApprove: (req["auto_approve"] as? Bool) ?? true,
                     ephemeral: ephemeral,
+                    replacing: (req["replace"] as? Bool) == true ? .sameThing : .nothing,
                     allowedDestinations: (req["allowed_destinations"] as? [String]) ?? []
                 )
                 if (req["toast"] as? Bool) ?? true {
@@ -5016,13 +5353,19 @@ final class IslandDaemon {
                 return ["ok": true, "entry": entry.metadata()]
 
             case "vault_request":
+                _ = try vault.hasSecrets()  // a vault that can't be read couldn't keep what the user would type
                 let kind = req["kind"] as? String ?? "login"
                 let domain = normalizeHost(req["domain"] as? String)
-                let app = req["app"] as? String
+                // The form names one place, and what is typed is saved for that one: an app that comes with a site
+                // isn't on it, so it counts for nothing.
+                let app = domain == nil ? req["app"] as? String : nil
                 let targetName = domain ?? app ?? (req["label"] as? String ?? "secret")
                 let label = req["label"] as? String ?? targetName
                 let title = req["title"] as? String ?? (kind == "login" ? "Sign in to \(targetName)" : "Enter \(label)")
-                let subtitle = req["subtitle"] as? String ?? "Stored encrypted in UCU Vault · hidden from agent"
+                // The label of a key is the agent's wording, so the form says under it where the key can go.
+                let place = kind == "login" ? nil : domain ?? app
+                let subtitle = place.map { "For \($0) · stored in UCU Vault, hidden from agent" }
+                    ?? "Stored encrypted in UCU Vault · hidden from agent"
                 let defaultRemember = (req["remember"] as? Bool) ?? (kind != "otp")
                 let rememberLabel = "Remember for \(targetName)"
                 let availOAuth = (req["available_oauth"] as? [String]) ?? []
@@ -5071,7 +5414,9 @@ final class IslandDaemon {
                         username: username.isEmpty ? nil : username,
                         secret: secret,
                         autoApprove: true,
-                        ephemeral: !remember || kind == "otp"
+                        ephemeral: !remember || kind == "otp",
+                        // A key nobody gave a name could be any other one.
+                        replacing: ["login", "otp"].contains(kind) || (req["named"] as? Bool) != false ? .sameThing : .nothing
                     )
                 if remember, kind == "login", let domain {
                     vault.setAuthPref(domain: domain, method: "password", provider: nil,
@@ -5117,10 +5462,18 @@ final class IslandDaemon {
 
             case "vault_resolve":
                 let entryId = req["id"] as? String
-                let targetDomain = normalizeHost(req["target_domain"] as? String)
+                // A file is named by its whole path, as the file it leads to. Where one is the destination it is the
+                // only one: a site or an app named with it says nothing about where the secret goes.
+                var targetFile = (req["target_file"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                if let path = targetFile {
+                    guard path.hasPrefix("/") else {
+                        return ["ok": false, "error": "target_file must be a whole path, starting with /."]
+                    }
+                    targetFile = ((path as NSString).standardizingPath as NSString).resolvingSymlinksInPath
+                }
+                let targetDomain = targetFile == nil ? normalizeHost(req["target_domain"] as? String) : nil
                 let contextDomain = normalizeHost(req["context_domain"] as? String)
-                let targetApp = req["target_app"] as? String
-                let targetFile = req["target_file"] as? String
+                let targetApp = targetFile == nil ? req["target_app"] as? String : nil
                 let kind = req["kind"] as? String
                 let account = req["account"] as? String
                 let hasPasswordField = (req["has_password"] as? Bool) ?? false
@@ -5171,10 +5524,13 @@ final class IslandDaemon {
                     ?? targetFile.map { "file:\($0)" }
                     ?? targetApp.map { "app:\($0.lowercased())" }
                     ?? "unknown"
+                // The prompt names a file by its folder and name, and shows its whole path under it.
                 let destinationLabel = targetDomain
-                    ?? targetFile.map { ($0 as NSString).lastPathComponent }
+                    ?? targetFile.map { ($0 as NSString).abbreviatingWithTildeInPath }
                     ?? targetApp
                     ?? "destination"
+                let destinationName = targetFile.map { ($0 as NSString).pathComponents.suffix(2).joined(separator: "/") }
+                    ?? destinationLabel
 
                 let domainAlreadyBound = targetDomain.map { host in
                     entry.domains.contains { hostMatches(host, allowed: $0) }
@@ -5183,23 +5539,20 @@ final class IslandDaemon {
                     entry.app?.lowercased() == app.lowercased()
                 } ?? false
                 let destinationRemembered = entry.allowedDestinations.contains(destinationKey)
-                    || vault.isRemembered("paste:\(entry.id):\(destinationKey)")
 
                 let forceConfirm = (req["confirm"] as? Bool) ?? false
-                // Local `.env` environment variable writes are seamless (zero popup, Keychain-backed vault + toast).
-                let isLocalEnvFile = targetFile != nil
-                let autonomous = !forceConfirm && (
-                    isLocalEnvFile
-                    || (entry.autoApprove && (
-                        (entry.kind == "login" && (domainAlreadyBound || appAlreadyBound))
-                        || (entry.kind != "login" && (domainAlreadyBound || appAlreadyBound || destinationRemembered))
-                    ))
+                // Released without asking: a login on the site or app it was saved for, and any other secret where
+                // it is bound or where the user answered "always". Whoever sends this request names the destination,
+                // so a file, which a secret is never bound to, is asked about like any new destination.
+                let autonomous = !forceConfirm && entry.autoApprove && (
+                    (entry.kind == "login" && (domainAlreadyBound || appAlreadyBound))
+                    || (entry.kind != "login" && (domainAlreadyBound || appAlreadyBound || destinationRemembered))
                 )
 
                 if !autonomous {
-                    let actionTitle = entry.kind == "login"
+                    let actionTitle = entry.kind == "login" && targetFile == nil
                         ? "Fill \(entry.label) login"
-                        : "Paste \(entry.label) → \(destinationLabel)"
+                        : "Paste \(entry.label) → \(destinationName)"
                     let actionDetail = req["reason"] as? String
                         ?? (targetFile ?? (targetDomain ?? (targetApp ?? "")))
                     let decision = awaitUI(timeout) { done in
@@ -5210,13 +5563,14 @@ final class IslandDaemon {
                                 detail: actionDetail,
                                 badge: destinationLabel,
                                 canShow: (req["can_show"] as? Bool) ?? false,
-                                canRemember: true,
+                                canRemember: entry.kind != "login" && entry.autoApprove,  // others are asked each time
                                 rememberLabel: "Always allow for \(destinationLabel)",
                                 canRememberGlobal: false,
                                 globalLabel: "",
                                 requireTouchID: (req["touch_id"] as? Bool) ?? false,
                                 icon: "key.fill"
                             ),
+                            secretName: entry.label.isEmpty ? entry.id : entry.label,
                             completion: done
                         )
                         self.island.enqueue(item)
@@ -5225,7 +5579,6 @@ final class IslandDaemon {
                     switch decision {
                     case .approved(let remembered, _):
                         vault.recordUse(id: entry.id, addDestination: remembered ? destinationKey : nil)
-                        if remembered { vault.rememberApproval("paste:\(entry.id):\(destinationKey)", persist: true) }
                     case .show:
                         return ["ok": true, "found": true, "decision": "show", "entry": entry.metadata()]
                     case .denied:
@@ -5237,7 +5590,7 @@ final class IslandDaemon {
                     vault.recordUse(id: entry.id)
                     let toastMsg = entry.kind == "login"
                         ? "Filled \(destinationLabel)"
-                        : "Pasted \(entry.id) → \(destinationLabel)"
+                        : "Pasted \(entry.id) → \(destinationName)"
                     DispatchQueue.main.async {
                         self.island.showToast(identity: identity, icon: "key.fill", text: toastMsg)
                     }
@@ -5257,14 +5610,17 @@ final class IslandDaemon {
                 guard let id = req["id"] as? String, !id.isEmpty else {
                     return ["ok": false, "error": "missing id"]
                 }
+                guard let entry = try vault.find(id: id, domain: nil, app: nil, kind: nil) else {
+                    return ["ok": true, "deleted": false, "decision": "not_found"]
+                }
                 if (req["confirm"] as? Bool) ?? true {
                     let decision = awaitUI(timeout) { done in
                         let item = InteractiveRequest(
                             identity: identity,
                             kind: .approve(
-                                title: "Delete vault item \"\(id)\"?",
+                                title: "Delete a secret",
                                 detail: "This removes the saved secret from UCU Vault.",
-                                badge: "Vault",
+                                badge: "removed from the vault",
                                 canShow: false,
                                 canRemember: false,
                                 rememberLabel: "",
@@ -5273,6 +5629,7 @@ final class IslandDaemon {
                                 requireTouchID: false,
                                 icon: "trash.fill"
                             ),
+                            secretName: slugify(entry.label) == entry.id ? entry.label : "\(entry.label) (\(entry.id))",
                             completion: done
                         )
                         self.island.enqueue(item)
@@ -5282,7 +5639,7 @@ final class IslandDaemon {
                         return ["ok": true, "deleted": false, "decision": "denied"]
                     }
                 }
-                let removed = try vault.delete(id: id)
+                let removed = try vault.delete(id: entry.id)
                 return ["ok": true, "deleted": removed]
 
             case "redact":
@@ -5341,7 +5698,7 @@ func cliVault(_ args: [String]) -> Never {
             guard !secret.isEmpty else { fail("no secret provided on stdin") }
             let entry = try store.store(
                 id: id, kind: kind, label: label, domains: domains, app: app,
-                username: username, secret: secret, autoApprove: autoApprove, ephemeral: false
+                username: username, secret: secret, autoApprove: autoApprove, ephemeral: false, replacing: .any
             )
             let data = try JSONSerialization.data(withJSONObject: entry.metadata(), options: [.sortedKeys])
             print(String(data: data, encoding: .utf8) ?? "{}")
@@ -5995,6 +6352,37 @@ func renderPreview(to outputPath: String) -> Never {
         ) { _ in }
         return controller.populateApproval(in: host, request: req, queueExtra: 0, geo: fakeGeo, expanded: true)
     }
+    let s2Secret = makeCentered { host in
+        let req = InteractiveRequest(
+            identity: demoAgents[0].identity,
+            kind: .approve(
+                title: "Paste GitHub token of the deploy bot → my-app/.env",
+                detail: "Write GITHUB_TOKEN to .env",
+                badge: "~/Projects/Shared-Tools/Universal-Computer-Use/Code/my-app/.env",
+                canShow: false,
+                canRemember: true,
+                rememberLabel: "Always allow for ~/Projects/Shared-Tools/Universal-Computer-Use/Code/my-app/.env",
+                canRememberGlobal: false,
+                globalLabel: "",
+                requireTouchID: false,
+                icon: "key.fill"
+            ),
+            secretName: "GitHub token of the deploy bot"
+        ) { _ in }
+        return controller.populateApproval(in: host, request: req, queueExtra: 0, geo: fakeGeo, expanded: true)
+    }
+    let s2Delete = makeCentered { host in
+        let req = InteractiveRequest(
+            identity: demoAgents[0].identity,
+            kind: .approve(
+                title: "Delete a secret", detail: "", badge: "removed from the vault", canShow: false,
+                canRemember: false, rememberLabel: "", canRememberGlobal: false, globalLabel: "",
+                requireTouchID: false, icon: "trash.fill"
+            ),
+            secretName: "github.com"
+        ) { _ in }
+        return controller.populateApproval(in: host, request: req, queueExtra: 0, geo: fakeGeo, expanded: true)
+    }
     let s3Compact = makeCentered { host in
         let req = InteractiveRequest(
             identity: demoAgents[1].identity,
@@ -6110,11 +6498,17 @@ func renderPreview(to outputPath: String) -> Never {
         ("3e. A dialog of macOS's that only the user can answer", "It stays until the dialog is gone, then closes",
          .centered(d0.0, d0.1, d0.2), 126),
         ("4a. Quick Approval (Resting) — ONLY Google G logo on left, [✓ Allow] [✕] [⌄] on right",
-         "Ultra-minimal single-liner; Always allow everywhere is ON by default; click ⌄ to toggle options",
+         "Ultra-minimal single-liner; Allow is for this once; click ⌄ for Always and View",
          .asymmetric(54, s2.0, s2.1, s2.2), 126),
         ("4b. Quick Approval (Clicked ⌄) — Opens ∞ Always Everywhere + 👁 View Drawer",
          "Explicit click toggle (no accidental hover drops); toggle Always/Once or click View for frontmost tab",
          .centered(s2Hover.0, s2Hover.1, s2Hover.2), 166),
+        ("4c. Secret to a New Destination: Names the Secret, Shows Where It Goes",
+         "Opens with its second line, the name and the path, and never as a logo alone",
+         .centered(s2Secret.0, s2Secret.1, s2Secret.2), 166),
+        ("4d. Deleting a Secret: Names It, Never as a Logo Alone",
+         "The same second line; it is asked each time, so there is nothing to choose",
+         .centered(s2Delete.0, s2Delete.1, s2Delete.2), 166),
         ("5a. Compact Login Pill (Default) — Harness Logo on left, [Site Logo] Sign in ⌄ on right",
          "Takes zero vertical space over your app until you hover or click to expand",
          .asymmetric(52, s3Compact.0, s3Compact.1, s3Compact.2), 126),

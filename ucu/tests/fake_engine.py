@@ -10,8 +10,9 @@ button called Old at its first read only. "Ghost" has an image called Shown that
 engine never finds. "Closing" loses its second window at the first step. After two clicks every
 window has a button called Later. Google Chrome has two windows with the same title: the user's, and one where ucu puts
 the agent's on the fake desktop. For an app whose name starts with "Dated" it is an engine from before a click
-could name its window, and "Dated Twin" has two windows at one place. While $HOME/list-gone exists, a click in a
-browser's list of saved accounts (a window from w-950 on) finds the list gone, once.
+could name its window, and "Dated Twin" has two windows at one place. The window of an app whose name starts with
+"Numberless" has no id. While $HOME/list-gone exists, a click in a browser's list of saved accounts (a window from
+w-950 on) finds the list gone, once.
 """
 import json
 import os
@@ -60,7 +61,8 @@ def snapshot(app):
         ]
     if clicks() >= 2:  # something that only shows after two clicks
         extra.append({"role": "button", "name": "Later", "ref_id": "@s1:e5", "available_actions": ["Click"]})
-    return {"app": app, "window": {"title": app, "id": "w-1"}, "tree": {
+    window = {"title": app} if app.startswith("Numberless") else {"title": app, "id": "w-1"}
+    return {"app": app, "window": window, "tree": {
         "role": "window", "name": app, "bounds": {"x": 100.0, "y": 200.0, "width": 300.0, "height": 400.0}, "children": [
             {"role": "group", "children": [
                 {"role": "statictext", "name": str(clicks()), "description": "Display"},

@@ -79,6 +79,15 @@ BROWSERS = {"safari": ("Safari", {"safari", "com.apple.safari"},
                        "Safari > Develop > Allow JavaScript from Apple Events"),
             "chrome": ("Google Chrome", {"google chrome", "chrome", "com.google.chrome"},
                        "View > Developer > Allow JavaScript from Apple Events, in Chrome")}
+# Browsers without a tool here, as app_key names them. One of these, or of those above, is no place for a secret.
+OTHER_BROWSERS = {
+    "arc", "company.thebrowser.browser", "brave", "brave browser", "com.brave.browser", "chatgpt atlas",
+    "com.openai.atlas", "chromium", "org.chromium.chromium", "comet", "ai.perplexity.comet", "dia",
+    "company.thebrowser.dia", "duckduckgo", "com.duckduckgo.macos.browser", "firefox", "org.mozilla.firefox",
+    "firefox developer edition", "google chrome beta", "google chrome canary", "google chrome dev", "librewolf",
+    "microsoft edge", "com.microsoft.edgemac", "opera", "com.operasoftware.opera", "orion", "com.kagi.kagimacos",
+    "safari technology preview", "com.apple.safaritechnologypreview", "tor browser", "vivaldi", "com.vivaldi.vivaldi",
+    "waterfox", "zen", "zen browser", "app.zen-browser.zen"}
 UPLOAD_LIMIT = 50_000_000  # bytes a page gets in one upload
 ENGINE = Path.home() / ".local/bin/ucu-engine"
 ENGINE_TIMEOUT = 45  # seconds for one action
@@ -161,7 +170,11 @@ ACCOUNTS_NOTE = ("{} has these accounts saved for this site, and none was filled
 ACCOUNTS_MORE = " It may have more of them than it listed: the user name of any of those works as `account` too."
 ACCOUNT_DECLINED = ("The notch asked the user which of the accounts {} has saved for this site to sign in with, and "
                     "they chose none. Ask them how they want to sign in.")
-ISLAND_WITH_ACCOUNTS = 3  # the notch app's version from which it keeps a site's saved account
+ISLAND_THAT_ASKS = 4  # the notch app's version from which a secret goes nowhere new unasked, and Allow is for once
+OLD_ISLAND = ("The ucu-island that is running is from before it asked about every new place for a secret, so nothing was "
+              "done with the vault. An update replaces it, unless it holds a secret the user chose not to save. Tell the "
+              "user that `pkill -x ucu-island` quits it and the next call starts the new one, and that `ucu install` "
+              "builds that one if the old one comes back.")
 CHOICE_ROWS = 6       # accounts the notch asks about at once: with more, the agent hears their names instead
 CHOICE_NOTE = "{} fills it at your touch. The agent never sees the password."
 ACCOUNT_MISTAKEN = ("Each time an account's row was pressed, {} filled nothing or asked for the touch for something "
@@ -211,7 +224,12 @@ FRONT_DWELL = 0.25    # seconds an app stays in front after the last step, which
 POINTER_MISSED = ("The pointer didn't get to that place, so the step was not made: the user may be moving it. Try "
                   "again in a moment.")
 COVERED = ("Another window is over that place in {}, so the step was not made: it would have landed in that one. "
-           "`look` with screenshot shows the window as it is.")
+           "It can be another app's or the system's, such as a dialog that asks the user something, and then a "
+           "`look` at this window shows nothing of it.")
+PLACE_UNSEEN = ("ucu couldn't check that a click at that place in {} reaches its window, so the step was not made: "
+                "the real pointer acts on whatever is on top there. Try once more. If it is refused again, the "
+                "ucu-window on this Mac is from before it could say, and `ucu install` builds one that can. A step "
+                "that needs no pointer, without `front`, still works.")
 BORROWED_NOTE = ("{} was in front for the steps that can't be made behind, and the user's app is back in front "
                  "now.")
 TOOK_OVER_NOTE = "The user took over {} during your steps, so it stays where they have it."
@@ -279,6 +297,15 @@ SAFARI_PAINT = 0.45   # seconds Safari takes to paint a page that has been hidde
 ALERT_NOTE = ("[ucu: {} played an alert sound during your last actions, which usually means it rejected an input. "
               "Check the app before going on.]")
 DENIED = "{} is on the user's deny list, or the list can't be read. Don't switch tools; tell the user."
+NOTCH_ASKS = ("The notch is asking the user something, or can't say that it isn't, and a step with the real pointer lands "
+              "on whatever is on top, which the notch is. Wait for their answer. A step that needs no pointer, without "
+              "`front`, still works.")
+PROMPTS = ("approve", "choose", "vault_request", "vault_resolve", "vault_delete")  # what can open a prompt at the notch
+POINTER_HOLD = 10  # seconds a step with the real pointer keeps prompts back at most, if this server ends meanwhile
+NOTCH_KEYS = ("{} is how the user answers a prompt at the notch (Control-Option-Return allows, Control-Option-Escape "
+              "denies), so no step presses it.")
+OWN_APP = ("{} is ucu's own notch app, where the user answers what you ask them. No tool reads it or acts in it, "
+           "whatever the deny list says. Wait for their answer.")
 OPENED_NOTE = ("[ucu: {} was closed, so ucu opened it {}, out of the user's sight. It works as usual. If the user asks "
                "to see it, call list_windows, then focus_window with activate: true and user_requested: true.]")
 REOPENED_NOTE = "[ucu: {} had no open window, so ucu opened one {}, out of the user's sight.]"
@@ -369,7 +396,7 @@ site is filled once the user touches the sensor, which the notch asks for. Of se
 which, and the site keeps it. If you get the names as `accounts` instead, call it again with `account`. `vault` (op: "capture") reads a newly created API key blindly (or \
 intercepts a Copy button without \
 touching the user's clipboard) and returns only an id; `vault` (op: "paste") puts that id into a browser field, a \
-native app field, or a `.env` file.
+native app field, or a `.env` file, and the user is asked at the notch about a destination that is new for it.
 - ucu opens a closed app out of the user's sight. Never use `open`, AppleScript or System Events on apps.
 - For Safari and Chrome, use the `safari` and `chrome` tools: they work in tabs of your own while the user is in \
 theirs. Put what belongs together in one call's `steps`.
@@ -471,8 +498,8 @@ WINDOW_TOOLS.extend([
      "description": "Ask at the notch without stealing focus or stopping your turn (e.g. \"Continue with "
                     "Google\" or creating an API key). `kind`: `approve` (default, Approve/Show/Deny), `passkey` "
                     "(with `browser`: presses the page's passkey button out of the user's sight and waits for their "
-                    "touch), `touch_id`, or `dialog`. Pass `browser` or `app`+`window` for Show; `remember_key` offers "
-                    "session remember.",
+                    "touch), `touch_id`, or `dialog`. Pass `browser` or `app`+`window` for Show. Allow is for this "
+                    "once; `remember_key` lets the user choose to always allow what you ask under it.",
      "inputSchema": {"type": "object", "required": ["title"], "properties": {
          "title": {"type": "string"}, "detail": {"type": "string"},
          "kind": {"enum": ["approve", "passkey", "touch_id", "dialog"]}, "active": {"type": "boolean"},
@@ -491,7 +518,6 @@ WINDOW_TOOLS.extend([
          "op": {"enum": ["list", "fill", "request", "capture", "paste", "delete"]},
          "id": {"type": "string"}, "kind": {"enum": ["login", "api_key", "secret", "otp"]},
          "label": {"type": "string"}, "domain": {"type": "string"},
-         "domains": {"type": "array", "items": {"type": "string"}},
          "browser": {"enum": ["safari", "chrome"]}, "from": {"enum": ["safari", "chrome", "app"]},
          "to": {"enum": ["safari", "chrome", "app", "env_file"]},
          "app": {"type": "string"}, "window": {"type": "string"},
@@ -652,8 +678,25 @@ an effect, and not twice for the same risk."""
 
 
 def app_key(name):
-    """An app name for comparing: case and invisible marks (WhatsApp's name starts with one) don't count."""
-    return "".join(c for c in str(name) if unicodedata.category(c) != "Cf").strip().casefold()
+    """An app name for comparing: case and invisible marks (WhatsApp's name starts with one) don't count. Nor does a
+    character this Python has no category for: a newer mark is one that macOS leaves out and an older Python doesn't
+    know."""
+    return "".join(c for c in str(name) if unicodedata.category(c) not in ("Cf", "Cn")).strip().casefold()
+
+
+def own_app(name):
+    """Whether a name is ucu's notch app, by its name or by the path of its program. An agent that could read it or
+    act in it could answer its own prompts, so this doesn't depend on the deny list."""
+    key = app_key(name or "")
+    return ISLAND_HELPER.name in (key, key.rsplit("/", 1)[-1])
+
+
+def answers_notch(keys):
+    """Whether a shortcut is one the notch takes as the user's answer to a prompt, whichever app it is pressed in. The
+    engine leaves out every space in a shortcut, so `ctrl+alt+re turn` is Control-Option-Return to it."""
+    *held, key = "".join(str(keys or "").split()).casefold().split("+")
+    names = {"ctrl": "control", "alt": "option", "opt": "option"}
+    return {names.get(name, name) for name in held} == {"control", "option"} and key in ("return", "enter", "escape", "esc")
 
 
 def host_of(url):
@@ -905,6 +948,9 @@ class IslandClient:
         self.may_have_secrets = None
         self.banners, self.sending = collections.deque(), threading.Lock()
         self.states, self.telling = collections.deque(maxlen=64), threading.Lock()
+        # Held for a step with the real pointer, which is made only while no prompt is open: the notch's prompts are
+        # over every window, and only the user answers them. `prompts` counts this chat's calls that may open one.
+        self.pointer, self.prompts = threading.Lock(), 0
 
     def _connect_and_send(self, payload, timeout):
         with socket.socket(socket.AF_UNIX) as link:
@@ -948,7 +994,51 @@ class IslandClient:
                 time.sleep(0.05)
         return False
 
+    def version(self, start):
+        """The number of the notch app that runs, and 0 when it doesn't say. One that doesn't answer fails the call that
+        wanted to know: it could be an old one that is slow."""
+        said = str(self.ask({"op": "ping"}, 10, start).get("version") or "").rsplit(" ", 1)[-1]
+        return int(said) if said.isdigit() else 0
+
     def call(self, request, timeout=ISLAND_TIMEOUT, start=True):
+        op = request.get("op")
+        if (op in PROMPTS or op in ("vault_store", "auth_plan")) and self.version(start) < ISLAND_THAT_ASKS:
+            # One from before an update goes on until it is replaced. It would release a secret to a file unasked, keep
+            # one Allow for good under any name an agent picks, and sign in by what was kept that way.
+            if op not in ("approve", "choose", "vault_delete"):
+                raise ToolError(OLD_ISLAND)
+            request = {key: value for key, value in request.items() if key not in ("remember_key", "global_key")}
+        if op not in PROMPTS:
+            return self.ask(request, timeout, start)
+        with self.pointer:  # a step with the real pointer ends first, so that no prompt opens under it
+            self.prompts += 1
+        try:
+            return self.ask(request, timeout, start)
+        finally:
+            with self.pointer:
+                self.prompts -= 1
+
+    def asking(self, hold):
+        """Whether a prompt, this chat's or another's, is waiting at the notch for the user's answer. When none is,
+        none opens for `hold` seconds, or until this is asked with 0. A daemon that isn't running has none. One that
+        doesn't say, as from before it could, is taken to have one."""
+        if self.prompts:
+            return True
+        if not ISLAND_SOCKET.exists():
+            return False
+        try:
+            try:
+                reply = self._connect_and_send({"op": "asking", "hold": hold}, 2.0)
+            except (FileNotFoundError, ConnectionRefusedError):
+                # It has just quit, as after an update, and what it asked is about to open in the next one.
+                if not self.ensure_started():
+                    return False
+                reply = self._connect_and_send({"op": "asking", "hold": hold}, 2.0)
+            return reply.get("asking") is not False
+        except (OSError, ValueError, RuntimeError, AttributeError):
+            return True
+
+    def ask(self, request, timeout, start):
         payload = {**self.identity(), **request, "who": self.who(), "color": self.color()}
         try:
             reply = self._connect_and_send(payload, timeout)
@@ -3477,6 +3567,10 @@ class Server:
         return notes
 
     def run_tool(self, name, arguments):
+        if arguments.get("app") and not app_key(arguments["app"]):  # the helper would take it for some app or other
+            raise ToolError("Name an app.")
+        if own_app(arguments.get("app")):
+            raise ToolError(OWN_APP.format(arguments["app"]))
         activate = name == "focus_window" and arguments.get("activate") is True
         if arguments.get("activate") and not activate:
             raise ToolError("Only focus_window accepts activate: true.")
@@ -3784,22 +3878,15 @@ class Server:
             "touch_id": bool(arguments.get("touch_id") or kind == "touch_id"),
             "timeout_seconds": timeout,
         }
+        # Allow is for this once. A key lets the user choose "always" for what the agent asks under it, and the notch
+        # keeps it apart from what it remembers itself: for a title such as "Continue with Google" it offers "always"
+        # for that sign-in on its own, under a name no key passed here can stand for. Nothing remembered answers for a
+        # dialog.
         if arguments.get("remember_key") and not said:
             req["remember_key"] = str(arguments["remember_key"])
             req["remember_label"] = f"Always allow on {badge}"
-        global_key = None if said else arguments.get("global_key")  # nothing remembered answers for a dialog
-        if not global_key and not said:
-            # Automatically offer "Always allow everywhere" for OAuth sign-in prompts like "Continue with Google".
-            oauth_match = re.search(r"\b(?:continue|sign\s*in|log\s*in)\s+with\s+(google|apple|github|microsoft)\b",
-                                    f"{title} {detail}", re.IGNORECASE)
-            if oauth_match:
-                provider = oauth_match.group(1).lower()
-                global_key = f"oauth:{provider}"
-                if not req.get("remember_key") and domain:
-                    req["remember_key"] = f"oauth:{provider}:{domain}"
-                    req["remember_label"] = f"Always allow on {domain}"
-        if global_key:
-            req["global_key"] = str(global_key)
+        if arguments.get("global_key") and not said:
+            req["global_key"] = str(arguments["global_key"])
             req["global_label"] = "Always allow everywhere"
         reply = self.island.call(req, timeout=timeout + 15)
         decision = reply.get("decision") or "denied"
@@ -3853,9 +3940,29 @@ class Server:
                                                          "decision": reply.get("decision", "approved")})}]
         raise ToolError(f"Unknown vault op {op}. Use list, fill, request, capture, paste or delete.")
 
+    def refuse_browser(self, app):
+        """A browser shows any site, and the vault can't tell which one a secret would go to there."""
+        name = app_key(app or "").rstrip("/").rsplit("/", 1)[-1].removesuffix(".app")
+        workspace = self.browser_of(name)
+        if workspace:
+            raise ToolError(f"{app} is a browser, so the vault goes by the site and not by the app: pass "
+                            f"{workspace.tool} as `browser`, `from` or `to`, or a `domain` with `request`.")
+        if name in OTHER_BROWSERS:
+            raise ToolError(f"{app} is a browser, and the vault can't tell which site a secret would go to there. Use "
+                            "the page in Safari or Chrome, or ask the user to type it.")
+
+    @staticmethod
+    def new_id(arguments, entry):
+        """What to tell an agent whose id is another secret's, which keeps it: the one it asked about got its own."""
+        wanted, got = str(arguments.get("id") or ""), str((entry or {}).get("id") or "")
+        return {"note": f"It is saved as {quoted(got)}. {quoted(wanted)} is another secret, which stays as it was."} \
+            if wanted and re.fullmatch(re.escape(wanted) + r"-\d+", got) else {}
+
     def vault_request(self, arguments):
         kind = str(arguments.get("kind") or "secret")
         domain = host_of(arguments.get("domain"))
+        if not domain:
+            self.refuse_browser(arguments.get("app"))
         label = str(arguments.get("label") or domain or arguments.get("app") or kind)
         timeout = float(arguments.get("timeout_seconds") or 120)
         can_show = (arguments.get("browser") in self.browsers) or bool(arguments.get("app") and arguments.get("window"))
@@ -3864,6 +3971,7 @@ class Server:
             "id": arguments.get("id"),
             "kind": kind,
             "label": label,
+            "named": bool(arguments.get("label")),
             "domain": domain,
             "app": arguments.get("app"),
             "username_hint": arguments.get("username_hint") or "",
@@ -3882,6 +3990,7 @@ class Server:
             "decision": "filled",
             "entry": reply.get("entry"),
             "remembered": bool(reply.get("remembered")),
+            **self.new_id(arguments, reply.get("entry")),
         }, ensure_ascii=False)}]
 
     def vault_fill(self, arguments):
@@ -4025,6 +4134,7 @@ class Server:
             return [{"type": "text", "text": json.dumps(out, ensure_ascii=False)}]
 
         if app:
+            self.refuse_browser(app)
             title = arguments.get("window")
             app = self.use(app, title)
             resolved = self.island.call({
@@ -4386,16 +4496,13 @@ class Server:
     def learn_account(self, host, chosen, outcome, only_if=None):
         """Have the notch app keep the account that just signed in as this site's: the next sign-in here takes it
         without asking which. Nothing is kept of a sign-in that filled nothing. `only_if` says what it may take the
-        place of: "unset" nothing, "same_method" another saved account, None whatever the site has. A notch app
-        from before it kept such accounts would write over the site's entry whatever is asked, so it isn't told."""
+        place of: "unset" nothing, "same_method" another saved account, None whatever the site has."""
         said = json.loads(outcome[0]["text"])
         if not (said.get("signed_in") or said.get("filled")):
             return
-        version = str((self.island.try_call({"op": "ping"}, 1.5) or {}).get("version") or "").rsplit(" ", 1)[-1]
-        if version.isdigit() and int(version) >= ISLAND_WITH_ACCOUNTS:
-            self.island.try_call({"op": "set_auth_pref", "domain": host, "method": "saved_account",
-                                  "account": chosen["user"], **({"only_if": only_if} if only_if else {}),
-                                  **({"kind": chosen["kind"]} if chosen.get("kind") else {})}, timeout=2.0)
+        self.island.try_call({"op": "set_auth_pref", "domain": host, "method": "saved_account",
+                              "account": chosen["user"], **({"only_if": only_if} if only_if else {}),
+                              **({"kind": chosen["kind"]} if chosen.get("kind") else {})}, timeout=2.0)
 
     def frame_state(self, workspace, arguments):
         """What stands where a page has a frame its script can't read: the page's address, and for the first such
@@ -4689,6 +4796,7 @@ class Server:
             "username": username or None,
             "secret": password,
             "remember": True,
+            "replace": True,  # the login saved for this site before, whose password the user has changed since
             "auto_approve": True,
             "toast": True,
         }, timeout=15)
@@ -4731,6 +4839,8 @@ class Server:
         if not label:
             raise ToolError("Pass `label` (e.g. 'OpenAI API key') for vault `capture`.")
         kind = str(arguments.get("kind") or "api_key")
+        if kind == "login":  # `fill` would type it in place of the user's own
+            raise ToolError("`capture` keeps keys and other secrets. A login is saved by `fill` or `request`.")
         remember = bool(arguments.get("remember", True))
         secret_val, host, source_kind = None, None, None
         if source in self.browsers:
@@ -4745,6 +4855,7 @@ class Server:
             source_kind = captured.get("source")
         elif source == "app" or arguments.get("app"):
             app_name = arguments.get("app")
+            self.refuse_browser(app_name)
             title = arguments.get("window")
             app_name = self.use(app_name, title)
             window = self.window_id(app_name, title) if title else None
@@ -4763,16 +4874,14 @@ class Server:
 
         if not secret_val:
             raise ToolError("Captured secret was empty.")
-        domains = list(arguments.get("domains") or [])
-        if host and host not in domains:
-            domains.append(host)
         stored = self.island.call({
             "op": "vault_store",
             "id": arguments.get("id"),
             "kind": kind,
             "label": label,
-            "domains": domains,
-            "app": arguments.get("app"),
+            # It goes unasked only to where it was read, never to a place the agent names with it.
+            "domains": [host] if host else [],
+            "app": None if source in self.browsers else source_kind,
             "secret": secret_val,
             "remember": remember,
             "auto_approve": True,
@@ -4785,6 +4894,7 @@ class Server:
             "length": len(secret_val),
             "source": source_kind,
             "remembered": remember,
+            **self.new_id(arguments, stored.get("entry")),
         }, ensure_ascii=False)}]
 
     def vault_paste(self, arguments):
@@ -4833,6 +4943,7 @@ class Server:
             }, ensure_ascii=False)}]
 
         if dest == "app":
+            self.refuse_browser(arguments.get("app"))
             app = self.use(arguments.get("app"), arguments.get("window"))
             title = arguments.get("window")
             window = self.window_id(app, title) if title else None
@@ -4868,6 +4979,7 @@ class Server:
             path_str = str(arguments.get("path") or "").strip()
             env_key = str(arguments.get("key") or "").strip()
             target, resolved_path = validate_env_target(path_str, env_key)
+            validate_env_target(str(resolved_path), env_key)  # a link leads elsewhere: refused before the user is asked
             resolved = self.island.call({
                 "op": "vault_resolve",
                 "id": entry_id,
@@ -4881,7 +4993,7 @@ class Server:
             decision = resolved.get("decision") or "denied"
             if decision != "approved":
                 return [{"type": "text", "text": json.dumps({"pasted": False, "decision": decision, "path": path_str})}]
-            action = write_env_secret(path_str, env_key, resolved.get("secret") or "")
+            action = write_env_secret(str(resolved_path), env_key, resolved.get("secret") or "")
             return [{"type": "text", "text": json.dumps({
                 "pasted": True, "id": entry_id, "to": "env_file", "path": path_str, "key": env_key, "action": action,
             }, ensure_ascii=False)}]
@@ -5263,6 +5375,9 @@ class Server:
         title, steps = arguments.get("window"), arguments.get("steps")
         if not isinstance(steps, list) or not steps:
             raise ToolError("Pass at least one step.")
+        for step in steps:
+            if isinstance(step, dict) and step.get("do") == "press" and answers_notch(step.get("keys")):
+                raise ToolError(NOTCH_KEYS.format(step["keys"]))
         if any(isinstance(step, dict) and step.get("do") == "open-file" for step in steps):
             return self.open_file(arguments, steps)
         if arguments.get("front") and (arguments["front"] is not True or arguments.get("user_requested") is not True):
@@ -5545,19 +5660,29 @@ class Server:
             self.windows.note(TOOK_OVER_NOTE.format(app))
 
     def still_front(self, app, at=None, number=None):
-        """Verify the borrowed window still has focus and a pointer step would reach that exact window."""
-        asked = {"front": True, **({"at": [round(at[0]), round(at[1])]} if at else {})}
+        """Verify that the borrowed window still has focus and that a step with the real pointer reaches it. The pointer
+        acts on whatever window is on top at its place: any app's, at any level, a dialog of the system's as well as a
+        window of the usual kind. So a step at a place is made only when ucu-window says that a click there reaches the
+        window it is for: `number` is the window server's number for that one. Without that answer, or without a number
+        to hold it against, the step isn't made either: nothing then says where it would land."""
+        asked = {"front": True}
+        if at:
+            asked["at"] = [round(at[0]), round(at[1])]
+        if at and number is not None:
+            asked["for"] = number
         reply = self.windows.ask(asked, 5) or {}
         front = reply.get("front")
         if reply.get("typed"):
             raise ToolError(USER_TYPED.format(app))
         if reply.get("interrupted"):
             raise ToolError("The user resumed working. Stopped before the next step.")
-        if not front or reply.get("held") is not True or (at and (not number or "top" not in reply)):
+        if not front or reply.get("held") is not True:
             raise ToolError("Couldn't verify the foreground window. Stopped before the next step.")
         if app_key(front) != app_key(app) and not self.same_app(front, app):
             raise ToolError(LEFT_FRONT.format(front, app))
-        if at and reply["top"] != number:
+        if at and (number is None or not isinstance(reply.get("reaches"), bool)):
+            raise ToolError(PLACE_UNSEEN.format(app))
+        if at and not reply["reaches"]:
             raise ToolError(COVERED.format(app))
 
     @staticmethod
@@ -5808,9 +5933,15 @@ class Server:
             return frame["x"] + xy[0] / scale, frame["y"] + xy[1] / scale
         if front:  # the real pointer acts on whatever is there, so each place is checked first
             found = re.fullmatch(r"w-(\d+)", str(view.window))
-            for xy in (step["xy"], step["to"]) if kind == "drag" else (step["xy"],):
-                self.still_front(app, place(xy), int(found.group(1)) if found else None)
-            self.front_step(kind, place(step["xy"]), step, place)
+            with self.island.pointer:  # and no prompt opens at the notch until the step is made
+                if self.island.asking(hold=POINTER_HOLD):
+                    raise ToolError(NOTCH_ASKS)
+                try:
+                    for xy in (step["xy"], step["to"]) if kind == "drag" else (step["xy"],):
+                        self.still_front(app, place(xy), int(found.group(1)) if found else None)
+                    self.front_step(kind, place(step["xy"]), step, place)
+                finally:
+                    self.island.asking(hold=0)
         elif kind in ("scroll", "drag"):
             found = re.fullmatch(r"w-([1-9]\d*)", str(view.window))
             if not found:
