@@ -7,7 +7,7 @@ use agent_desktop_core::{
 };
 
 use super::{CallEnv, run_journaled};
-use crate::input::x11::seam_log_tests::{Logged, deadline};
+use crate::input::x11::seam_log_tests::{Logged, deadline, scratch_root};
 
 #[test]
 fn session_lease_contender() {
@@ -111,7 +111,7 @@ fn a_headless_app_lease_reaches_the_input_worker() {
         &mut || Ok(()),
         CallEnv {
             deadline: deadline(30_000),
-            journal_root: None,
+            journal_root: Some(scratch_root()),
             slot: Arc::default(),
             release_on_signal: false,
             lease: Some(&lease),
