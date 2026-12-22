@@ -26,10 +26,10 @@ $manifest = @(
     ''
     '[dependencies]'
     'serde_json = "1"'
-    'uiautomation = { version = "=0.25.0", default-features = false, features = ["control", "input"] }'
+    'uiautomation = { version = "=0.26.0", default-features = false, features = ["control", "input"] }'
     ('agent-desktop-windows = { path = "' + $repo + '/crates/windows" }')
-    'windows = { version = "0.62.2", features = ["Win32_UI_Accessibility", "Win32_System_Com"] }'
-    'windows-sys = { version = "0.61", features = ['
+    'windows = { version = "0.101.0", features = ["Win32_UI_Accessibility", "Win32_System_Com"] }'
+    'windows-sys = { version = "0.101", features = ['
     '  "Win32_Foundation",'
     '  "Win32_Graphics_Dwm",'
     '  "Win32_System_SystemInformation",'
