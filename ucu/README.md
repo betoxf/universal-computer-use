@@ -769,12 +769,12 @@ every 10 minutes and in the background. It fast-forwards the clone and rebuilds 
 commits of its own alone, and undoes an update whose engine doesn't build. What it did is in
 `~/Library/Logs/ucu/update.log`.
 
-Once it has built a new `ucu-island`, UCU quits the one that is running. The next call starts the new one, which asks
-again what was waiting for your answer. One that got a secret in the last hour which you chose not to save is left
-running, because the secret would go with it, and so is one that doesn't say what it holds. It keeps its old build
-until every chat that uses UCU has ended and it has been idle for five minutes, or until you quit it with
-`pkill -x ucu-island`. Where that build is from before `ucu-island 4`, which asks about every new place for a secret,
-new chats do nothing with the vault until then.
+Once it has built a new `ucu-island`, UCU quits the one that is running, and the next call starts the new one. While
+the notch asks you something it waits for your answer, for up to a minute. It leaves the old one running if you are
+still not done, if it got a secret in the last hour which you chose not to save, or if it doesn't say what it holds.
+That one keeps its old build until every chat that uses UCU has ended and it has been idle for five minutes, or until
+you quit it with `pkill -x ucu-island`. Where that build is from before `ucu-island 4`, which asks about every new
+place for a secret, new chats do nothing with the vault until then.
 
 Run `./ucu update` to update now. With `./ucu update --client codex`, UCU first checks that Codex uses this
 checkout. All clients that use the checkout share the update.
