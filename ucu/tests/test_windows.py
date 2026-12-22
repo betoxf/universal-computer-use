@@ -1662,6 +1662,15 @@ class RenderTest(unittest.TestCase):
             {"role": "group", "name": "Total", "children": [{"role": "statictext", "name": "42"}]}]}})[0]
         self.assertEqual(lines, ["webarea Page", "\t8 link Gmail ", "\tgroup Total", "\t\tstatictext 42"])
 
+    def test_says_how_much_of_a_long_list_it_holds_and_not_what_every_element_is_called(self):
+        rows = [{"role": "treeitem", "name": name, "ref_id": f"@s:e{at}", "states": ["collapsed", "selected"]}
+                for at, name in enumerate(("kernel", "launchd"), 2)]
+        outline = {"role": "outline", "ref_id": "@s:e1", "states": ["focused"], "children": rows, "children_count": 1482}
+        lines = self.proxy.render({"tree": outline})[0]
+        self.assertEqual(lines, ["1 outline (focused), 2 of 1482 rows listed", "\t2 treeitem (selected) kernel",
+                                 "\t3 treeitem (selected) launchd"])
+        self.assertEqual(self.proxy.render({"tree": {**outline, "children_count": 2}})[0][0], "1 outline (focused)")
+
     def test_keeps_the_lines_a_found_line_is_inside_of(self):
         lines = ["window W", "\tgroup A", "\t\t1 button Save", "\tgroup B", "\t\t2 button Open", "\t3 button Save as"]
         self.assertEqual(self.proxy.containing(lines, "save"),
