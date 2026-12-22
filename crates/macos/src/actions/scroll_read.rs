@@ -41,6 +41,9 @@ pub(crate) fn children(
     Ok(children)
 }
 
+/// Where the scrolled content lies. A table or an outline reports the part of
+/// it that shows as its own frame, which stays put however far it scrolls, so
+/// its first row is what says where the content is.
 pub(crate) fn content_origin(
     scroll_area: &AXElement,
     deadline: Deadline,
@@ -59,6 +62,13 @@ pub(crate) fn content_origin(
     let Some(content) = contents.first() else {
         return Ok(None);
     };
+    let first_row = crate::tree::properties::attributes::copy_ax_array_prefix_result(
+        content, "AXRows", 1, deadline,
+    )
+    .ok()
+    .flatten()
+    .and_then(|rows| rows.into_iter().next());
+    let content = first_row.as_ref().unwrap_or(content);
     Ok(
         crate::tree::element_bounds::read_bounds_with_deadline(content, deadline)?.map(|bounds| {
             agent_desktop_core::Point {
