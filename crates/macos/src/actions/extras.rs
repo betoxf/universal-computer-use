@@ -73,7 +73,7 @@ fn should_fallback_after_value_verification(
     error: &AdapterError,
     policy: InteractionPolicy,
 ) -> bool {
-    policy.allow_focus_steal
+    crate::actions::background_effect::may_show(policy)
         && error.code == ErrorCode::ActionFailed
         && error
             .details

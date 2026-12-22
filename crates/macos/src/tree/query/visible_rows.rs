@@ -10,6 +10,16 @@ use agent_desktop_core::Deadline;
 
 const ROW_CONTAINERS: [&str; 2] = ["AXTable", "AXOutline"];
 
+/// The most elements a list may hold to be read whole for a caller that
+/// searches snapshots. A ref takes some 600 bytes of the refmap's 1 MB, so this
+/// leaves a quarter of them to the rest of the window.
+const MOST_ELEMENTS: usize = 1_200;
+const MOST_IN_A_ROW: usize = 64;
+
+fn fits_whole(rows: usize, elements_in_a_row: usize) -> bool {
+    rows.saturating_mul(elements_in_a_row) <= MOST_ELEMENTS
+}
+
 /// Where an `AXHeader` was proven to sit among the container's `AXChildren`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HeaderSlot {
@@ -85,6 +95,11 @@ pub(crate) fn read(
     if children.source_availability != Available || !children.complete {
         return None;
     }
+    if crate::system::caller::SEARCHES_SNAPSHOTS
+        && fits_whole(rows.total_count, elements_in_a_row(&shown, deadline))
+    {
+        return None;
+    }
     let index = |row: Option<&AXElement>| {
         let value = crate::tree::properties::grid_position::read_count(row?, "AXIndex", deadline)?;
         usize::try_from(value).ok()
@@ -143,6 +158,32 @@ pub(crate) fn read(
     shown.total_count = total_count;
     shown.status.attempts += rows.status.attempts + children.status.attempts + 2;
     Some(shown)
+}
+
+/// What the longer of the first and the last shown row holds, itself included:
+/// the first one can be a heading without cells.
+#[cfg(target_os = "macos")]
+fn elements_in_a_row(shown: &ChildRead, deadline: Deadline) -> usize {
+    let count = |row: Option<&AXElement>| {
+        let mut unread: Vec<AXElement> = row.cloned().into_iter().collect();
+        let mut seen = 0;
+        while let Some(element) = unread.pop()
+            && seen < MOST_IN_A_ROW
+        {
+            seen += 1;
+            unread.extend(
+                super::child_read::read_attribute_children(
+                    &element,
+                    "AXChildren",
+                    MOST_IN_A_ROW,
+                    deadline,
+                )
+                .elements,
+            );
+        }
+        seen
+    };
+    count(shown.elements.first()).max(count(shown.elements.last()))
 }
 
 #[cfg(not(target_os = "macos"))]

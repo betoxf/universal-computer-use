@@ -129,6 +129,9 @@ impl SystemOps for MacOSAdapter {
         &self,
         deadline: Deadline,
     ) -> Result<agent_desktop_core::FrontView, AdapterError> {
+        if crate::system::caller::KEEPS_FRONT {
+            return Err(AdapterError::not_supported("read_front"));
+        }
         crate::system::window::window_front::read_front(deadline)
     }
 

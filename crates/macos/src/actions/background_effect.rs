@@ -49,6 +49,25 @@ pub(crate) fn require(
     })
 }
 
+/// Whether an action may show the user a menu or a dialog: the policy lets it
+/// take the foreground, or the caller keeps the user's front window itself.
+pub(crate) fn may_show(policy: InteractionPolicy) -> bool {
+    policy.allow_focus_steal || crate::system::caller::KEEPS_FRONT
+}
+
+/// As [`require`], for an operation that shows the user a menu or a dialog.
+pub(crate) fn require_shown(
+    policy: InteractionPolicy,
+    effect: Effect,
+    operation: &str,
+    kind: &'static str,
+) -> Result<(), AdapterError> {
+    if may_show(policy) {
+        return Ok(());
+    }
+    require(policy, effect, operation, kind)
+}
+
 /// The foreground effect of an element action: a menu or a dialog takes the
 /// user's focus. Only a press-type action reads the target, and only when the
 /// policy denies focus, because no other policy refuses it.
@@ -57,7 +76,7 @@ pub(crate) fn foreground_effect(
     request: &ActionRequest,
     deadline: Deadline,
 ) -> Option<DeclaredEffect> {
-    if request.policy.allow_focus_steal {
+    if may_show(request.policy) {
         return None;
     }
     let kind = action_effect(&request.action, || read_target(element, deadline))?;
@@ -74,7 +93,7 @@ pub(crate) fn press_fallback_effect(
     policy: InteractionPolicy,
     deadline: Deadline,
 ) -> Option<DeclaredEffect> {
-    if policy.allow_focus_steal {
+    if may_show(policy) {
         return None;
     }
     let mut request = ActionRequest::headless(Action::Click);
@@ -90,6 +109,9 @@ pub(crate) fn authorize_press_fallback(
     policy: InteractionPolicy,
     declared: Option<DeclaredEffect>,
 ) -> Result<(), AdapterError> {
+    if may_show(policy) {
+        return Ok(());
+    }
     let refusal = match declared {
         Some(declared) => require(policy, declared.effect, "select", declared.kind),
         None => require(policy, Effect::FocusSteal, "select", ACTIVATES_ITEM),
@@ -120,7 +142,8 @@ fn action_effect(
 /// fallback skips such a descendant under any policy, and a value write that
 /// presses such a cell declares the foreground.
 pub(crate) fn press_disturbs(element: &AXElement, deadline: Deadline) -> bool {
-    press_effect(&Action::Click, &read_target(element, deadline)).is_some()
+    !crate::system::caller::KEEPS_FRONT
+        && press_effect(&Action::Click, &read_target(element, deadline)).is_some()
 }
 
 /// `None` when the role or a label could not be read.

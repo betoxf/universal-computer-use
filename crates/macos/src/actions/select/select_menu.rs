@@ -18,7 +18,12 @@ pub(crate) fn select_from_menu(
     policy: InteractionPolicy,
     deadline: Deadline,
 ) -> Result<bool, AdapterError> {
-    crate::actions::background_effect::require(policy, Effect::FocusSteal, "select", "shows_menu")?;
+    crate::actions::background_effect::require_shown(
+        policy,
+        Effect::FocusSteal,
+        "select",
+        "shows_menu",
+    )?;
     let pid = require_pid(element, deadline)?;
     let identity = require_identity(pid)?;
     let needs_opening = needs_opening(

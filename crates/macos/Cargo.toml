@@ -24,6 +24,7 @@ foreign-types      = "0.5.0"
 [features]
 dev-tools = []
 interactive-tests = []
+ucu = []
 
 [[bin]]
 name = "agent-desktop-macos-helper"

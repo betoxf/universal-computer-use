@@ -200,6 +200,9 @@ jobs:
       - name: Core and macOS unit tests
         run: scripts/cargo-test-isolated-home.sh test --locked -p agent-desktop-core -p agent-desktop-macos --lib
 
+      - name: The engine UCU installs
+        run: scripts/cargo-test-isolated-home.sh test --locked -p agent-desktop-macos --features ucu --lib system::caller
+
       - name: Native cursor trail lifecycle
         run: |
           clang -fobjc-arc -Werror -framework AppKit -framework QuartzCore -framework CoreGraphics tests/native/cursor_overlay_trail_test.m -o "$RUNNER_TEMP/cursor-trail-test"

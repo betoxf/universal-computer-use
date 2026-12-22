@@ -114,8 +114,9 @@ fn press_for_app_background(
 /// A key equivalent such as cmd+s is matched by the active application's menu
 /// bar, so a chord posted to a background process is dispatched but never
 /// acted on. Headed delivery verifies the frontmost application itself.
-fn chord_needs_frontmost(combo: &KeyCombo, policy: InteractionPolicy) -> bool {
-    !policy.allow_focus_steal
+pub(super) fn chord_needs_frontmost(combo: &KeyCombo, policy: InteractionPolicy) -> bool {
+    !crate::system::caller::RUNS_MENU_SHORTCUTS
+        && !policy.allow_focus_steal
         && combo
             .modifiers
             .iter()

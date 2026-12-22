@@ -1,4 +1,4 @@
-use super::{HeaderSlot, child_indices, window_offset};
+use super::{HeaderSlot, child_indices, fits_whole, window_offset};
 
 #[test]
 fn only_an_unbroken_run_inside_the_table_has_an_offset() {
@@ -37,4 +37,12 @@ fn header_slot_decides_the_source_index_a_ref_path_addresses() {
     let plain = child_indices(100, 3, None);
     assert_eq!(plain.index_of(0), 100);
     assert_eq!(plain.index_of(2), 102);
+}
+
+#[test]
+fn a_list_is_read_whole_only_while_it_fits_in_one_snapshot() {
+    assert!(fits_whole(46, 4), "a sidebar");
+    assert!(fits_whole(400, 3), "a list of names");
+    assert!(!fits_whole(1_482, 8), "a table of processes");
+    assert!(!fits_whole(usize::MAX, 2));
 }
