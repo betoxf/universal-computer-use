@@ -10,9 +10,9 @@ agent-desktop-core.workspace = true
 serde_json.workspace         = true
 libc.workspace               = true
 async-io                     = "=2.6.0"
-futures-lite                 = "=2.6.1"
+futures-lite                 = "=2.7.0"
 zbus                         = "=5.19.0"
-futures-util                 = { version = "=0.3.33", default-features = false, features = ["alloc"] }
+futures-util                 = { version = "=0.3.34", default-features = false, features = ["alloc"] }
 png                          = { version = "=0.18.1", default-features = false }
 reis                         = "=0.7.1"
 rustix                       = { version = "=1.1.6", default-features = false, features = ["std", "process", "fs", "event", "net"] }
