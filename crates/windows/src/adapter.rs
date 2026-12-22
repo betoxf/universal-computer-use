@@ -282,6 +282,10 @@ impl ObservationOps for WindowsAdapter {
     }
 }
 impl InputOps for WindowsAdapter {
+    fn guards_front(&self) -> bool {
+        true
+    }
+
     /// `SendInput` presses modifier keys into the session keyboard.
     fn targeted_press_shares_session_keyboard(&self) -> bool {
         true

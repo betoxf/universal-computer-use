@@ -144,6 +144,8 @@ impl InteractionLease {
 pub const INTERACTION_LEASE_PURPOSE: &str = "desktop interaction lease";
 #[cfg(unix)]
 const APPLICATION_LEASE_PURPOSE: &str = "desktop application lease";
+#[cfg(unix)]
+const GATE_FILE_NAME: &str = "interaction.gate";
 
 /// Marks a lease acquire timeout as `not_delivered`: the lease is taken before
 /// any delivery, so a lease that was never acquired delivered nothing. The
@@ -181,6 +183,11 @@ pub fn acquire_unix_interaction_lease(
 /// holds the machine-wide lock shared, so a machine-wide lease waits for it and
 /// it waits for a machine-wide lease, and then the application's own locks,
 /// kept beside it. The machine-wide lock is always taken first.
+///
+/// The system gives a shared lock to whoever asks, also past a machine-wide
+/// lease that waits for it. Application leases of other processes that keep
+/// overlapping would then hold that one off until its deadline. So every lease
+/// waits for the machine-wide lock behind a gate, which one at a time holds.
 #[cfg(unix)]
 pub fn acquire_unix_interaction_lease_for(
     scope: &InteractionLeaseScope,
@@ -191,20 +198,24 @@ pub fn acquire_unix_interaction_lease_for(
     let process_guard =
         crate::session::process_lease_guard::ProcessLeaseGuard::acquire_apps(&stems, deadline)?;
     let path = interaction_lock_path_at(root)?;
-    if stems.is_empty() {
-        let lock = FileLock::acquire(&path, deadline, INTERACTION_LEASE_PURPOSE)
-            .map_err(lease_not_acquired)?;
-        return Ok(InteractionLease::from_file_locks(
-            deadline,
-            lock,
-            Vec::new(),
-            process_guard,
-        ));
+    let gate = FileLock::acquire(
+        &path.with_file_name(GATE_FILE_NAME),
+        deadline,
+        INTERACTION_LEASE_PURPOSE,
+    )
+    .map_err(lease_not_acquired)?;
+    let primary = if stems.is_empty() {
+        FileLock::acquire(&path, deadline, INTERACTION_LEASE_PURPOSE)
+    } else {
+        FileLock::acquire_shared(&path, deadline, INTERACTION_LEASE_PURPOSE)
     }
-    let primary = FileLock::acquire_shared(&path, deadline, INTERACTION_LEASE_PURPOSE)
-        .map_err(lease_not_acquired)?;
+    .map_err(lease_not_acquired)?;
+    let gate_contention = gate.contention_count();
+    drop(gate);
     let apps = path.with_file_name("apps");
-    ensure_unix_runtime_directory(&apps, unsafe { libc::geteuid() })?;
+    if !stems.is_empty() {
+        ensure_unix_runtime_directory(&apps, unsafe { libc::geteuid() })?;
+    }
     let app_locks = stems
         .iter()
         .map(|stem| {
@@ -213,12 +224,9 @@ pub fn acquire_unix_interaction_lease_for(
                 .map_err(lease_not_acquired)
         })
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(InteractionLease::from_file_locks(
-        deadline,
-        primary,
-        app_locks,
-        process_guard,
-    ))
+    let mut lease = InteractionLease::from_file_locks(deadline, primary, app_locks, process_guard);
+    lease.contention_count = lease.contention_count.saturating_add(gate_contention);
+    Ok(lease)
 }
 
 #[cfg(unix)]

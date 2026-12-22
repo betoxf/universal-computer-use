@@ -77,6 +77,18 @@ impl ActionRequest {
         self
     }
 
+    /// The lease this request needs: the application's own, unless it uses real
+    /// input or runs beside the front guard.
+    pub fn lease_scope(
+        &self,
+        adapter: &dyn crate::PlatformAdapter,
+        pid: crate::ProcessId,
+    ) -> crate::InteractionLeaseScope {
+        let real_input = self.policy.allow_focus_steal || self.policy.allow_cursor_move;
+        let guarded = adapter.guards_front() && self.action.can_open_window();
+        crate::InteractionLeaseScope::for_input(real_input || guarded, None, Some(pid))
+    }
+
     pub fn verified_point(&self) -> Option<&Point> {
         self.verified_point.as_ref()
     }
@@ -85,6 +97,10 @@ impl ActionRequest {
         self.expected_process.as_ref()
     }
 }
+
+#[cfg(test)]
+#[path = "action_request_lease_tests.rs"]
+mod lease_tests;
 
 #[cfg(test)]
 mod tests {

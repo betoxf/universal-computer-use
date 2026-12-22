@@ -282,6 +282,20 @@ fn application_leases_share_the_machine_lock_and_exclude_only_their_own_applicat
         assert_eq!(blocked.details.unwrap()["kind"], "lock_timeout");
         drop(machine_held);
         drop(acquire_app_at(&root, 8, brief()).unwrap());
+
+        let gate = path.with_file_name(GATE_FILE_NAME);
+        let waiting = other(&gate, lock::EXCLUSIVE);
+        for blocked in [
+            acquire_at(&root, brief()),
+            acquire_app_at(&root, 8, brief()),
+        ] {
+            let error = blocked.err().expect("a lease went past one that waits");
+            assert_eq!(error.details.unwrap()["kind"], "lock_timeout");
+        }
+        drop(waiting);
+        let held = acquire_app_at(&root, 8, Deadline::after(1_000).unwrap()).unwrap();
+        drop(other(&gate, lock::EXCLUSIVE));
+        drop(held);
         std::fs::remove_dir_all(&root).unwrap();
     });
 }

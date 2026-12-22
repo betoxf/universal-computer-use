@@ -161,7 +161,8 @@ ABI. A bare `@eN` ref returns
   stay on the adapter and thread that created them; pass qualified refs across
   threads. Desktop mutations take the same cross-process interaction leases as the
   CLI (per application, or machine-wide when the action uses the shared pointer,
-  keyboard, or focus); reads take no lease and carry finite deadlines. See
+  keyboard, or focus, or can open a window); reads take no lease and carry finite
+  deadlines. See
   [threading.md](references/threading.md) for the read/read, read/mutation, and
   mutation/mutation matrix.
 

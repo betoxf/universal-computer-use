@@ -39,6 +39,7 @@ use agent_desktop_core::{
 pub(crate) const INTERACTION_LEASE_HANDLE_ENV: &str = "AGENT_DESKTOP_INTERACTION_LEASE_HANDLE";
 
 const LOCK_FILE_NAME: &str = "interaction.lock";
+const GATE_FILE_NAME: &str = "interaction.gate";
 const LEASE_PURPOSE: &str = INTERACTION_LEASE_PURPOSE;
 
 /// The lease a parent handed over in [`INTERACTION_LEASE_HANDLE_ENV`], which is
@@ -63,6 +64,11 @@ pub(crate) fn acquire_or_adopt(
 /// no sharing. An application lease opens it shared, so it waits for a
 /// machine-wide lease and a machine-wide lease waits for it, and then opens the
 /// application's own lock files beside it with no sharing.
+///
+/// A shared open succeeds past a machine-wide lease that waits, so application
+/// leases of other processes that keep overlapping would hold that one off.
+/// Every lease therefore waits for the lock file behind a gate, which one at a
+/// time holds.
 fn acquire(
     scope: &InteractionLeaseScope,
     deadline: Deadline,
@@ -136,8 +142,13 @@ fn acquire_impl(
     } else {
         lock::SHARED
     };
+    let gate = path.with_file_name(GATE_FILE_NAME);
+    let (gate, gate_contention) = lock::acquire(&gate, lock::EXCLUSIVE, deadline)?;
     let (handle, file_contention) = lock::acquire(&path, share, deadline)?;
-    let mut contention = file_contention.saturating_add(process_contention);
+    drop(gate);
+    let mut contention = file_contention
+        .saturating_add(gate_contention)
+        .saturating_add(process_contention);
     let mut apps = Vec::with_capacity(stems.len());
     for stem in &stems {
         let path = path.with_file_name(format!("app-{stem}.lock"));

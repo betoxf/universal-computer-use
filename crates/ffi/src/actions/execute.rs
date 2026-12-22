@@ -92,11 +92,7 @@ pub unsafe extern "C" fn ad_execute_action_with_policy(
             };
         let pid = process.pid;
         let request = action_request(policy, core_action).with_expected_process(process);
-        let scope = agent_desktop_core::InteractionLeaseScope::for_input(
-            request.policy.allow_focus_steal || request.policy.allow_cursor_move,
-            None,
-            Some(pid),
-        );
+        let scope = request.lease_scope(adapter.inner.as_ref(), pid);
         let lease = match crate::operation::lease_for(adapter.inner.as_ref(), scope) {
             Ok(lease) => lease,
             Err(error) => {

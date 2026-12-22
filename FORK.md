@@ -35,6 +35,9 @@ GitHub is the root `README.md`, which is UCU's: when a merge from upstream chang
 Keep these through a merge, on whatever upstream has rebuilt under them:
 
 - **Chats on different apps don't wait for each other.** This is upstream's open PR #436, until upstream merges it.
+  Two parts of it are newer than that PR: a gate, so that a step that needs the whole Mac gets its turn while other chats
+  are busy, and the machine-wide lock for clicks in a build without the `ucu` feature, whose front guard can't tell two
+  chats apart.
 - **`mouse-click --app APP --xy X,Y`** clicks an app behind the user's windows. Upstream's
   `mouse-click --window-id ID --window-xy X,Y` refuses a point that another window covers, which is where an agent's
   app usually is.

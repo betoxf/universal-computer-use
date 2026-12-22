@@ -32,8 +32,11 @@ pub fn execute(args: CloseAppArgs, adapter: &dyn PlatformAdapter) -> Result<Valu
     if protected {
         return Err(protected_process_error(&args.app));
     }
-    let scope =
-        crate::InteractionLeaseScope::app(expected.bundle_id.as_deref(), Some(expected.pid));
+    let scope = crate::InteractionLeaseScope::for_input(
+        args.policy.allow_focus_steal || adapter.guards_front(),
+        expected.bundle_id.as_deref(),
+        Some(expected.pid),
+    );
     let lease = adapter.acquire_scoped_interaction_lease(scope, deadline)?;
     let live = crate::commands::helpers::revalidate_app_for_mutation(
         adapter,

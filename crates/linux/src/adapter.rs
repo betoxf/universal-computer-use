@@ -80,6 +80,10 @@ impl InputOps for LinuxAdapter {
         }
     }
 
+    fn guards_front(&self) -> bool {
+        true
+    }
+
     /// X11 and Wayland inject modifier edges into the session keyboard.
     fn targeted_press_shares_session_keyboard(&self) -> bool {
         true

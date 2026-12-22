@@ -6,6 +6,10 @@ use agent_desktop_core::{
 use crate::adapter::MacOSAdapter;
 
 impl InputOps for MacOSAdapter {
+    fn guards_front(&self) -> bool {
+        !crate::system::caller::KEEPS_FRONT
+    }
+
     fn mouse_event(
         &self,
         event: MouseEvent,

@@ -31,6 +31,14 @@ pub trait InputOps: Send + Sync {
         false
     }
 
+    /// Whether an action here can run beside the front guard, which takes every
+    /// window but its target's for the user's. Two such actions at once would
+    /// take each other's windows for the user's, so they need the machine-wide
+    /// lease.
+    fn guards_front(&self) -> bool {
+        false
+    }
+
     fn mouse_event(
         &self,
         _event: MouseEvent,
