@@ -412,6 +412,7 @@ final class VaultStore {
         return file.entries.map { entry in
             var entry = entry
             entry.allowedDestinations = []
+            if entry.kind != "login" { (entry.domains, entry.app) = ([], nil) }  // an agent could add places unseen
             return entry
         }
     }
@@ -524,47 +525,53 @@ final class VaultStore {
     // Whose place a new secret may take under an id that is in use.
     enum Replacing {
         case nothing    // it gets an id of its own
-        case sameThing  // that of one of the same kind and name, for the same sites and app
-        case any        // the user named the id themself, on the command line
+        case sameThing  // that of one of the same kind, name, place and user, which the user typed or signed in with
+        case any        // the user named the id themself, on the command line, and what they leave out stays as it was
     }
 
     // An id is the caller's word for a secret, so nothing goes by it alone. A new secret takes over nothing that was
     // the old one's: not its sites and app, and not the destinations the user allowed it. And it doesn't take the
-    // place of another unless it is a new one for the same thing, so that a key an agent captures, or a code for one
-    // use, never costs the user a secret they saved.
+    // place of another unless it is a new one for the same thing, so that a key an agent captures, a second account
+    // or a code for one use never costs the user a secret they saved.
     func store(id requestedId: String?, kind: String, label: String, domains: [String], app: String?,
                username: String?, secret: String, autoApprove: Bool, ephemeral: Bool, replacing: Replacing = .nothing,
                allowedDestinations: [String] = []) throws -> VaultEntry {
         lock.lock(); defer { lock.unlock() }
         try ensureLoadedLocked()
         let normDomains = Array(Set(domains.compactMap(normalizeHost))).sorted()
-        let app = app?.isEmpty == false ? app : nil
+        let app = app?.isEmpty == false ? app : nil, username = username?.isEmpty == false ? username : nil
         let wanted = (requestedId?.isEmpty == false ? slugify(requestedId!) : nil)
             ?? slugify(label.isEmpty ? (normDomains.first ?? kind) : label)
         func givesWay(_ old: VaultEntry) -> Bool {
-            if old.secret == secret && old.ephemeral == ephemeral { return true }
             switch replacing {
             case .nothing: return false
-            case .sameThing: return old.kind == kind && old.label == label && old.domains == normDomains
-                && old.app == app && old.ephemeral == ephemeral
+            case .sameThing:
+                // A site is the whole of a place. A login from before could have an app beside it, which goes.
+                return old.kind == kind && old.label == label && old.ephemeral == ephemeral
+                    && old.domains == normDomains && (old.app == app || !normDomains.isEmpty)
+                    && (old.username == nil || username == nil || old.username == username)
             case .any: return true
             }
         }
         var id = wanted, number = 2
         while let old = entries[id], !givesWay(old) {
+            // The same secret captured once more. What is kept with it is the user's, and stays.
+            if replacing == .nothing, old.secret == secret, old.ephemeral == ephemeral { return old }
             id = "\(wanted)-\(number)"
             number += 1
         }
-        let same = entries[id].flatMap { $0.secret == secret ? $0 : nil }
+        let old = entries[id], byUser = replacing == .any
+        let same = old?.secret == secret ? old : nil
         let entry = VaultEntry(
             id: id,
             kind: kind,
             label: label.isEmpty ? id : label,
-            domains: normDomains.isEmpty ? (same?.domains ?? []) : normDomains,
-            app: app ?? same?.app,
-            username: (username?.isEmpty == false) ? username : same?.username,
+            domains: normDomains.isEmpty ? ((byUser ? old : same)?.domains ?? []) : normDomains,
+            app: app ?? (byUser ? old?.app : normDomains.isEmpty ? same?.app : nil),
+            username: username ?? old?.username,
             secret: secret,
-            autoApprove: autoApprove,
+            // One the user wants to be asked about each time stays one, unless they say otherwise themself.
+            autoApprove: autoApprove && (byUser || old?.autoApprove ?? true),
             allowedDestinations: Array(Set((same?.allowedDestinations ?? []) + allowedDestinations)).sorted(),
             createdAt: same?.createdAt ?? Date().timeIntervalSince1970,
             lastUsedAt: same?.lastUsedAt,
@@ -592,7 +599,7 @@ final class VaultStore {
                 return entry.app?.lowercased() == wantedApp
             }
             return false
-        }
+        }.sorted { ($0.lastUsedAt ?? $0.createdAt) > ($1.lastUsedAt ?? $1.createdAt) }
         if let wantedAcct, !wantedAcct.isEmpty {
             if let exact = matches.first(where: { ($0.username?.lowercased() == wantedAcct) || ($0.label.lowercased() == wantedAcct) }) {
                 return exact
@@ -601,7 +608,7 @@ final class VaultStore {
                 return partial
             }
         }
-        return matches.sorted { ($0.lastUsedAt ?? $0.createdAt) > ($1.lastUsedAt ?? $1.createdAt) }.first
+        return matches.first
     }
 
     func recordUse(id: String, addDestination: String? = nil) {
@@ -3175,9 +3182,9 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
             if answer == "show" { return onShowClicked() }
             if answer == "always" { approvalAlwaysOn = true }  // what turning the prompt's switch on does
             if answer == "always" || answer == "allow" { onApproveClicked() }
-        case let .credential(kind, title, _, badge, usernameHint, _, defaultRemember, rememberLabel, _, _):
+        case let .credential(kind, title, subtitle, badge, usernameHint, _, defaultRemember, rememberLabel, _, _):
             TestSeam.record([
-                "kind": "credential", "secret_kind": kind, "title": title, "badge": badge,
+                "kind": "credential", "secret_kind": kind, "title": title, "subtitle": subtitle, "badge": badge,
                 "username_hint": usernameHint, "default_remember": defaultRemember, "remember_label": rememberLabel,
             ])
             guard let answer = TestSeam.nextAnswer() else { return }
@@ -5356,7 +5363,10 @@ final class IslandDaemon {
                 let targetName = domain ?? app ?? (req["label"] as? String ?? "secret")
                 let label = req["label"] as? String ?? targetName
                 let title = req["title"] as? String ?? (kind == "login" ? "Sign in to \(targetName)" : "Enter \(label)")
-                let subtitle = req["subtitle"] as? String ?? "Stored encrypted in UCU Vault · hidden from agent"
+                // The label of a key is the agent's wording, so the form says under it where the key can go.
+                let place = kind == "login" ? nil : domain ?? app
+                let subtitle = place.map { "For \($0) · stored in UCU Vault, hidden from agent" }
+                    ?? "Stored encrypted in UCU Vault · hidden from agent"
                 let defaultRemember = (req["remember"] as? Bool) ?? (kind != "otp")
                 let rememberLabel = "Remember for \(targetName)"
                 let availOAuth = (req["available_oauth"] as? [String]) ?? []
@@ -5406,7 +5416,8 @@ final class IslandDaemon {
                         secret: secret,
                         autoApprove: true,
                         ephemeral: !remember || kind == "otp",
-                        replacing: .sameThing
+                        // A key nobody gave a name could be any other one.
+                        replacing: ["login", "otp"].contains(kind) || (req["named"] as? Bool) != false ? .sameThing : .nothing
                     )
                 if remember, kind == "login", let domain {
                     vault.setAuthPref(domain: domain, method: "password", provider: nil,

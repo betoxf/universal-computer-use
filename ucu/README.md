@@ -668,13 +668,14 @@ While an agent works through UCU's tools, the vault holds to these:
   that was saved for neither is asked about every time.
 - A secret that isn't a login goes unasked to the one site or app it is bound to: where a key was captured, or the
   place named on the form you typed it into. An agent can't add another. Every other destination is asked about at the
-  notch, a `.env` file included. That prompt is made from the vault
-  itself: its second line begins with the secret's name and ends with where it goes. Where the two don't fit, a
-  long name is cut at its end and a long path at its start, so that the folder and file name stay. A destination is
-  remembered for one secret, and only when you answer **Always**. It goes with that secret: another one saved under
-  the same id is asked about anew.
-- A key an agent captures, or a code for one use, never takes the place of a secret you saved. It gets an id of its
-  own, which the tool returns.
+  notch, a `.env` file included. That prompt is made from the vault itself: its second line begins with the secret's
+  name and ends with where it goes. Where the two don't fit, a long name is cut at its end and a long path at its
+  start, so that the folder and file name stay. A destination is remembered for one secret, and only when you answer
+  **Always**. It goes with that secret: another one saved under the same id is asked about anew.
+- A browser named as an app isn't a place, because it shows any site: in Safari and Chrome the vault goes by the page.
+  It turns down other browsers that UCU knows by name.
+- A new password for the same login takes the place of the old one. Nothing else does: a second account on the site, a
+  key an agent captures and a code for one use each get an id of their own, which the tool returns.
 - The title of an `ask_user` prompt is the agent's wording, and a key the agent passes with it is kept apart from
   what the vault and sign-in remember, so such a prompt never stands for one of those. Among approval prompts,
   **Always** for a sign-in is offered only by one whose own title asks for it, such as `"Continue with Google"`. The
@@ -708,7 +709,8 @@ each site's way to sign in. Both are beside the vault. To make UCU forget them, 
 secret is inside it, shows as `allowed_destinations` in `./ucu vault list`, and goes when you remove the secret.
 
 Before `ucu-island 4`, **Always** was on in every prompt unless you turned it off. What was remembered that way isn't
-followed any more, so UCU asks you about it once more. Saved secrets stay, and so do the sites and apps they are for.
+followed any more, so UCU asks you about it once more. An agent could also add places to a key it captured, so a key
+from then is asked about once at each place. Saved secrets stay, and so do the sites and apps your logins are for.
 
 ### Several agents
 

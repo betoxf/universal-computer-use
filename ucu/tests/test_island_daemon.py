@@ -26,13 +26,16 @@ from test_windows import load_proxy  # noqa: E402
 
 SOURCE = ROOT / "native/ucu-island.swift"
 KEY, OTHER_KEY = "ab" * 32, "cd" * 32
-# A vault as version 1 of its file, saved by the ucu-island of 2026-12-12 with KEY: `openai`, a made-up key that is
-# bound to platform.openai.com and was allowed on vercel.com.
+# A vault as version 1 of its file, saved by the ucu-island of 2026-12-12 with KEY: `github`, a login for github.com,
+# and `openai`, a key that was captured on platform.openai.com and allowed on vercel.com. Both are made up.
 VAULT_BEFORE_2 = """
-WpEvLm0eEWJIylMNDRDk2fID31G8TN41ujfA6Gan8ex4ivTtCdXeKWgH7Ld5STZZHRO0fXBITl5uxtInzKq4GPIeEdQ1XP5TBMw3
-ur9W5aQqQ8YYVmtkYY+NN3dqvylZB2+B7iZnkT8PctZZAnwzA/jesobkua54l18yix9PnUdoc9Z2sBbZopdjeo0mTAmc+TNLpwBw
-ASGQ3Ngs1pR2U3M/5Xadyo32HJh5f4wVHFcVnJf/4GIXuQ+PWBDHyoPrM11Avm+UCIDsqgkUrmUqOjnYK8pO/dbEMrbTbVt9awOe
-SGh62iPmiuzs7nGt9OZA3pX3W8Hqgn+rfdWUn9JAnpJDLpeUUMNdc66YvOkKG9B0SQlyfnTSvg==
+6BCOALcLREtrSPBDNfqHznsxly1vAcjUdWxadBVGeON3d8X2H7ME9ducjsfy/zHPrn3A3t9faMURSOQmkRXKqXUpJnaBFher4pFW
+uEJIAqwjAmyATgAaLMjJrmfJcIdBMK5Z3BRj2zVFZp3951x7aFTTpuNOCwcY+DL3syE9lc5inEutPxX2PJpCX9kq5X/RyX7nNWoQ
+SewvZQikwssRpYhTbRAPqhOGriPm34gBKcGPrMZx35+wfcNAWdrUaD3/oVJBIaeq58ppY2oN1924qTP+Gq7aYXi/ToFC99OFLXHf
+ZQqbuIaVHl4BWWITu8J4q0XYJaTSfKHWaB2S2IfGg3KgqTXSUrq5NQXWAkhOwyzMM51AbTM+29cojwcwYwqeUt58dbr+6pFSmPjf
+xdO7g1YhaPpnLuOzfyFRWPmj8iLx5Ji1co/QKPbL5kUeUz96TGhq/TOO8Gz1jLnNgkNbwRG93YejaTn0dt9TY8b9jCXQg1RVoYHr
+yrE89lJb0q2kXKsCgXleZYE8DN3DsYvEkwF9Dyzc6ZlaE5ePck4woodeBqCMd9vxpgsWir0wUABR1+Ihku/FXp3VuzOgSxAv/Q7y
+JVXqnqimMwh2U/qimgsm4yeXFIVgEt4xWtdkFfkMWVo5B1thdcPvtnhiakBIp40=
 """
 
 
@@ -335,9 +338,9 @@ class FileDestinationTest(unittest.TestCase):
 class SecretIdTest(unittest.TestCase):
     """An id is a caller's word for a secret. What the user allowed goes with the secret, not with that word."""
 
-    def typed(self, island, secret, remember=True, **request):
+    def typed(self, island, secret, remember=True, user="-", **request):
         """What the user types at the notch, asked for with these words."""
-        island.answer(f"fill - {secret}" + " remember" * remember)
+        island.answer(f"fill {user} {secret}" + " remember" * remember)
         reply = island.send(op="vault_request", timeout_seconds=2, **request)
         self.assertEqual(reply.get("decision"), "filled", reply)
         return reply["entry"]
@@ -390,6 +393,58 @@ class SecretIdTest(unittest.TestCase):
         saved = island.restart().send(op="vault_list")["items"]
         self.assertEqual([entry["id"] for entry in saved], [login["id"], "openai"])
 
+    def test_a_second_account_keeps_the_first_and_a_new_password_replaces_the_old(self):
+        island = Island(self).start()
+        asking = {"kind": "login", "domain": "github.com"}
+        first = self.typed(island, "alices-password-1", user="alice", **asking)
+        second = self.typed(island, "bobs-password-1", user="bob", **asking)
+        self.assertNotEqual(first["id"], second["id"])
+        self.assertEqual(self.typed(island, "alices-password-2", user="alice", **asking)["id"], first["id"])
+        for user, password in (("alice", "alices-password-2"), ("bob", "bobs-password-1")):
+            filled = island.resolve(None, kind="login", target_domain="github.com", account=user)
+            self.assertEqual((filled["username"], filled["secret"]), (user, password))
+
+    def test_a_login_from_before_with_an_app_beside_its_site_gets_its_new_password(self):
+        island = Island(self)
+        island.cli("add", "github-com", "--label", "github.com", "--domain", "github.com", "--app", "Tower",
+                   "--username", "beto", stdin="gh-password-1234")
+        entry = self.typed(island.start(), "gh-password-5678", user="beto", kind="login", domain="github.com")
+        self.assertEqual((entry["id"], "app" in entry), ("github-com", False))
+        self.assertEqual(len(island.send(op="vault_list")["items"]), 1)
+
+    def test_one_password_on_two_sites_is_saved_for_both(self):
+        island = Island(self).start()
+        for site in ("github.com", "gitlab.com"):
+            self.typed(island, "one-password-1234", user="beto", kind="login", label="Work", domain=site)
+        for site in ("github.com", "gitlab.com"):
+            self.assertEqual(island.resolve(None, kind="login", target_domain=site)["decision"], "approved")
+
+    def test_the_same_value_again_changes_nothing_the_user_saved(self):
+        island = Island(self)
+        island.cli("add", "github", "--domain", "github.com", "--username", "beto", "--ask", stdin="gh-password-1234")
+        before = island.start().send(op="vault_list")["items"]
+        island.store("github", "gh-password-1234", kind="api_key", label="Demo token", app="Calculator")
+        self.assertEqual(island.send(op="vault_list")["items"], before)
+        self.assertEqual(island.resolve("github", target_domain="github.com")["decision"], "timeout")  # as --ask says
+        typed = self.typed(island, "gh-password-5678", user="beto", id="github", kind="login", label="github",
+                           domain="github.com")
+        self.assertEqual((typed["id"], typed["auto_approve"]), ("github", False))
+
+    def test_the_command_line_keeps_what_it_is_not_told(self):
+        island = Island(self)
+        island.cli("add", "github", "--domain", "github.com", "--username", "beto", stdin="gh-password-1234")
+        island.cli("add", "github", stdin="gh-password-5678")
+        entry = json.loads(island.cli("list").stdout)[0]
+        self.assertEqual((entry["id"], entry["domains"], entry["username"]), ("github", ["github.com"], "beto"))
+        self.assertEqual(island.start().resolve("github", target_domain="github.com")["secret"], "gh-password-5678")
+
+    def test_keys_without_a_name_are_each_kept(self):
+        island = Island(self).start()
+        asking = {"kind": "api_key", "label": "vercel.com", "domain": "vercel.com", "named": False}
+        ids = [self.typed(island, secret, **asking)["id"] for secret in ("key-one-abcdef", "key-two-abcdef")]
+        self.assertEqual(ids, ["vercel-com", "vercel-com-2"])
+        self.assertIn("vercel.com", island.asked("credential")[0]["subtitle"])  # where it can go, whatever the label
+
     def test_a_login_is_saved_for_the_one_place_its_form_names(self):
         island = Island(self).start()
         entry = self.typed(island, "gh-password-1234", kind="login", domain="github.com", app="Calculator")
@@ -437,12 +492,14 @@ class ApprovalTest(unittest.TestCase):
         island.vault.write_bytes(base64.b64decode(VAULT_BEFORE_2))
         island.approvals.write_text(json.dumps(["oauth:google", "paste:openai:domain:vercel.com"]))
         (island.home / "auth-prefs.json").write_text(json.dumps({
-            "github.com": {"method": "oauth", "provider": "google", "updatedAt": 1.0},
+            "vercel.com": {"method": "oauth", "provider": "google", "updatedAt": 1.0},
             "linear.app": {"method": "passkey", "updatedAt": 1.0}}))
         island.start()
-        self.assertEqual(island.resolve("openai", target_domain="platform.openai.com")["decision"], "approved")
-        self.assertEqual(island.resolve("openai", target_domain="vercel.com")["decision"], "timeout")
-        self.assertEqual(island.send(op="auth_plan", domain="github.com", oauth=["Google"])["action"], "ask")
+        self.assertEqual(island.resolve("github", target_domain="github.com")["secret"], "gh-kept-before-1234")
+        # An agent could add a place to a key it captured, and nobody saw it: each is asked about.
+        for place in ("vercel.com", "platform.openai.com"):
+            self.assertEqual(island.resolve("openai", target_domain=place)["decision"], "timeout")
+        self.assertEqual(island.send(op="auth_plan", domain="vercel.com", oauth=["Google"])["action"], "ask")
         self.assertEqual(island.send(op="auth_plan", domain="linear.app", passkey=True)["source"], "site_pref")
         # What the user chooses from now on is kept, beside what was there.
         island.answer("always")

@@ -904,6 +904,31 @@ class VaultAutofillAndSecretRelayTest(unittest.TestCase):
         self.assertIn("can't say that it isn't", proxy.text(refused))
         self.assertEqual(proxy.batched(), [])
 
+    def test_a_browser_is_no_place_for_a_secret(self):
+        proxy = FakeIslandProxy(self)
+        proxy.seed_vault("k", kind="api_key", app="Safari", secret="sk-test-12345678")
+        for app, hint in (("Safari", "pass safari as `browser`"), ("com.google.Chrome", "pass chrome as `browser`"),
+                          ("/Applications/Safari.app", "pass safari as `browser`"), ("Firefox", "ask the user to type it")):
+            for call in ({"op": "fill", "password_on": 2}, {"op": "request", "kind": "api_key", "label": "x"},
+                         {"op": "capture", "from": "app", "name": "Add", "label": "x"},
+                         {"op": "paste", "id": "k", "to": "app", "on": 2}):
+                reply = proxy.vault(app=app, **call)
+                self.assertTrue(reply["result"]["isError"], (app, call))
+                self.assertIn(hint, proxy.text(reply))
+        self.assertEqual([r["op"] for r in proxy.island_requests if r["op"].startswith("vault_")], [])
+
+    def test_captures_no_login(self):
+        proxy = FakeIslandProxy(self)
+        reply = proxy.vault(op="capture", **{"from": "app"}, app="SecretApp", name="API Token", label="x", kind="login")
+        self.assertTrue(reply["result"]["isError"])
+        self.assertIn("A login is saved by", proxy.text(reply))
+
+    def test_says_when_a_secret_got_another_id_than_the_agent_asked_for(self):
+        new_id = load_proxy().Server.new_id
+        self.assertIn("another secret, which stays", new_id({"id": "openai"}, {"id": "openai-2"})["note"])
+        for asked, got in (("openai", "openai"), (None, "openai-2"), ("openai", "openai-key")):
+            self.assertEqual(new_id({"id": asked}, {"id": got}), {})
+
     def test_refuses_non_env_or_system_paths_before_prompting(self):
         proxy = FakeIslandProxy(self)
         proxy.seed_vault("k", kind="api_key", secret="sk-test-12345678")

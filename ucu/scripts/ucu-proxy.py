@@ -79,6 +79,15 @@ BROWSERS = {"safari": ("Safari", {"safari", "com.apple.safari"},
                        "Safari > Develop > Allow JavaScript from Apple Events"),
             "chrome": ("Google Chrome", {"google chrome", "chrome", "com.google.chrome"},
                        "View > Developer > Allow JavaScript from Apple Events, in Chrome")}
+# Browsers without a tool here, as app_key names them. One of these, or of those above, is no place for a secret.
+OTHER_BROWSERS = {
+    "arc", "company.thebrowser.browser", "brave", "brave browser", "com.brave.browser", "chatgpt atlas",
+    "com.openai.atlas", "chromium", "org.chromium.chromium", "comet", "ai.perplexity.comet", "dia",
+    "company.thebrowser.dia", "duckduckgo", "com.duckduckgo.macos.browser", "firefox", "org.mozilla.firefox",
+    "firefox developer edition", "google chrome beta", "google chrome canary", "google chrome dev", "librewolf",
+    "microsoft edge", "com.microsoft.edgemac", "opera", "com.operasoftware.opera", "orion", "com.kagi.kagimacos",
+    "safari technology preview", "com.apple.safaritechnologypreview", "tor browser", "vivaldi", "com.vivaldi.vivaldi",
+    "waterfox", "zen", "zen browser", "app.zen-browser.zen"}
 UPLOAD_LIMIT = 50_000_000  # bytes a page gets in one upload
 ENGINE = Path.home() / ".local/bin/ucu-engine"
 ENGINE_TIMEOUT = 45  # seconds for one action
@@ -3932,9 +3941,29 @@ class Server:
                                                          "decision": reply.get("decision", "approved")})}]
         raise ToolError(f"Unknown vault op {op}. Use list, fill, request, capture, paste or delete.")
 
+    def refuse_browser(self, app):
+        """A browser shows any site, and the vault can't tell which one a secret would go to there."""
+        name = app_key(app or "").rstrip("/").rsplit("/", 1)[-1].removesuffix(".app")
+        workspace = self.browser_of(name)
+        if workspace:
+            raise ToolError(f"{app} is a browser, so the vault goes by the site and not by the app: pass "
+                            f"{workspace.tool} as `browser`, `from` or `to`, or a `domain` with `request`.")
+        if name in OTHER_BROWSERS:
+            raise ToolError(f"{app} is a browser, and the vault can't tell which site a secret would go to there. Use "
+                            "the page in Safari or Chrome, or ask the user to type it.")
+
+    @staticmethod
+    def new_id(arguments, entry):
+        """What to tell an agent whose id is another secret's, which keeps it: the one it asked about got its own."""
+        wanted, got = str(arguments.get("id") or ""), str((entry or {}).get("id") or "")
+        return {"note": f"It is saved as {quoted(got)}. {quoted(wanted)} is another secret, which stays as it was."} \
+            if wanted and re.fullmatch(re.escape(wanted) + r"-\d+", got) else {}
+
     def vault_request(self, arguments):
         kind = str(arguments.get("kind") or "secret")
         domain = host_of(arguments.get("domain"))
+        if not domain:
+            self.refuse_browser(arguments.get("app"))
         label = str(arguments.get("label") or domain or arguments.get("app") or kind)
         timeout = float(arguments.get("timeout_seconds") or 120)
         can_show = (arguments.get("browser") in self.browsers) or bool(arguments.get("app") and arguments.get("window"))
@@ -3943,6 +3972,7 @@ class Server:
             "id": arguments.get("id"),
             "kind": kind,
             "label": label,
+            "named": bool(arguments.get("label")),
             "domain": domain,
             "app": arguments.get("app"),
             "username_hint": arguments.get("username_hint") or "",
@@ -3961,6 +3991,7 @@ class Server:
             "decision": "filled",
             "entry": reply.get("entry"),
             "remembered": bool(reply.get("remembered")),
+            **self.new_id(arguments, reply.get("entry")),
         }, ensure_ascii=False)}]
 
     def vault_fill(self, arguments):
@@ -4104,6 +4135,7 @@ class Server:
             return [{"type": "text", "text": json.dumps(out, ensure_ascii=False)}]
 
         if app:
+            self.refuse_browser(app)
             title = arguments.get("window")
             app = self.use(app, title)
             resolved = self.island.call({
@@ -4808,6 +4840,8 @@ class Server:
         if not label:
             raise ToolError("Pass `label` (e.g. 'OpenAI API key') for vault `capture`.")
         kind = str(arguments.get("kind") or "api_key")
+        if kind == "login":  # `fill` would type it in place of the user's own
+            raise ToolError("`capture` keeps keys and other secrets. A login is saved by `fill` or `request`.")
         remember = bool(arguments.get("remember", True))
         secret_val, host, source_kind = None, None, None
         if source in self.browsers:
@@ -4822,6 +4856,7 @@ class Server:
             source_kind = captured.get("source")
         elif source == "app" or arguments.get("app"):
             app_name = arguments.get("app")
+            self.refuse_browser(app_name)
             title = arguments.get("window")
             app_name = self.use(app_name, title)
             window = self.window_id(app_name, title) if title else None
@@ -4860,6 +4895,7 @@ class Server:
             "length": len(secret_val),
             "source": source_kind,
             "remembered": remember,
+            **self.new_id(arguments, stored.get("entry")),
         }, ensure_ascii=False)}]
 
     def vault_paste(self, arguments):
@@ -4908,6 +4944,7 @@ class Server:
             }, ensure_ascii=False)}]
 
         if dest == "app":
+            self.refuse_browser(arguments.get("app"))
             app = self.use(arguments.get("app"), arguments.get("window"))
             title = arguments.get("window")
             window = self.window_id(app, title) if title else None
