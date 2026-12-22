@@ -678,7 +678,7 @@ While an agent works through UCU's tools, the vault holds to these:
   key an agent captures and a code for one use each get an id of their own, which the tool returns.
 - The title of an `ask_user` prompt is the agent's wording, and a key the agent passes with it is kept apart from
   what the vault and sign-in remember, so such a prompt never stands for one of those. Among approval prompts,
-  **Always** for a sign-in is offered only by one whose own title asks for it, such as `"Continue with Google"`. The
+  **Always** for a sign-in is offered only by one whose title is that sign-in, such as `"Continue with Google"`. The
   login form remembers a site's way to sign in too: one pick there, such as Google or a passkey, is used on that site
   without asking from then on, unless you clear the form's **Remember** box first.
 - A prompt says what it asks. A provider's logo takes the place of the title only where the title is a sign-in with

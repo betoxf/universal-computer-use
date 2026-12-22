@@ -129,11 +129,10 @@ func slugify(_ text: String) -> String {
     return trimmed.isEmpty ? "secret-\(Int(Date().timeIntervalSince1970))" : String(trimmed.prefix(48))
 }
 
-// The provider a prompt asks to sign in with, when its title is one such as `Click "Continue with Google"`. With
-// `alone`, only when the title says nothing else.
-func oauthProvider(inTitle title: String, alone: Bool = false) -> String? {
-    let signIn = #"(?:continue|sign\s*in|log\s*in)\s+with\s+(google|apple|github|microsoft)"#
-    let pattern = alone ? #"^\W*(?:click\W+)?"# + signIn + #"\W*$"# : #"\b"# + signIn + #"\b"#
+// The provider a prompt asks to sign in with, when its title is a sign-in and nothing else, such as `Click "Continue
+// with Google"`. Such a prompt shows the provider's logo, and "Always" in it is for that sign-in.
+func oauthProvider(inTitle title: String) -> String? {
+    let pattern = #"^\W*(?:click\W+)?(?:continue|sign\s*in|log\s*in)\s+with\s+(google|apple|github|microsoft)\W*$"#
     guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
           let match = regex.firstMatch(in: title, range: NSRange(title.startIndex..., in: title)),
           let found = Range(match.range(at: 1), in: title) else { return nil }
@@ -1995,7 +1994,7 @@ final class InteractiveRequest {
     // The provider's logo a prompt shows in place of its title. It stands for signing in with that provider and for
     // nothing else, so any other prompt shows its title, whoever it mentions.
     func logoProvider(title: String) -> String? {
-        namesSecret ? nil : oauthProvider(inTitle: title, alone: true)
+        namesSecret ? nil : oauthProvider(inTitle: title)
     }
 
     func finish(_ decision: IslandDecision) {
@@ -5564,7 +5563,7 @@ final class IslandDaemon {
                                 detail: actionDetail,
                                 badge: destinationLabel,
                                 canShow: (req["can_show"] as? Bool) ?? false,
-                                canRemember: entry.kind != "login",  // one of those is asked about each time
+                                canRemember: entry.kind != "login" && entry.autoApprove,  // others are asked each time
                                 rememberLabel: "Always allow for \(destinationLabel)",
                                 canRememberGlobal: false,
                                 globalLabel: "",

@@ -313,9 +313,10 @@ class FileDestinationTest(unittest.TestCase):
         island = Island(self).start()
         island.store("vpn", "vpn-password-1234", kind="login")  # saved for no site and no app
         island.store("openai", "sk-proj-supersecret987654", kind="api_key")
-        for entry in ("vpn", "openai"):
+        island.store("root", "sk-root-abcdef123456", kind="api_key", auto_approve=False)
+        for entry in ("vpn", "openai", "root"):
             island.resolve(entry, target_app="Tunnel")
-        self.assertEqual([prompt["can_remember"] for prompt in island.asked()], [False, True])
+        self.assertEqual([prompt["can_remember"] for prompt in island.asked()], [False, True, False])
 
     def test_a_login_does_not_go_to_a_file_by_naming_its_site_too(self):
         island = Island(self).start()
@@ -561,6 +562,10 @@ class ApprovalTest(unittest.TestCase):
             island.answer("deny")
             island.send(op="approve", title=title, detail="on github.com", timeout_seconds=2)
             self.assertEqual((island.asked()[-1]["title"], island.asked()[-1]["logo"]), (title, logo))
+        # "Always" is for a sign-in where the logo says so, and an agent's words around one don't make it that.
+        island.answer("always")
+        island.send(op="approve", title="Run the tests, then continue with Google Cloud", domain="a.test")
+        self.assertEqual((island.asked()[-1]["can_remember_global"], island.remembered()), (False, []))
 
     def test_what_a_caller_writes_under_the_title_grants_nothing(self):
         island = Island(self).start()
