@@ -8,8 +8,7 @@ from pathlib import Path
 from runner.session import Tier
 from oracle import atspi_raw as raw, proc
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
-ORACLE_SCRIPT = REPO_ROOT / "scripts" / "notification-oracle.sh"
+ORACLE_SCRIPT = Path(__file__).resolve().with_name("notification-oracle.sh")
 
 
 def _script_path() -> Path:

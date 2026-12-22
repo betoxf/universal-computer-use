@@ -2,7 +2,7 @@ use agent_desktop_core::{Action, ActionRequest, DeliverySemantics, ErrorCode};
 
 use super::live_bench::Bench;
 use super::live_bench_env::qt_environment;
-use crate::tree::live::live_launch::{Launched, nonce};
+use crate::tree::test_support::live_launch::{Launched, nonce};
 
 const APP: &str = r#"
 import json, pathlib, sys
@@ -35,7 +35,7 @@ app.exec()
 "#;
 
 #[test]
-#[ignore = "drives Qt in scripts/private-session.sh --wm"]
+#[ignore = "drives Qt in tests/e2e-linux/session/private-session.sh --wm"]
 fn combo_popup_highlight_is_not_a_committed_value_but_plain_rows_remain_selectable() {
     let mut launched = Launched::new();
     let tag = nonce("combo-selection");

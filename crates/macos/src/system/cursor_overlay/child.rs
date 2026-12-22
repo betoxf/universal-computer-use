@@ -1,7 +1,7 @@
 use agent_desktop_core::{
-    AdapterError, CURSOR_IDLE_REST_MS, CursorMotion, CursorMotionProfile, CursorOverlayConfig,
-    CursorOverlayControl, CursorOverlayInstruction, CursorOverlayStyle, CursorPhase, CursorPose,
-    ErrorCode, Point,
+    AdapterError, CursorMotion, CursorMotionProfile, CursorOverlayConfig, CursorOverlayControl,
+    CursorOverlayInstruction, CursorOverlayStyle, CursorPhase, CursorPose, ErrorCode, Point,
+    RestState,
 };
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -21,7 +21,8 @@ struct OverlayState {
     motion: CursorMotionProfile,
     moves: u64,
     at: Option<Point>,
-    resting: bool,
+    dragging: bool,
+    rest: RestState,
 }
 
 pub(crate) fn entry_from_env() -> Option<Result<(), AdapterError>> {
@@ -45,6 +46,7 @@ fn run() -> Result<(), AdapterError> {
     if !handle(&initial, &mut state)? {
         return cleanup(socket);
     }
+    state.rest.restart();
     let listener = UnixListener::bind(&socket).map_err(|error| {
         AdapterError::internal("Could not bind the cursor overlay session socket")
             .with_platform_detail(error.to_string())
@@ -57,8 +59,7 @@ fn run() -> Result<(), AdapterError> {
         AdapterError::internal("Could not configure the cursor overlay session socket")
             .with_platform_detail(error.to_string())
     })?;
-    let mut quiet_since = std::time::Instant::now();
-    let mut checked_session = quiet_since;
+    let mut checked_session = std::time::Instant::now();
     loop {
         if checked_session.elapsed() >= Duration::from_secs(1) {
             if !session_active(initial.session_id(), initial.agent_id()) {
@@ -87,15 +88,14 @@ fn run() -> Result<(), AdapterError> {
                     let _ = stream.write_all(&[1]);
                     return Ok(());
                 }
-                if state.resting && control.is_caret_follow() {
+                if state.rest.is_off_screen() && control.is_caret_follow() {
                     let _ = stream.write_all(&[1]);
                     continue;
                 }
-                quiet_since = std::time::Instant::now();
-                if std::mem::take(&mut state.resting) {
-                    bridge::show();
-                }
                 let outcome = handle(&control, &mut state);
+                if outcome.is_ok() && !control.is_hide() {
+                    state.rest.restart();
+                }
                 if outcome.is_ok() && control.expects_acknowledgement() {
                     let _ = stream.write_all(&[1]);
                 }
@@ -105,12 +105,9 @@ fn run() -> Result<(), AdapterError> {
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 bridge::idle();
-                if !state.resting
-                    && !bridge::drag_active()
-                    && quiet_since.elapsed().as_millis() >= u128::from(CURSOR_IDLE_REST_MS)
-                {
+                if !bridge::drag_active() && state.rest.is_due() {
                     bridge::rest();
-                    state.resting = true;
+                    state.rest.rest();
                 }
                 wait_for_connection(&listener, Duration::from_millis(8));
             }
@@ -149,18 +146,22 @@ fn handle(control: &CursorOverlayControl, state: &mut OverlayState) -> Result<bo
     if control.is_disable() {
         return Ok(false);
     }
+    if control.is_hide() || control.is_show() {
+        if control.is_hide() && state.dragging {
+            state.rest.hide();
+            bridge::hide();
+        }
+        if control.is_show() && state.rest.observe(control) {
+            bridge::show();
+        }
+        apply_landing_memory(control, state, None);
+        return Ok(true);
+    }
+    if state.rest.observe(control) {
+        bridge::show();
+    }
     if let Some(image_changed) = absorb_settings(control, state) {
         bridge::apply_style(&state.style, image_changed);
-    }
-    if control.is_hide() {
-        bridge::hide();
-        apply_landing_memory(control, state, None);
-        return Ok(true);
-    }
-    if control.is_show() {
-        bridge::show();
-        apply_landing_memory(control, state, None);
-        return Ok(true);
     }
     let owned;
     let instruction = if let Some(instruction) = control.instruction() {
@@ -210,7 +211,9 @@ fn apply_landing_memory(
     instruction: Option<&CursorOverlayInstruction>,
 ) {
     if control.is_hide() {
-        state.at = None;
+        if std::mem::take(&mut state.dragging) {
+            state.at = None;
+        }
         return;
     }
     if control.is_show() {
@@ -222,7 +225,8 @@ fn apply_landing_memory(
     if bridge::is_caret(instruction) {
         return;
     }
-    state.at = Some(if instruction.phase() == CursorPhase::Drag {
+    state.dragging = instruction.phase() == CursorPhase::Drag;
+    state.at = Some(if state.dragging {
         instruction
             .drag_from()
             .unwrap_or(instruction.destination())

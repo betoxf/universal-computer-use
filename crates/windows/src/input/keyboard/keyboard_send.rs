@@ -28,8 +28,25 @@ pub(crate) struct KeyboardInputEvent {
     pub(crate) flags: u32,
 }
 
-pub(crate) fn post_keyboard_inputs(events: &[KeyboardInputEvent]) {
-    imp::post_keyboard_inputs(events);
+/// What one `SendInput` call reported: the events it accepted and the Win32
+/// error it left, so a short post can name its own cause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Posted {
+    pub(crate) accepted: u32,
+    pub(crate) last_error: u32,
+}
+
+#[cfg(test)]
+impl KeyboardInputEvent {
+    /// The UTF-16 unit this event presses, when it is a key-down rather than
+    /// the key-up that follows it.
+    pub(crate) fn pressed_unit(&self) -> Option<u16> {
+        (self.flags & 0x0002 == 0).then_some(self.scan)
+    }
+}
+
+pub(crate) fn post_keyboard_inputs(events: &[KeyboardInputEvent]) -> Posted {
+    imp::post_keyboard_inputs(events)
 }
 
 pub(crate) fn key_is_down(vk: u16) -> bool {
@@ -38,16 +55,20 @@ pub(crate) fn key_is_down(vk: u16) -> bool {
 
 #[cfg(target_os = "windows")]
 mod imp {
-    use super::KeyboardInputEvent;
+    use super::{KeyboardInputEvent, Posted};
 
-    pub(super) fn post_keyboard_inputs(events: &[KeyboardInputEvent]) {
+    pub(super) fn post_keyboard_inputs(events: &[KeyboardInputEvent]) -> Posted {
         #[cfg(test)]
         {
             super::keyboard_send_fake_sink::record(events);
+            Posted {
+                accepted: u32::try_from(events.len()).unwrap_or(u32::MAX),
+                last_error: 0,
+            }
         }
         #[cfg(not(test))]
         {
-            native::send(events);
+            native::send(events)
         }
     }
 
@@ -64,22 +85,30 @@ mod imp {
 
     #[cfg(not(test))]
     mod native {
-        use super::KeyboardInputEvent;
+        use super::{KeyboardInputEvent, Posted};
+        use windows_sys::Win32::Foundation::GetLastError;
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
             GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, SendInput,
         };
 
-        pub(super) fn send(events: &[KeyboardInputEvent]) {
+        pub(super) fn send(events: &[KeyboardInputEvent]) -> Posted {
             if events.is_empty() {
-                return;
+                return Posted {
+                    accepted: 0,
+                    last_error: 0,
+                };
             }
             let raw: Vec<INPUT> = events.iter().copied().map(to_raw).collect();
-            unsafe {
+            let accepted = unsafe {
                 SendInput(
                     raw.len() as u32,
                     raw.as_ptr(),
                     core::mem::size_of::<INPUT>() as i32,
-                );
+                )
+            };
+            Posted {
+                accepted,
+                last_error: unsafe { GetLastError() },
             }
         }
 
@@ -107,9 +136,14 @@ mod imp {
 
 #[cfg(not(target_os = "windows"))]
 mod imp {
-    use super::KeyboardInputEvent;
+    use super::{KeyboardInputEvent, Posted};
 
-    pub(super) fn post_keyboard_inputs(_events: &[KeyboardInputEvent]) {}
+    pub(super) fn post_keyboard_inputs(events: &[KeyboardInputEvent]) -> Posted {
+        Posted {
+            accepted: u32::try_from(events.len()).unwrap_or(u32::MAX),
+            last_error: 0,
+        }
+    }
 
     pub(super) fn key_is_down(_vk: u16) -> bool {
         false

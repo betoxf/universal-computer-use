@@ -1,80 +1,46 @@
-use crate::tree::placement::visibility::{placed_states, settled_by_read};
-use agent_desktop_core::{
-    AdapterError, Deadline, ElementState, ErrorCode, LiveElement, NativeHandle, Rect,
-};
+use std::sync::Arc;
+
+use agent_desktop_core::{AdapterError, Deadline, ElementState, LiveElement, NativeHandle};
 use zbus::Connection;
 
-use super::live_read::live_offscreen::{global_position, placement};
-use super::live_read::live_project::{
-    live_actions, live_bounds, live_element, live_state, live_value, pointer_rect,
+use crate::system::display::session_capabilities::SessionCapabilities;
+
+use super::live_read::live_judge::{
+    judge_read, needs_parent_check, pointer_projection, retain_menu_object,
 };
-use super::menu::menu_context::MenuContext;
+use super::live_read::live_offscreen::{
+    global_position, placement, pointer_placement, transform_placement,
+};
+use super::live_read::live_project::{live_element, live_state, live_value};
+use super::live_read::reader_scope::with_reader;
 use super::observe::node_evidence::{NodeEvidence, read_evidence};
 use super::placement::Placement;
-use super::properties::liveness::Liveness;
-use super::properties::read_purpose::ReadPurpose;
-use super::resolve::resolve_errors::{
-    object_gone, owner_unreachable, settle_gone, stopped_app, stopped_aware, window_tied,
-};
-use super::{AtspiElement, atspi_element};
+use super::placement::visibility::settled_by_read;
+use super::properties::field::ReadPurpose;
+use super::resolve::resolve_errors::stopped_aware_timeout;
+use super::{AtspiElement, Extents, atspi_element};
+use crate::system::x11::{MonitorFault, PendingRead, X11Monitor};
 use crate::system::{SharedBus, within};
+use crate::tree::capabilities::inner_toggle::{INNER_TOGGLE_SCAN, is_container, is_inner_toggle};
+use crate::tree::list_children;
 
-/// What one live read needs from the bus. The bus implements it; a test
-/// substitutes in-memory nodes and counts the reads.
-pub(crate) trait NodeReader {
-    fn read(&mut self, element: &AtspiElement) -> Result<NodeEvidence, AdapterError>;
-    fn native_tree(
-        &mut self,
-        _element: &AtspiElement,
-        _deadline: Deadline,
-    ) -> Result<super::Walk<super::ObservedRead>, AdapterError> {
-        Err(AdapterError::not_supported("modal tree observation"))
-    }
-    fn is_verified_shell(&mut self, _element: &AtspiElement, _deadline: Deadline) -> bool {
-        false
-    }
-    fn top_levels(
-        &mut self,
-        _element: &AtspiElement,
-        _deadline: Deadline,
-    ) -> Result<Vec<AtspiElement>, AdapterError> {
-        Err(AdapterError::not_supported("modal window observation"))
-    }
-    fn parent_lacks(&mut self, _element: &AtspiElement) -> bool {
-        false
-    }
-    fn stopped_app(&mut self, pid: u32) -> Option<String>;
-    /// Where the node sits in its window, read once.
-    fn placement(&mut self, element: &AtspiElement, deadline: Deadline) -> Placement;
-    /// Whether the node's toolkit reports global screen positions.
-    fn global_position(&mut self, element: &AtspiElement, deadline: Deadline) -> bool;
-    /// The freshly observed context of the popup owning a resolved menu
-    /// target, including incomplete evidence that must fail identity matching.
-    fn menu_context(
-        &mut self,
-        _element: &AtspiElement,
-        _deadline: Deadline,
-    ) -> Result<Option<MenuContext>, AdapterError> {
-        Ok(None)
-    }
-}
-
-pub(super) struct BusReader<'a> {
+pub(crate) struct BusReader<'a> {
     bus: &'a SharedBus,
+    caps: Option<&'a Arc<SessionCapabilities>>,
     connection: &'a Connection,
     deadline: Deadline,
     purpose: ReadPurpose,
 }
 
-impl NodeReader for BusReader<'_> {
-    fn read(&mut self, element: &AtspiElement) -> Result<NodeEvidence, AdapterError> {
+impl BusReader<'_> {
+    pub(crate) fn read(&mut self, element: &AtspiElement) -> Result<NodeEvidence, AdapterError> {
         within(
             self.deadline,
             read_evidence(self.connection, element, self.purpose),
         )
     }
 
-    fn native_tree(
+    pub(crate) fn native_tree(
         &mut self,
         element: &AtspiElement,
         deadline: Deadline,
@@ -82,13 +48,13 @@ impl NodeReader for BusReader<'_> {
         super::walk::walker::walk_native_tree(self.bus, element, deadline)
     }
 
-    fn is_verified_shell(&mut self, element: &AtspiElement, deadline: Deadline) -> bool {
+    pub(crate) fn is_verified_shell(&mut self, element: &AtspiElement, deadline: Deadline) -> bool {
         crate::system::shell::is_shell_element(element)
             && crate::system::shell::identity::find_root(self.bus, deadline)
                 .is_ok_and(|root| root.bus_name == element.bus_name())
     }
 
-    fn top_levels(
+    pub(crate) fn top_levels(
         &mut self,
         element: &AtspiElement,
         deadline: Deadline,
@@ -115,28 +81,34 @@ impl NodeReader for BusReader<'_> {
         })
     }
 
-    fn parent_lacks(&mut self, element: &AtspiElement) -> bool {
-        super::properties::absence::parent_lacks(self.connection, element, self.deadline)
+    pub(crate) fn placement(&mut self, element: &AtspiElement, deadline: Deadline) -> Placement {
+        self.caps.map_or_else(Placement::default, |caps| {
+            placement(self.bus, caps, element, deadline)
+        })
     }
 
-    fn stopped_app(&mut self, pid: u32) -> Option<String> {
-        stopped_app(pid)
-    }
-
-    fn placement(&mut self, element: &AtspiElement, deadline: Deadline) -> Placement {
-        placement(self.bus, element, deadline)
-    }
-
-    fn global_position(&mut self, element: &AtspiElement, deadline: Deadline) -> bool {
-        global_position(self.bus, element, deadline)
-    }
-
-    fn menu_context(
+    pub(crate) fn transform_placement(
         &mut self,
         element: &AtspiElement,
         deadline: Deadline,
-    ) -> Result<Option<MenuContext>, AdapterError> {
-        super::menu::menu_context::for_element(self.bus, element, deadline)
+    ) -> Placement {
+        self.caps.map_or_else(Placement::default, |caps| {
+            transform_placement(self.bus, caps, element, deadline)
+        })
+    }
+
+    pub(crate) fn pointer_placement(
+        &mut self,
+        element: &AtspiElement,
+        deadline: Deadline,
+    ) -> Placement {
+        self.caps.map_or_else(Placement::default, |caps| {
+            pointer_placement(self.bus, caps, element, deadline)
+        })
+    }
+
+    pub(crate) fn global_position(&mut self, element: &AtspiElement, deadline: Deadline) -> bool {
+        global_position(self.bus, element, deadline)
     }
 }
 
@@ -144,63 +116,20 @@ impl NodeReader for BusReader<'_> {
 /// application that left and a destroyed object are a settled `STALE_REF`; a
 /// node that did not answer is a timeout, `APP_UNRESPONSIVE` when `/proc`
 /// shows its process stopped.
-pub(crate) fn read_live<R: NodeReader>(
-    reader: &mut R,
+pub(crate) fn read_live(
+    reader: &mut BusReader<'_>,
     handle: &NativeHandle,
 ) -> Result<NodeEvidence, AdapterError> {
     let element = atspi_element(handle)?;
     let pid = element.frame().map_or_else(|| element.pid(), |f| f.pid());
-    let outcome = reader.read(element).and_then(|node| match node.liveness {
-        Liveness::Alive
-            if node
-                .read
-                .node
-                .traits
-                .states
-                .present()
-                .is_some_and(|words| words.iter().all(|word| *word == 0))
-                && reader.parent_lacks(element) =>
-        {
-            Err(object_gone())
-        }
-        Liveness::Alive => Ok(node),
-        Liveness::TimedOut => Err(AdapterError::timeout(
-            "The accessible object did not answer in time",
-        )),
-        Liveness::ObjectGone => Err(object_gone()),
-        Liveness::AppGone => Err(owner_unreachable(pid)),
-    });
-    outcome.map_err(|error| {
-        let error = settle_gone(error, pid);
-        if error.code == ErrorCode::Timeout {
-            let stopped = reader.stopped_app(pid);
-            stopped_aware(error, stopped.as_deref())
-        } else {
-            error
-        }
-    })
+    let outcome = reader.read(element);
+    let lacks = outcome.as_ref().is_ok_and(needs_parent_check)
+        && super::properties::absence::parent_lacks(reader.connection, element, reader.deadline);
+    judge_read(outcome, lacks, pid).map_err(|error| stopped_aware_timeout(error, pid))
 }
 
-pub(super) fn with_reader<T>(
-    bus: &SharedBus,
-    handle: &NativeHandle,
-    deadline: Deadline,
-    purpose: ReadPurpose,
-    project: impl FnOnce(&mut BusReader<'_>, &NativeHandle) -> Result<T, AdapterError>,
-) -> Result<T, AdapterError> {
-    atspi_element(handle)?;
-    let connection = bus.get(deadline)?.inner().clone();
-    let mut reader = BusReader {
-        bus,
-        connection: &connection,
-        deadline,
-        purpose,
-    };
-    project(&mut reader, handle)
-}
-
-pub(crate) fn state_via<R: NodeReader>(
-    reader: &mut R,
+pub(crate) fn state_via(
+    reader: &mut BusReader<'_>,
     handle: &NativeHandle,
     deadline: Deadline,
 ) -> Result<Option<ElementState>, AdapterError> {
@@ -216,8 +145,8 @@ pub(crate) fn state_via<R: NodeReader>(
 /// The one placement a live element needs, read only when the state or the
 /// bounds want it: the state wants it unless the node read already settles
 /// offscreen, the bounds want it unless the toolkit's extents are global.
-pub(crate) fn element_via<R: NodeReader>(
-    reader: &mut R,
+pub(crate) fn element_via(
+    reader: &mut BusReader<'_>,
     handle: &NativeHandle,
     deadline: Deadline,
 ) -> Result<LiveElement, AdapterError> {
@@ -231,33 +160,65 @@ pub(crate) fn element_via<R: NodeReader>(
         reader.placement(element, deadline)
     };
     let mut live = live_element(&node.read, &node.evidence, &placed, global)?;
+    inherit_inner_click(reader, element, &node.read, &mut live, deadline);
+    closed_menu::reach_closed_menu_item(reader, element, &node.read, &placed.toolkit, &mut live);
     if element.is_menu_target() {
-        let context = reader.menu_context(element, deadline)?;
-        let object = context.map_or_else(
-            || element.object_identity(),
-            |context| context.encode(&element.object_identity()),
-        );
-        live.identity.identifiers = live.identity.identifiers.with_retained_object(object);
+        let context = super::menu::menu_context::for_element(reader.bus, element, deadline)?;
+        live = retain_menu_object(live, element, context);
     }
     Ok(live)
 }
 
-pub(crate) fn bounds_via<R: NodeReader>(
-    reader: &mut R,
-    handle: &NativeHandle,
+/// Records the click a container button inherits from the toggle it wraps,
+/// so an action aimed at the container finds the action its click performs.
+fn inherit_inner_click(
+    reader: &mut BusReader<'_>,
+    element: &AtspiElement,
+    node: &crate::tree::ObservedRead,
+    live: &mut LiveElement,
     deadline: Deadline,
-) -> Result<Option<Rect>, AdapterError> {
-    let node = read_live(reader, handle)?;
-    let element = atspi_element(handle)?;
-    if reader.global_position(element, deadline) {
-        return Ok(live_bounds(&node.read));
+) {
+    let container = is_container(node.node.traits.role.present().copied(), &node.node.actions);
+    if !container || !advertises_click(reader, element, deadline) {
+        return;
     }
-    let placed = reader.placement(element, deadline);
-    Ok(pointer_rect(&node.read, &placed))
+    let click = agent_desktop_core::actions::capability::CLICK;
+    if !live.available_actions.iter().any(|action| action == click) {
+        live.available_actions.push(click.to_owned());
+    }
 }
 
-pub(crate) fn pointer_via<R: NodeReader>(
-    reader: &mut R,
+/// Whether the application answers a container button's click through a child
+/// toggle. The children are listed once, inside the deadline, and the first
+/// answer decides.
+fn advertises_click(
+    reader: &mut BusReader<'_>,
+    element: &AtspiElement,
+    deadline: Deadline,
+) -> bool {
+    let Ok(children) = within(deadline, async {
+        list_children(reader.connection, element).await
+    }) else {
+        return false;
+    };
+    for (owner, path) in children.into_iter().take(INNER_TOGGLE_SCAN) {
+        let mut child = AtspiElement::new(owner, path, element.pid());
+        child.set_ancestry(crate::tree::element::ancestry::child(element, None));
+        let Ok(node) = reader.read(&child) else {
+            continue;
+        };
+        if is_inner_toggle(
+            node.read.node.traits.role.present().copied(),
+            &node.read.node.actions,
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn pointer_via(
+    reader: &mut BusReader<'_>,
     handle: &NativeHandle,
     deadline: Deadline,
 ) -> Result<agent_desktop_core::PointerObservation, AdapterError> {
@@ -269,25 +230,17 @@ pub(crate) fn pointer_via<R: NodeReader>(
     } else {
         reader.placement(element, deadline)
     };
-    let bounds = if global {
-        live_bounds(&node.read)
-    } else {
-        pointer_rect(&node.read, &placed)
-    };
-    if bounds.is_none() && placed.tie.is_some() {
-        return Err(window_tied());
-    }
-    let states = placed_states(&node.read, &node.evidence, &placed)?.states;
-    Ok(agent_desktop_core::PointerObservation { bounds, states })
+    pointer_projection(&node, &placed, global)
 }
 
 pub(crate) fn observe_pointer(
     bus: &SharedBus,
+    caps: &Arc<SessionCapabilities>,
     handle: &NativeHandle,
     deadline: Deadline,
 ) -> Result<agent_desktop_core::PointerObservation, AdapterError> {
     with_reader(
-        bus,
+        (bus, Some(caps)),
         handle,
         deadline,
         ReadPurpose::Bounds,
@@ -297,11 +250,12 @@ pub(crate) fn observe_pointer(
 
 pub(crate) fn get_live_value(
     bus: &SharedBus,
+    caps: &Arc<SessionCapabilities>,
     handle: &NativeHandle,
     deadline: Deadline,
 ) -> Result<Option<String>, AdapterError> {
     with_reader(
-        bus,
+        (bus, Some(caps)),
         handle,
         deadline,
         ReadPurpose::Value,
@@ -311,11 +265,12 @@ pub(crate) fn get_live_value(
 
 pub(crate) fn get_live_state(
     bus: &SharedBus,
+    caps: &Arc<SessionCapabilities>,
     handle: &NativeHandle,
     deadline: Deadline,
 ) -> Result<Option<ElementState>, AdapterError> {
     with_reader(
-        bus,
+        (bus, Some(caps)),
         handle,
         deadline,
         ReadPurpose::State,
@@ -323,27 +278,14 @@ pub(crate) fn get_live_state(
     )
 }
 
-pub(crate) fn get_live_actions(
-    bus: &SharedBus,
-    handle: &NativeHandle,
-    deadline: Deadline,
-) -> Result<Option<Vec<String>>, AdapterError> {
-    with_reader(
-        bus,
-        handle,
-        deadline,
-        ReadPurpose::Actions,
-        |reader, handle| live_actions(&read_live(reader, handle)?.evidence).map(Some),
-    )
-}
-
 pub(crate) fn get_live_element(
     bus: &SharedBus,
+    caps: &Arc<SessionCapabilities>,
     handle: &NativeHandle,
     deadline: Deadline,
 ) -> Result<LiveElement, AdapterError> {
     with_reader(
-        bus,
+        (bus, Some(caps)),
         handle,
         deadline,
         ReadPurpose::Element,
@@ -351,30 +293,18 @@ pub(crate) fn get_live_element(
     )
 }
 
-pub(crate) fn get_element_bounds(
-    bus: &SharedBus,
-    handle: &NativeHandle,
-    deadline: Deadline,
-) -> Result<Option<Rect>, AdapterError> {
-    with_reader(
-        bus,
-        handle,
-        deadline,
-        ReadPurpose::Bounds,
-        |reader, handle| bounds_via(reader, handle, deadline),
-    )
-}
-
+mod closed_menu;
+pub(crate) mod live_caret;
+pub(crate) mod live_judge;
 pub(crate) mod live_offscreen;
 pub(crate) mod live_project;
 pub(crate) mod pointer_refusal;
-#[cfg(test)]
-#[path = "live_read_tests.rs"]
-mod tests;
-
+mod popup_owner;
+pub(crate) use pointer_refusal::get_element_bounds;
 #[cfg(test)]
 #[path = "live_menu_tests.rs"]
 mod menu_tests;
+pub(crate) mod reader_scope;
 
 #[cfg(test)]
 #[path = "live_popup_bounds_tests.rs"]
@@ -383,3 +313,13 @@ mod popup_bounds_tests;
 #[cfg(test)]
 #[path = "live_modal_tests.rs"]
 mod modal_tests;
+
+pub(crate) fn display_bounds(
+    pending: PendingRead<Result<Vec<X11Monitor>, MonitorFault>>,
+    deadline: Deadline,
+) -> Option<Vec<Extents>> {
+    match pending.finish(deadline) {
+        Some(Ok(monitors)) => Some(monitors.into_iter().map(|monitor| monitor.bounds).collect()),
+        _ => None,
+    }
+}

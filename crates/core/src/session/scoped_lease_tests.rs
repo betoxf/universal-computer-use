@@ -3,7 +3,7 @@
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use super::{Deadline, ErrorCode, acquire_scoped_at};
+use super::{Deadline, ErrorCode, acquire_unix_interaction_lease_for as acquire_scoped_at};
 use crate::ProcessId;
 use crate::session::lease_scope::InteractionLeaseScope;
 
@@ -115,24 +115,9 @@ fn the_machine_lock_excludes_app_locks() {
 fn a_crashed_app_holder_releases_its_lock() {
     let _guard = super::exclusive_test_lock();
     let root = test_root("crash");
-    let ready = root.join("ready");
     let held = notes(4242);
     let other = mail(7);
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .arg("--exact")
-        .arg("session::interaction_lease::scoped_tests::subprocess_app_holder")
-        .arg("--nocapture")
-        .env("AGENT_DESKTOP_APP_LOCK_READY", &ready)
-        .env("AGENT_DESKTOP_APP_LOCK_ROOT", &root)
-        .env("AGENT_DESKTOP_APP_LOCK_BUNDLE", "com.example.notes")
-        .env("AGENT_DESKTOP_APP_LOCK_PID", "4242")
-        .stdin(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    assert!(
-        wait_for_marker(&ready),
-        "subprocess did not acquire the application lease"
-    );
+    let mut child = hold_notes_elsewhere(&root);
     acquire_scoped_at(&other, Deadline::after(1_000).unwrap(), &root)
         .expect("a different application must run while the holder is alive");
     let error = match acquire_scoped_at(&held, Deadline::after(40).unwrap(), &root) {
@@ -146,6 +131,27 @@ fn a_crashed_app_holder_releases_its_lock() {
     acquire_scoped_at(&held, Deadline::after(1_000).unwrap(), &root)
         .expect("a killed holder must release the application lease");
     std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Another process that holds the lease of `notes(4242)` until its input ends.
+fn hold_notes_elsewhere(root: &std::path::Path) -> std::process::Child {
+    let ready = root.join("ready");
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .arg("session::interaction_lease::scoped_tests::subprocess_app_holder")
+        .arg("--nocapture")
+        .env("AGENT_DESKTOP_APP_LOCK_READY", &ready)
+        .env("AGENT_DESKTOP_APP_LOCK_ROOT", root)
+        .env("AGENT_DESKTOP_APP_LOCK_BUNDLE", "com.example.notes")
+        .env("AGENT_DESKTOP_APP_LOCK_PID", "4242")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    assert!(
+        wait_for_marker(&ready),
+        "subprocess did not acquire the application lease"
+    );
+    child
 }
 
 #[test]
@@ -197,6 +203,66 @@ fn an_app_lease_duplicate_keeps_that_app_locked_and_leaves_another_free() {
     drop(held);
     acquire_scoped_at(&notes, Deadline::after(1_000).unwrap(), &root)
         .expect("dropping the copies releases the application");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Takes the gate as another process would: past this process's own queue.
+fn pass_gate(
+    root: &std::path::Path,
+    budget_ms: u64,
+) -> Result<super::FileLock, crate::AdapterError> {
+    let path = super::interaction_lock_path_at(root)?.with_file_name(super::GATE_FILE_NAME);
+    super::FileLock::acquire(&path, Deadline::after(budget_ms).unwrap(), "gate test")
+}
+
+#[test]
+fn every_lease_waits_behind_the_gate_and_leaves_it_once_it_is_held() {
+    let _guard = super::exclusive_test_lock();
+    let root = test_root("gate");
+    for scope in [InteractionLeaseScope::global(), notes(11)] {
+        let gate = pass_gate(&root, 1_000).unwrap();
+        let error = match acquire_scoped_at(&scope, Deadline::after(40).unwrap(), &root) {
+            Ok(_) => panic!("{scope:?} went past a command that was waiting"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code, ErrorCode::Timeout);
+        drop(gate);
+        let _held = acquire_scoped_at(&scope, Deadline::after(1_000).unwrap(), &root).unwrap();
+        pass_gate(&root, 1_000).expect("a held lease keeps nobody at the gate");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// The system would give an application lease of another process the shared
+/// lock ahead of the machine-wide lease that waits for it, again and again.
+#[test]
+fn a_machine_lease_that_waits_keeps_the_gate() {
+    let _guard = super::exclusive_test_lock();
+    let root = test_root("gate-kept");
+    let mut child = hold_notes_elsewhere(&root);
+    std::thread::scope(|scope| {
+        let machine = scope.spawn(|| {
+            let global = InteractionLeaseScope::global();
+            acquire_scoped_at(&global, Deadline::after(60_000).unwrap(), &root).map(drop)
+        });
+        let until = std::time::Instant::now() + Duration::from_secs(30);
+        while pass_gate(&root, 20).is_ok() {
+            assert!(
+                std::time::Instant::now() < until && !machine.is_finished(),
+                "the machine-wide lease waited without the gate"
+            );
+        }
+        assert_eq!(
+            pass_gate(&root, 200).err().unwrap().code,
+            ErrorCode::Timeout
+        );
+        drop(child.stdin.take());
+        machine
+            .join()
+            .unwrap()
+            .expect("the machine-wide lease is next");
+    });
+    reap_child(&mut child, Duration::from_secs(60));
     std::fs::remove_dir_all(root).unwrap();
 }
 

@@ -11,13 +11,13 @@ fn a_nameless_positive_area_ref_allocated_with_bounds_hidden_keeps_its_only_iden
     let mut refmap = RefMap::new();
     let config = RefAllocConfig {
         capture: None,
-        options: crate::refs::ref_alloc_options::RefAllocOptions {
+        options: crate::refs::ref_alloc_config::RefAllocOptions {
             include_bounds: false,
             interactive_only: false,
             compact: false,
             force_renderer_accessibility: false,
         },
-        source: crate::refs::ref_alloc_source::RefAllocSource {
+        source: crate::refs::ref_alloc_config::RefAllocSource {
             pid: crate::ProcessId::new(7),
             app: Some("Finder"),
             window_id: Some("w-42"),
@@ -26,7 +26,7 @@ fn a_nameless_positive_area_ref_allocated_with_bounds_hidden_keeps_its_only_iden
             process_instance: Some("test-instance"),
             surface: crate::adapter::SnapshotSurface::Window,
         },
-        scope: crate::refs::ref_alloc_scope::RefAllocScope {
+        scope: crate::refs::ref_alloc_config::RefAllocScope {
             root_ref_id: None,
             path_prefix: &[],
         },
@@ -59,13 +59,13 @@ fn a_ref_with_its_own_identity_still_has_its_rect_stripped() {
     let mut refmap = RefMap::new();
     let config = RefAllocConfig {
         capture: None,
-        options: crate::refs::ref_alloc_options::RefAllocOptions {
+        options: crate::refs::ref_alloc_config::RefAllocOptions {
             include_bounds: false,
             interactive_only: false,
             compact: false,
             force_renderer_accessibility: false,
         },
-        source: crate::refs::ref_alloc_source::RefAllocSource {
+        source: crate::refs::ref_alloc_config::RefAllocSource {
             pid: crate::ProcessId::new(7),
             app: Some("Finder"),
             window_id: Some("w-42"),
@@ -74,7 +74,7 @@ fn a_ref_with_its_own_identity_still_has_its_rect_stripped() {
             process_instance: Some("test-instance"),
             surface: crate::adapter::SnapshotSurface::Window,
         },
-        scope: crate::refs::ref_alloc_scope::RefAllocScope {
+        scope: crate::refs::ref_alloc_config::RefAllocScope {
             root_ref_id: None,
             path_prefix: &[],
         },

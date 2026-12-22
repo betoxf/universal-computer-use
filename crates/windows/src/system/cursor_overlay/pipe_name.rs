@@ -21,11 +21,13 @@ use std::path::Path;
 /// the generation without also handing the previous one to the retirement
 /// sweep, so a renderer still drawing under it cannot be forgotten.
 ///
-/// With only the live generation in the ledger, the retired set is empty and the sweep is a no-op.
-/// That is the correct state for a protocol that has never changed, and it is
-/// said out loud rather than left to be discovered: the sweep costs nothing
-/// until the first append and does its work from the moment there is one.
-pub(crate) const PROTOCOL_GENERATIONS: [&str; 1] = ["w1"];
+/// `w2` displaced `w1` when an instruction gained the `arrival` field that
+/// names the target process. `w3` displaced `w2` when `Enable` and `Present`
+/// gained `rest_ms`. Each older renderer denies unknown fields and refuses a
+/// control carrying a field it does not know, so the sweep ends whatever an
+/// earlier generation left running and discovery still lists its per-agent
+/// pipes.
+pub(crate) const PROTOCOL_GENERATIONS: [&str; 3] = ["w1", "w2", "w3"];
 
 /// The generation this build speaks. A child whose marker names a different
 /// one refuses to serve, and its pipe name differs, so a stale renderer is
@@ -81,27 +83,52 @@ pub(crate) fn pipe_name_for_generation(
     }
 }
 
-/// What every one of a session's agent endpoints begins with, without the
-/// pipe prefix that enumeration does not report.
+/// What every one of a session's agent endpoints of `generation` begins with,
+/// without the pipe prefix that enumeration does not report.
 ///
 /// Discovery matches on this rather than on a list of agent ids, because those
 /// ids belong to whoever started the renderers and nothing here is told them.
 /// A `Disable` names no agent by design, so stopping a session means stopping
 /// whatever answers under its prefix.
-pub(crate) fn session_prefix(root: &Path, session_id: &str) -> String {
+pub(crate) fn session_prefix_for_generation(
+    root: &Path,
+    session_id: &str,
+    generation: &str,
+) -> String {
     format!(
         "agent-desktop-cursor-{:016x}-",
-        endpoint_hash(root, session_id, PROTOCOL_GENERATION)
+        endpoint_hash(root, session_id, generation)
     )
+}
+
+/// The agent endpoint prefixes of every generation in the ledger, so discovery
+/// reaches a pipe a retired renderer still serves rather than only this
+/// build's. Stopping a session has to stop all of it.
+pub(crate) fn session_prefixes(root: &Path, session_id: &str) -> Vec<String> {
+    session_prefixes_for_generations(root, session_id, &PROTOCOL_GENERATIONS)
+}
+
+pub(crate) fn retired_session_prefixes(root: &Path, session_id: &str) -> Vec<String> {
+    session_prefixes_for_generations(root, session_id, retired_generations(&PROTOCOL_GENERATIONS))
+}
+
+fn session_prefixes_for_generations(
+    root: &Path,
+    session_id: &str,
+    generations: &[&str],
+) -> Vec<String> {
+    generations
+        .iter()
+        .map(|generation| session_prefix_for_generation(root, session_id, generation))
+        .collect()
 }
 
 /// The generations a renderer may still be drawing under that this build can
 /// no longer talk to: every entry of the ledger but the last.
 ///
 /// Takes the ledger rather than reading the shipped one, so the promotion rule
-/// — appending retires the entry it displaces — is provable against a ledger
-/// with more than one generation in it, which the shipped one need not
-/// have.
+/// — appending retires the entry it displaces — is provable against a ledger a
+/// test writes itself.
 pub(crate) fn retired_generations<'a>(ledger: &'a [&'static str]) -> &'a [&'static str] {
     ledger.split_last().map_or(&[], |(_, earlier)| earlier)
 }

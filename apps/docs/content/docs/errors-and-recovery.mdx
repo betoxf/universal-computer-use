@@ -1,14 +1,14 @@
 ---
 title: Errors and recovery
 navTitle: Errors and recovery
-description: The error object, all 16 error codes, delivery and retry dispositions, recovery strategies, and when it is safe to retry.
+description: The error object, all 19 error codes, delivery and retry dispositions, recovery strategies, and when it is safe to retry.
 ---
 
 A failed command prints an envelope with `ok: false` and exits `1` (or `2` for a parse error). Branch on `error.code` and `error.disposition`, never on `message` or `suggestion`, whose wording can change. Before you retry or substitute an action, read `error.disposition.retry`.
 
 ```json
 {
-  "version": "2.6",
+  "version": "2.7",
   "ok": false,
   "command": "click",
   "error": {
@@ -32,7 +32,7 @@ A failed command prints an envelope with `ok: false` and exits `1` (or `2` for a
     <tr><th>Field</th><th>Present</th><th>Meaning</th></tr>
   </thead>
   <tbody>
-    <tr><td><code>code</code></td><td>always</td><td>One of the 16 codes below.</td></tr>
+    <tr><td><code>code</code></td><td>always</td><td>One of the 19 codes below.</td></tr>
     <tr><td><code>message</code></td><td>always</td><td>Human-readable text. Not a stable interface.</td></tr>
     <tr><td><code>disposition</code></td><td>always</td><td>What the failure says about delivery and retry. See <a href="#disposition">Disposition</a>.</td></tr>
     <tr><td><code>suggestion</code></td><td>when set</td><td>A hint for a person or an agent. Check any command it names before you run it.</td></tr>
@@ -53,6 +53,7 @@ A failed command prints an envelope with `ok: false` and exits `1` (or `2` for a
     <tr><td><code>ELEMENT_NOT_FOUND</code></td><td>No element matched the ref or query, or a requested surface is absent.</td><td>Read <code>details.kind</code> and <code>details.surface</code>. For an absent menu, open the menu first; otherwise check the UI before refreshing a ref.</td></tr>
     <tr><td><code>APP_NOT_FOUND</code></td><td>No matching application process exists.</td><td>Check the name with <code>list-apps</code>. Run <code>launch</code> if it is not running.</td></tr>
     <tr><td><code>ACTION_FAILED</code></td><td>The action was rejected or blocked, or its observed result contradicted the request.</td><td>Read <code>details</code> and <code>disposition.retry</code>. It never carries <code>recovery</code>.</td></tr>
+    <tr><td><code>TEXT_DROPPED</code></td><td>Typed text stopped short after a chunk lost characters that one tail retype could not recover.</td><td>Read the field and retype only the missing text. Partial text may have landed, so do not repeat the whole command.</td></tr>
     <tr><td><code>ACTION_NOT_SUPPORTED</code></td><td>The target, or this platform for this input, does not expose the requested action.</td><td>Use a different command or element. Repeating it fails the same way.</td></tr>
     <tr><td><code>STALE_REF</code></td><td>The ref no longer matches a live element.</td><td>Take a fresh snapshot and use the new ref. See <a href="/desktop/snapshots-and-refs">Snapshots and refs</a>.</td></tr>
     <tr><td><code>AMBIGUOUS_TARGET</code></td><td>Several live elements, windows, or app instances match, or the ref was not unique when it was captured, and the command refuses to guess.</td><td>Take a fresh snapshot. When the matches are different elements, narrow the target with <code>find</code>, <code>--root</code>, or <code>--window-id</code>; off macOS, identical twins have no ref path. It never carries <code>recovery</code>.</td></tr>
@@ -62,7 +63,9 @@ A failed command prints an envelope with `ok: false` and exits `1` (or `2` for a
     <tr><td><code>INVALID_ARGS</code></td><td>An argument is invalid. Also returned for a bare <code>@eN</code> ref and an ended session.</td><td>Fix the input. Repeating the same arguments fails the same way.</td></tr>
     <tr><td><code>NOTIFICATION_NOT_FOUND</code></td><td>The notification index or identity no longer matches.</td><td>Run <code>list-notifications</code> again.</td></tr>
     <tr><td><code>SNAPSHOT_NOT_FOUND</code></td><td>The snapshot id is missing, pruned, or belongs to another <a href="/desktop/sessions">session</a> namespace.</td><td>Take a snapshot in the same session scope you act in, then use its refs.</td></tr>
-    <tr><td><code>POLICY_DENIED</code></td><td>Headless mode blocked a physical or headed path.</td><td>Do not switch modes to recover. See <a href="/desktop/guides/headed-mode">Headed mode</a>.</td></tr>
+    <tr><td><code>SANDBOX_NOT_FOUND</code></td><td>No sandbox has that name.</td><td>Run <code>agent-desktop sandbox list</code> to see the sandboxes that exist.</td></tr>
+    <tr><td><code>POLICY_DENIED</code></td><td>Headless mode blocked a physical or headed path, or the platform blocks a destructive key combo.</td><td>Do not switch modes to recover. A blocked key combo needs <code>--force</code> and the user's authorization for its effect. See <a href="/desktop/guides/headed-mode">Headed mode</a>.</td></tr>
+    <tr><td><code>TREE_TOO_LARGE</code></td><td>The ref map of one snapshot serialized above its 1 MB cap. The observation finished; only the save was refused.</td><td>Read <code>details.serialized_bytes</code>, <code>details.limit_bytes</code>, <code>details.ref_count</code> and <code>details.observed_depth</code> (the deepest recorded ref path), then retry with <code>--skeleton</code> and then <code>--root</code> to drill into one subtree, or a lower <code>--max-depth</code> when the tree is deep rather than wide. <code>disposition.retry</code> is <code>safe</code>. It never carries <code>recovery</code>.</td></tr>
     <tr><td><code>APP_UNRESPONSIVE</code></td><td>The application stopped responding.</td><td>Wait, take a fresh snapshot, then retry only if <code>disposition.retry</code> is <code>safe</code>.</td></tr>
     <tr><td><code>INTERNAL</code></td><td>An unexpected error.</td><td>Read <code>message</code>. Retry once only if <code>disposition.retry</code> is <code>safe</code>.</td></tr>
   </tbody>
@@ -89,7 +92,7 @@ A macOS <code>TIMEOUT</code> with <code>details.kind: "focus_verification"</code
   </tbody>
 </table>
 
-`retry` follows from `delivery`: only `not_delivered` is `safe`, `unknown` stays `unknown`, and every other value is `unsafe`. A refusal that cannot have delivered anything is stamped `not_delivered`: an argument error, a failure before dispatch, and any error from a read-only command such as `snapshot` or `find`.
+`retry` follows from `delivery`: `not_delivered` is `safe`, `unknown` stays `unknown`, and every other pairing is `unsafe`. A batch mutation that verified part of its work while every failure was never dispatched still reports `delivered_verified` with `retry: "unsafe"`, because a re-run captures a fresh listing and could act on entries that arrived after the first run. A refusal that cannot have delivered anything is stamped `not_delivered`: an argument error, a failure before dispatch, and any error from a read-only command such as `snapshot` or `find`.
 
 **Retry or substitute an action only when `disposition.retry` is `safe`.** When it is `unsafe` or `unknown`, observe first: take a snapshot, read the element with `get` or `is`, or check the app, and decide from what you see. A repeated `click` can submit twice, and a repeated `toggle` undoes itself.
 
@@ -104,11 +107,12 @@ A macOS <code>TIMEOUT</code> with <code>details.kind: "focus_verification"</code
   <tbody>
     <tr><td><code>refresh_snapshot_then_retry_original</code></td><td><code>STALE_REF</code>, <code>SNAPSHOT_NOT_FOUND</code></td><td>Take a fresh snapshot (or <code>find</code>), locate the same element, and run the original command again with the new qualified ref.</td></tr>
     <tr><td><code>inspect_state_then_retry_original</code></td><td><code>TIMEOUT</code>, <code>APP_UNRESPONSIVE</code>, and <code>STALE_REF</code> when <code>details.process_state</code> is <code>exited</code></td><td>Inspect the app first (<code>list-apps</code>, a snapshot, or a <code>wait</code>), wait <code>retry_after_ms</code> if present, then run the original command. For an exited process, launch the app again and take a new snapshot first.</td></tr>
-    <tr><td><code>request_explicit_policy_then_retry_original</code></td><td><code>POLICY_DENIED</code></td><td>Retry only after someone has explicitly chosen the policy the command needs, such as <code>--headed</code> when physical input is intended. Never switch to headed mode on your own to get past the error.</td></tr>
+    <tr><td><code>retry_original</code></td><td><code>TIMEOUT</code> when <code>details.lease</code> is <code>not_acquired</code></td><td>Another agent-desktop command held the interaction lease for the whole wait, so this command never ran. Wait <code>retry_after_ms</code>, then run the original command again. No new snapshot is needed.</td></tr>
+    <tr><td><code>request_explicit_policy_then_retry_original</code></td><td><code>POLICY_DENIED</code></td><td>Retry only after someone has explicitly chosen what the command needs: <code>--headed</code> when physical input is intended, or <code>--force</code> for a key combo the platform blocks. Never switch to headed mode on your own to get past the error.</td></tr>
   </tbody>
 </table>
 
-`STALE_REF` uses `inspect_state_then_retry_original` only when `details.process_state` is `exited`, and `refresh_snapshot_then_retry_original` otherwise. Every other code, such as `ACTION_FAILED`, `INVALID_ARGS`, or `AMBIGUOUS_TARGET`, never carries `recovery`. Follow the "What to do" column instead.
+`STALE_REF` uses `inspect_state_then_retry_original` only when `details.process_state` is `exited`, and `refresh_snapshot_then_retry_original` otherwise. `TIMEOUT` uses `retry_original` only when `details.lease` is `not_acquired`, and `inspect_state_then_retry_original` otherwise. Every other code, such as `ACTION_FAILED`, `INVALID_ARGS`, or `AMBIGUOUS_TARGET`, never carries `recovery`. Follow the "What to do" column instead.
 
 `retry_after_ms` is set only for `TIMEOUT` and `APP_UNRESPONSIVE` (250 ms in this release). `details.retryable` is the adapter's own judgment: `false` means waiting cannot change the outcome, so try a different approach, and it suppresses `recovery` even for a code that would otherwise carry one.
 

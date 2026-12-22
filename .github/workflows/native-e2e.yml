@@ -23,4 +23,9 @@ jobs:
       - name: Install pinned Rust toolchain
         run: rustup show
       - name: Build and run the exclusive native suite
-        run: scripts/run-native-e2e-ci.sh
+        run: |
+          if [ "$(uname -s)" != "Darwin" ] || [ "${AGENT_DESKTOP_NATIVE_E2E_RUNNER:-}" != "1" ]; then
+            echo "refusing native desktop control outside a dedicated macOS E2E runner" >&2
+            exit 2
+          fi
+          AGENT_DESKTOP_E2E_EXCLUSIVE=1 bash tests/e2e/run.sh

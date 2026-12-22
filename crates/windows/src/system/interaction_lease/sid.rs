@@ -25,7 +25,9 @@ use windows_sys::Win32::Security::{
 #[cfg(test)]
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
-use crate::system::runtime::token_sid::{TokenSource, token_owner_sid, token_user_sid};
+#[cfg(test)]
+use crate::system::runtime::token_sid::token_owner_sid;
+use crate::system::runtime::token_sid::{TokenSource, token_user_sid};
 
 pub(super) use crate::system::runtime::token_sid::SidBuffer;
 
@@ -54,6 +56,7 @@ pub(super) fn well_known_administrators_sid() -> std::io::Result<&'static SidBuf
         .map_err(|message| std::io::Error::new(ErrorKind::PermissionDenied, message.clone()))
 }
 
+#[cfg(test)]
 pub(super) fn process_token_owner_sid() -> std::io::Result<&'static SidBuffer> {
     static CACHE: OnceLock<Result<SidBuffer, String>> = OnceLock::new();
     CACHE

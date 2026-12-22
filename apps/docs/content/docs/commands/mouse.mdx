@@ -1,10 +1,10 @@
 ---
 title: Mouse commands
 navTitle: Mouse
-description: Reference for hover, drag, mouse-move, mouse-click, mouse-down, mouse-up, and mouse-wheel. Cursor movement needs --headed, and the held-button commands fail closed.
+description: Reference for hover, drag, mouse-move, mouse-click, mouse-down, mouse-up, and mouse-wheel. Cursor movement needs --headed, except a window-relative mouse-click, and the held-button commands fail closed.
 ---
 
-Every mouse command moves the real cursor, so each one needs the global `--headed` flag. Without it the command returns `POLICY_DENIED` with `not_delivered` and sends nothing:
+Every mouse command except the window-relative `mouse-click` moves the real cursor, so each one needs the global `--headed` flag. Without it the command returns `POLICY_DENIED` with `not_delivered` and sends nothing:
 
 ```json
 {
@@ -40,7 +40,7 @@ agent-desktop --headed hover --xy 640,400
 
 ```json
 {
-  "version": "2.6",
+  "version": "2.7",
   "ok": true,
   "command": "hover",
   "data": {
@@ -94,10 +94,12 @@ The report matches the [`hover`](#hover) example. On macOS the position is read 
 
 ## mouse-click
 
-Clicks at absolute coordinates.
+Clicks at absolute screen coordinates, at a point inside one window, or in one app that stays behind other windows.
 
 ```bash
 agent-desktop --headed mouse-click --xy 500,300 [--button left|right|middle] [--count N] [--modifiers NAME]...
+agent-desktop mouse-click --window-id <id> --window-xy 120,48 [--button left|right|middle] [--count N] [--modifiers NAME]...
+agent-desktop mouse-click --app <app> --xy 500,300 [--window-id <id>] [--button left|right|middle] [--count N] [--modifiers NAME]...
 ```
 
 <table>
@@ -105,16 +107,19 @@ agent-desktop --headed mouse-click --xy 500,300 [--button left|right|middle] [--
     <tr><th>Flag</th><th>Default</th><th>Meaning</th></tr>
   </thead>
   <tbody>
-    <tr><td><code>--xy X,Y</code></td><td>required</td><td>Absolute coordinates.</td></tr>
+    <tr><td><code>--xy X,Y</code></td><td>required without <code>--window-xy</code></td><td>Absolute coordinates. Needs <code>--headed</code> or <code>--app</code>. Conflicts with <code>--window-xy</code>.</td></tr>
+    <tr><td><code>--app APP</code></td><td>none</td><td>The app to click in the background, on macOS. Requires <code>--xy</code>.</td></tr>
+    <tr><td><code>--window-id ID</code></td><td>none</td><td>Window id from <code>list-windows</code>. Requires <code>--window-xy</code>, or <code>--app</code> with <code>--xy</code>.</td></tr>
+    <tr><td><code>--window-xy X,Y</code></td><td>none</td><td>Point relative to the window's top-left corner, in the same units as the window's <code>bounds</code> (points on macOS, physical pixels on Windows). Requires <code>--window-id</code>.</td></tr>
     <tr><td><code>--button</code></td><td><code>left</code></td><td><code>left</code>, <code>right</code>, or <code>middle</code>.</td></tr>
     <tr><td><code>--count N</code></td><td><code>1</code></td><td>Clicks, 1 to 100. Use 2 for a double click and 3 for a triple click.</td></tr>
-    <tr><td><code>--modifiers NAME</code></td><td>none</td><td>A modifier held during the click: <code>shift</code>, <code>meta</code>, <code>ctrl</code>, <code>alt</code>. Repeat the flag for several.</td></tr>
+    <tr><td><code>--modifiers NAME</code></td><td>none</td><td>A modifier held during the click: <code>shift</code>, <code>meta</code>, <code>ctrl</code>, <code>alt</code>, or a side-specific name such as <code>lwin</code>, <code>ralt</code>, <code>lsuper</code>, <code>lcmd</code>, <code>lopt</code>, <code>lctrl</code> or <code>rshift</code>. Repeat the flag for several.</td></tr>
   </tbody>
 </table>
 
 ```json
 {
-  "version": "2.6",
+  "version": "2.7",
   "ok": true,
   "command": "mouse-click",
   "data": {
@@ -132,6 +137,31 @@ agent-desktop --headed mouse-click --xy 500,300 [--button left|right|middle] [--
 
 `target.point` is where the click was dispatched; it does not prove which app received it. Before you click at bounds read from a snapshot, check `get --property bounds` and its `live` flag.
 
+### Window-relative click
+
+`--window-id` with `--window-xy` needs no `--headed` unless the click would show the user a menu or open a dialog, which is listed below. It never raises the window, changes the front app, or moves the pointer. The adapter reads the window's live bounds when the command runs, never from a snapshot, so the point stays correct after the window moves.
+
+On macOS the click has two steps. First it presses the accessibility element under the point, searched only inside the target window's app, so a window that is covered or off screen still works. If nothing there can be pressed, or the click is not a plain left click, it posts a click to the window's process only. That second step needs the window on screen and no window of another process over the point, at any layer (Dock, menus and banners count).
+
+On Windows and Linux only the accessibility step exists. The element found at the point gets the same click action that `click <ref>` uses, so a list item is selected, not opened. On Windows a headless click still runs the deterministic selection controls (tabs, list and tree items, grid cells), and refuses an `Invoke` or `LegacyIAccessible` command activation unsent (`POLICY_DENIED`, `not_delivered`) unless `--headed` is passed, because UI Automation cannot prove whether a command button opens a modal dialog. Any click that is not a plain single left click returns `ACTION_NOT_SUPPORTED`. Windows refuses a point whose element belongs to another process or top-level window (`ACTION_FAILED`); Linux refuses an element that belongs to another application on the bus (`ACTION_FAILED`). Neither checks the stacking order of windows that hold the same application.
+
+Nothing is sent, with `disposition.delivery` of `not_delivered`, when:
+
+- the window id is unknown (`WINDOW_NOT_FOUND`);
+- the point is negative, not finite, or outside the window (`INVALID_ARGS`);
+- nothing at the point can be acted on (`ACTION_NOT_SUPPORTED`);
+- the window frame changed between the live read and delivery (`STALE_REF`);
+- the click would show the user a menu or open a dialog, and `--headed` was not passed (`POLICY_DENIED`, `not_delivered`). That covers, on Windows, any `Invoke` or `LegacyIAccessible` command activation; a popup button, a menu button, a combo box, a control whose label ends in an ellipsis, and a point whose element, or an ancestor of it, cannot be read, since an unread target counts as one that may take the foreground. On macOS it also covers a right-click or Ctrl-click;
+- on macOS, the second step is needed and a window of another process covers the point, a window of the same app above it would be reordered, or the window is not on screen (`ACTION_FAILED` or `ACTION_NOT_SUPPORTED`).
+
+A delivered click reports `delivered_verified` when the platform read the press back, otherwise `delivered_unverified`. Read the effect with a fresh `snapshot` or `get`. The response echoes `window_id`, `window_x`, `window_y`, and `count`. A batch entry uses the same fields: `{"command":"mouse-click","args":{"window_id":"w-4","window_xy":"120,48"}}`.
+
+### Click in a background app
+
+On macOS, `--app` with `--xy` clicks a screen point of one app without `--headed`, while the app stays behind other windows and the pointer stays where it is. A plain left click presses the accessibility element under the point. When nothing there takes a press, or the click is not a plain left click, the click is posted to the app for its frontmost window at the point. `--window-id` names the window the click is for, which then gets it under any other window.
+
+This form does not check for a cover, a menu, or a dialog, so use the window-relative form when a click must not show the user anything. A point where the app has no window returns `ELEMENT_NOT_FOUND`. Windows and Linux return `PLATFORM_NOT_SUPPORTED`.
+
 ## mouse-down
 
 Reserved name for pressing and holding a button. It never sends input.
@@ -140,11 +170,11 @@ Reserved name for pressing and holding a button. It never sends input.
 agent-desktop --headed mouse-down --xy 500,300 [--button NAME] [--modifiers NAME]...
 ```
 
-The first failing check decides the error: a bad argument is `INVALID_ARGS`; headless is `POLICY_DENIED` (`not_delivered`); Linux Wayland is `ACTION_NOT_SUPPORTED` with cause `wayland_session`; everywhere else, `--headed` ends in `ACTION_NOT_SUPPORTED`, `mouse-down is unavailable in stateless mode`, with a disposition of `unknown` and no event sent. Use [`mouse-click`](#mouse-click) or [`drag`](#drag).
+`mouse-down` always ends in `ACTION_NOT_SUPPORTED`, `mouse-down is unavailable in stateless mode`, with a disposition of `not_delivered` and no event sent. The refusal comes before any headed or session check, so `--headed` does not change it and the suggestion does not point to it. A bad argument is still `INVALID_ARGS`. Use [`mouse-click`](#mouse-click) or [`drag`](#drag).
 
 ## mouse-up
 
-Reserved name for releasing a held button. It fails closed through the same checks as [`mouse-down`](#mouse-down).
+Reserved name for releasing a held button. It fails closed the same way as [`mouse-down`](#mouse-down).
 
 ```bash
 agent-desktop --headed mouse-up --xy 500,300
@@ -172,7 +202,7 @@ agent-desktop --headed mouse-wheel --x 700 --y 400 --dy -2
 
 ```json
 {
-  "version": "2.6",
+  "version": "2.7",
   "ok": true,
   "command": "mouse-wheel",
   "data": {

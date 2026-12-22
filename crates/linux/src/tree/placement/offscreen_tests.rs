@@ -1,5 +1,5 @@
 use super::*;
-use crate::tree::hit_test::tests::rect;
+use crate::tree::test_support::helpers::rect;
 
 const FRAME: Extents = Extents {
     x: 0,

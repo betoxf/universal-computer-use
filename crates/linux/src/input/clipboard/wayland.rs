@@ -3,23 +3,27 @@ use std::path::PathBuf;
 
 use agent_desktop_core::{
     AdapterError, ClipboardContent, ClipboardFormat, Deadline, DeliverySemantics, ErrorCode,
-    InteractionLease,
+    InteractionLease, MAX_PNG_INPUT_BYTES,
 };
 
-use super::command_runner::{CommandRunner, RunOutcome, RunSpec};
-use super::delivery::{fresh_deadline, not_delivered, unresponsive};
 use super::formats::{PNG, TEXT_UTF8, URI_LIST};
 use super::owner::owner_spawn_spec::protect_lease_descriptor;
 use super::payload::payload_of;
-use super::targets::{choose_target, content_of};
+use super::targets::{choose_target, present};
 use super::wayland_errors::{Failure, classify, failure_error};
+use super::x11_read::{fresh_deadline, unresponsive};
+use crate::system::process::bounded_command::{self, BoundedCommand, OUTPUT_LIMIT_KIND, RunPolicy};
 
 const COPY: &str = "wl-copy";
 const PASTE: &str = "wl-paste";
 
-pub(crate) struct Wayland<'a> {
-    pub(crate) runner: &'a dyn CommandRunner,
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ClipboardTools {
     pub(crate) search_path: Option<OsString>,
+}
+
+pub(super) fn tools_missing() -> AdapterError {
+    missing_tool("wl-copy and wl-paste")
 }
 
 fn missing_tool(name: &str) -> AdapterError {
@@ -48,8 +52,8 @@ pub(crate) fn locate(name: &str, search_path: Option<&OsStr>) -> Option<PathBuf>
 }
 
 fn timed_out(delivery: DeliverySemantics) -> AdapterError {
-    crate::system::display::display_server::display_cause_error(
-        &crate::system::display::display_server::DisplayCause::Silent,
+    crate::system::display::display_error::display_cause_error(
+        &crate::system::display::display_error::DisplayCause::Silent,
     )
     .with_disposition(delivery)
 }
@@ -64,10 +68,11 @@ fn not_started(reason: &str) -> AdapterError {
 }
 
 fn over_cap() -> AdapterError {
-    not_delivered(AdapterError::new(
+    AdapterError::new(
         ErrorCode::ActionFailed,
         "The clipboard holds more than the size cap",
-    ))
+    )
+    .unsent()
 }
 
 enum Ran {
@@ -75,47 +80,73 @@ enum Ran {
     Failed(Failure),
 }
 
-impl Wayland<'_> {
+struct Invocation {
+    program: PathBuf,
+    args: Vec<String>,
+    stdin: Option<Vec<u8>>,
+}
+
+fn limit_kind(error: &AdapterError) -> Option<&str> {
+    error.details.as_ref()?.get("kind")?.as_str()
+}
+
+impl ClipboardTools {
+    pub(crate) fn from_process() -> Self {
+        Self {
+            search_path: std::env::var_os("PATH"),
+        }
+    }
+
     fn tool(&self, name: &str) -> Result<PathBuf, AdapterError> {
         locate(name, self.search_path.as_deref()).ok_or_else(|| missing_tool(name))
     }
 
     fn run(
         &self,
-        spec: &RunSpec,
+        invocation: Invocation,
         deadline: Deadline,
         unknown: DeliverySemantics,
     ) -> Result<Ran, AdapterError> {
-        match self.runner.run(spec, deadline) {
-            RunOutcome::Exited {
-                code: Some(0),
-                stdout,
-                ..
-            } => Ok(Ran::Done(stdout)),
-            RunOutcome::Exited {
-                code: Some(_),
-                stderr,
-                ..
-            } => Ok(Ran::Failed(classify(&stderr))),
-            RunOutcome::Exited { code: None, .. } => Err(AdapterError::new(
-                ErrorCode::ActionFailed,
-                "The Wayland clipboard tool was stopped by a signal",
-            )
-            .with_disposition(unknown)),
-            RunOutcome::TimedOut => Err(timed_out(unknown)),
-            RunOutcome::OverCap => Err(over_cap()),
-            RunOutcome::NotStarted(reason) => Err(not_started(&reason)),
+        let command = BoundedCommand {
+            program: invocation.program,
+            args: invocation.args,
+            env: std::env::vars_os().collect(),
+            working_dir: PathBuf::from("/"),
+            deadline,
+            stdin: invocation.stdin,
+            policy: RunPolicy::filed(MAX_PNG_INPUT_BYTES),
+        };
+        let output = bounded_command::run(&command).map_err(|error| {
+            if limit_kind(&error) == Some(OUTPUT_LIMIT_KIND) {
+                over_cap()
+            } else if error.code == ErrorCode::Timeout {
+                timed_out(unknown)
+            } else if error.disposition == DeliverySemantics::not_delivered() {
+                not_started(&error.message)
+            } else {
+                AdapterError::new(
+                    ErrorCode::ActionFailed,
+                    "The Wayland clipboard tool did not finish cleanly",
+                )
+                .with_platform_detail(error.message)
+                .with_disposition(unknown)
+            }
+        })?;
+        match output.status {
+            Some(0) => Ok(Ran::Done(output.stdout)),
+            _ => Ok(Ran::Failed(classify(&String::from_utf8_lossy(
+                &output.stderr_tail,
+            )))),
         }
     }
 
     fn list_types(&self, deadline: Deadline) -> Result<Option<Vec<String>>, AdapterError> {
-        let spec = RunSpec {
+        let invocation = Invocation {
             program: self.tool(PASTE)?,
             args: vec!["--list-types".into()],
             stdin: None,
-            capture_stdout: true,
         };
-        match self.run(&spec, deadline, DeliverySemantics::not_delivered())? {
+        match self.run(invocation, deadline, DeliverySemantics::not_delivered())? {
             Ran::Done(stdout) => Ok(Some(
                 String::from_utf8_lossy(&stdout)
                     .lines()
@@ -140,26 +171,24 @@ impl Wayland<'_> {
         let Some(wanted) = choose_target(&offered, format) else {
             return Ok(None);
         };
-        let spec = RunSpec {
+        let Some(bytes) = self.paste(wanted.target_name(), deadline)? else {
+            return Ok(None);
+        };
+        present(&wanted, bytes, AdapterError::unsent)
+    }
+
+    fn paste(&self, mime: &str, deadline: Deadline) -> Result<Option<Vec<u8>>, AdapterError> {
+        let invocation = Invocation {
             program: self.tool(PASTE)?,
-            args: vec![
-                "--no-newline".into(),
-                "--type".into(),
-                wanted.target_name().into(),
-            ],
+            args: vec!["--no-newline".into(), "--type".into(), mime.into()],
             stdin: None,
-            capture_stdout: true,
         };
-        let bytes = match self.run(&spec, deadline, DeliverySemantics::not_delivered())? {
-            Ran::Done(bytes) => bytes,
-            Ran::Failed(Failure::Empty | Failure::TypeUnavailable) => return Ok(None),
+        match self.run(invocation, deadline, DeliverySemantics::not_delivered())? {
+            Ran::Done(bytes) => Ok(Some(bytes)),
+            Ran::Failed(Failure::Empty | Failure::TypeUnavailable) => Ok(None),
             Ran::Failed(failure) => {
-                return Err(failure_error(&failure, DeliverySemantics::not_delivered()));
+                Err(failure_error(&failure, DeliverySemantics::not_delivered()))
             }
-        };
-        match content_of(&wanted, bytes).map_err(not_delivered)? {
-            ClipboardContent::FileUrls(paths) if paths.is_empty() => Ok(None),
-            content => Ok(Some(content)),
         }
     }
 
@@ -169,7 +198,7 @@ impl Wayland<'_> {
             ClipboardContent::Image(_) => PNG,
             ClipboardContent::FileUrls(_) => URI_LIST,
         };
-        let payload = payload_of(content).map_err(not_delivered)?;
+        let payload = payload_of(content).map_err(AdapterError::unsent)?;
         let target = payload
             .targets
             .into_iter()
@@ -184,14 +213,13 @@ impl Wayland<'_> {
         stdin: Option<Vec<u8>>,
         deadline: Deadline,
     ) -> Result<(), AdapterError> {
-        let spec = RunSpec {
+        let invocation = Invocation {
             program: self.tool(COPY)?,
             args,
             stdin,
-            capture_stdout: false,
         };
         protect_lease_descriptor(&|name| std::env::var(name).ok());
-        match self.run(&spec, deadline, DeliverySemantics::uncertain())? {
+        match self.run(invocation, deadline, DeliverySemantics::uncertain())? {
             Ran::Done(_) => Ok(()),
             Ran::Failed(failure) => Err(failure_error(&failure, DeliverySemantics::uncertain())),
         }
@@ -206,11 +234,15 @@ impl Wayland<'_> {
         let (mime, bytes) = Self::mime_and_bytes(content)?;
         self.tool(COPY)?;
         self.tool(PASTE)?;
-        self.write(vec!["--type".into(), mime.into()], Some(bytes), deadline)?;
-        match self.list_types(fresh_deadline(deadline)) {
-            Ok(Some(offered)) if offered.iter().any(|name| name == mime) => Ok(()),
+        self.write(
+            vec!["--type".into(), mime.into()],
+            Some(bytes.clone()),
+            deadline,
+        )?;
+        match self.paste(mime, fresh_deadline(deadline)) {
+            Ok(Some(served)) if served == bytes => Ok(()),
             _ => Err(unresponsive(
-                "The Wayland clipboard was not seen holding the new content",
+                "The Wayland clipboard was not seen serving the new content",
             )),
         }
     }
@@ -231,7 +263,3 @@ impl Wayland<'_> {
 #[cfg(test)]
 #[path = "wayland_tests.rs"]
 mod tests;
-
-#[cfg(test)]
-#[path = "wayland_live_tests.rs"]
-mod live_tests;

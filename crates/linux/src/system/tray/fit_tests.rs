@@ -6,10 +6,10 @@ use agent_desktop_core::{
 use super::item::ItemEvidence;
 use super::menu_layout::{Prop, RawEntry, parse};
 use super::node_evidence::SEPARATOR_ROLE;
-use super::tray_item::TrayItem;
+use super::view::TrayItem;
 use super::view::TrayView;
-use super::{TrayTarget, owns, resolve};
-use crate::tree::live::test_support::ref_entry;
+use super::{TrayTarget, execute, owns};
+use crate::tree::test_support::helpers::ref_entry;
 
 fn raw(id: i32, label: &str, extra: &[(&str, Prop)], children: Vec<RawEntry>) -> RawEntry {
     let mut props: std::collections::HashMap<String, Prop> = extra
@@ -103,7 +103,7 @@ fn every_node_carries_a_tray_identity_that_its_stored_ref_owns() {
     for node in all().iter() {
         let entry = stored(node);
         assert!(owns(&entry), "{}", node.role);
-        assert!(resolve::target_of_entry(&entry).is_ok(), "{}", node.role);
+        assert!(execute::target_of_entry(&entry).is_ok(), "{}", node.role);
     }
 }
 
@@ -113,7 +113,7 @@ fn a_nested_entry_ref_decodes_to_its_label_path_id_and_menu() {
         .into_iter()
         .find(|node| node.identity.name.as_deref() == Some("Deep"))
         .expect("the nested entry is projected");
-    let target = resolve::target_of_entry(&stored(&deep)).expect("decodes");
+    let target = execute::target_of_entry(&stored(&deep)).expect("decodes");
     assert_eq!(target.label_path, ["More", "Deep"]);
     assert_eq!(target.entry_id, Some(5));
     assert_eq!(target.menu_path.as_deref(), Some("/MenuBar"));
@@ -123,7 +123,7 @@ fn a_nested_entry_ref_decodes_to_its_label_path_id_and_menu() {
 #[test]
 fn an_item_ref_decodes_to_the_unique_owner_and_path() {
     let root = projected();
-    let target = resolve::target_of_entry(&stored(&root)).expect("decodes");
+    let target = execute::target_of_entry(&stored(&root)).expect("decodes");
     assert_eq!(target.owner, ":1.7");
     assert_eq!(target.object_path, "/org/ayatana/NotificationItem/x");
     assert_eq!(target.entry_id, None);

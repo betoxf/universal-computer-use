@@ -3,12 +3,12 @@ use std::time::{Duration, Instant};
 use agent_desktop_core::{ActionResult, AdapterError, Deadline, ErrorCode};
 use zbus::blocking::Connection;
 
-use crate::actions::click::right_click;
-use crate::actions::context::Target;
+use crate::actions::call::Target;
+use crate::actions::click::activate;
 use crate::adapter::LinuxAdapter;
 use crate::system::{ACCESSIBLE_INTERFACE, REGISTRY_ROOT_PATH, REGISTRY_SERVICE};
 use crate::tree::capabilities::action_read::{NodeView, read_node_view};
-use crate::tree::live::live_launch::Launched;
+use crate::tree::test_support::live_launch::Launched;
 use crate::tree::vocabulary::role_numbers::PUSH_BUTTON;
 use crate::tree::{AtspiElement, atspi_element};
 
@@ -143,6 +143,7 @@ pub(in crate::actions) fn act(
     let handle = element.clone().into_native_handle();
     let target = Target {
         bus: session.adapter.bus(),
+        caps: crate::actions::call::test_caps(),
         handle: &handle,
         element: atspi_element(&handle)?,
         deadline: Deadline::standard()?,
@@ -167,6 +168,9 @@ pub(in crate::actions) fn state(
 fn right_click_without_a_context_menu_verb_is_not_supported() {
     let session = open("gnome-calculator", &[]).expect("calculator opens");
     let digit = find_named(&session, PUSH_BUTTON, "7").expect("digit 7");
-    let error = act(&session, &digit, right_click).expect_err("no context menu verb");
+    let error = act(&session, &digit, |target| {
+        activate(target, &agent_desktop_core::Action::RightClick)
+    })
+    .expect_err("no context menu verb");
     assert_eq!(error.code, ErrorCode::ActionNotSupported);
 }

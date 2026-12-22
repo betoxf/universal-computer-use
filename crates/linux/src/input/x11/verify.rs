@@ -1,3 +1,4 @@
+use super::xtest_sink::XtestSink;
 use agent_desktop_core::{AdapterError, DeliverySemantics, ErrorCode};
 use serde_json::json;
 use std::thread;
@@ -7,8 +8,7 @@ use super::pointer_read::PointerRead;
 
 use super::sink_error::SinkError;
 
-use super::sink::X11Sink;
-use crate::input::held_input::HeldInput;
+use crate::input::held_scope::HeldInput;
 
 const FIRST_BUTTON_MASK: u16 = 0x0100;
 const INPUT_SETTLE_LIMIT: Duration = Duration::from_millis(250);
@@ -34,7 +34,7 @@ pub(crate) fn leftover_keys(bits: &[u8; 32], pressed: &[u8]) -> Vec<u8> {
 }
 
 pub(crate) fn check(
-    sink: &mut dyn X11Sink,
+    sink: &mut XtestSink,
     touched: &HeldInput,
     deadline: agent_desktop_core::Deadline,
 ) -> Result<(), AdapterError> {
@@ -59,7 +59,7 @@ pub(crate) fn check(
 }
 
 fn observe_leftovers(
-    sink: &mut dyn X11Sink,
+    sink: &mut XtestSink,
     touched: &HeldInput,
     deadline: agent_desktop_core::Deadline,
 ) -> Result<HeldInput, AdapterError> {

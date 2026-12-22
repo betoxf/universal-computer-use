@@ -1,17 +1,16 @@
+use super::inventory::Inventory;
+use super::menu_popup::{self, Node};
+use crate::system::SharedBus;
+use crate::system::bus::window_id;
+use crate::tree::AtspiElement;
+use crate::tree::menu::menu_context::MenuContext;
 use agent_desktop_core::{
     AdapterError, Deadline, ErrorCode, SnapshotSurface, SurfaceInfo, WindowInfo,
 };
 
-use super::inventory_reader::Inventory;
-pub(crate) use super::menu_popup::MenuFamily;
-use super::menu_popup::{self, Node};
-use crate::system::{SharedBus, window::window_id};
-use crate::tree::AtspiElement;
-use crate::tree::menu::menu_context::MenuContext;
-
 pub(crate) struct MenuPopup {
     pub(crate) root: AtspiElement,
-    pub(crate) family: MenuFamily,
+    pub(crate) top_level: bool,
     pub(crate) items: usize,
     pub(crate) context: MenuContext,
 }
@@ -29,10 +28,10 @@ pub(crate) fn supported() -> Vec<SnapshotSurface> {
     vec![SnapshotSurface::Menu]
 }
 
-fn popup_of(found: crate::system::menu::menu_found::Found<'_>) -> MenuPopup {
+fn popup_of(found: crate::system::menu::menu_surface::Found<'_>) -> MenuPopup {
     MenuPopup {
         root: found.root.payload.node.element.clone(),
-        family: found.family,
+        top_level: found.top_level,
         items: found.items,
         context: MenuContext::from_walk(found.root),
     }
@@ -102,13 +101,17 @@ pub(crate) fn popups_at(
     }
 }
 
+pub(in crate::system) fn frame_element(window: &WindowInfo) -> Result<AtspiElement, AdapterError> {
+    let (bus_name, path) = window_id::decode(&window.id)?;
+    Ok(AtspiElement::new(bus_name, path, window.pid.get()))
+}
+
 pub(crate) fn popups_of(
     bus: &SharedBus,
     owner: &WindowInfo,
     deadline: Deadline,
 ) -> Result<Vec<MenuPopup>, AdapterError> {
-    let (bus_name, path) = window_id::decode(&owner.id)?;
-    let window = AtspiElement::new(bus_name, path, owner.pid.get());
+    let window = frame_element(owner)?;
     popups_at(bus, &window, deadline)
 }
 
@@ -132,8 +135,7 @@ pub(in crate::system) fn surfaces_of(
     owners: &[&WindowInfo],
 ) -> Result<Vec<SurfaceInfo>, AdapterError> {
     entries_across(owners, |owner| {
-        let (bus_name, path) = window_id::decode(&owner.id)?;
-        let window = AtspiElement::new(bus_name, path, owner.pid.get());
+        let window = frame_element(owner)?;
         reader.select(&window);
         inventory(reader)
     })
@@ -148,26 +150,22 @@ fn entries_across(
     for owner in owners {
         if let Some(popup) = read(owner)?
             .into_iter()
-            .find(|popup| !(claimed && popup.family.is_top_level()))
+            .find(|popup| !(claimed && popup.top_level))
         {
-            claimed |= popup.family.is_top_level();
+            claimed |= popup.top_level;
             listed.push(entry(&popup, owner));
         }
     }
     Ok(listed)
 }
 
-#[cfg(test)]
-#[path = "menu_surface_tests.rs"]
-mod tests;
-
 pub(crate) fn roots_below(
     bus: &SharedBus,
     opener: &AtspiElement,
     deadline: Deadline,
 ) -> Option<Vec<AtspiElement>> {
-    use crate::tree::menu::observe_menu::{rooted, scan_walk_pruned};
-    let tree = scan_walk_pruned(bus, &rooted(opener), 500, deadline).ok()?;
+    use crate::tree::menu::observe_menu::{rooted, scan_walk};
+    let tree = scan_walk(bus, &rooted(opener), 500, true, deadline).ok()?;
     roots_in_tree(&tree)
 }
 
@@ -194,7 +192,37 @@ pub(super) fn popup_read_complete(node: &Node) -> bool {
     }
     node.payload.node.traits.role.present().is_some()
         && node.payload.node.traits.states.present().is_some()
-        && !node.payload.node.properties.name.is_failed()
-        && !node.payload.node.children.is_failed()
+        && !node.payload.node.properties.name.is_unread()
+        && !node.payload.node.children.is_unread()
         && node.children.iter().all(popup_read_complete)
 }
+
+pub(in crate::system) struct Found<'a> {
+    pub(in crate::system) root: &'a Node,
+    pub(in crate::system) top_level: bool,
+    pub(in crate::system) items: usize,
+}
+
+/// A dialog drawn inside the tree of the window at `window`: the id is the
+/// dialog's own address, which no window shares.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Nested {
+    pub(crate) window: usize,
+    pub(crate) id: String,
+    pub(crate) title: Option<String>,
+}
+
+/// The dialogs a scan of one application's windows found drawn inside them,
+/// as titles, and whether every window was read to the end. An incomplete
+/// scan still reports what it found: a dialog seen is present, and only a
+/// scan that found nothing leaves the presence of a dialog unproven. A blank
+/// title is an empty string.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::system) struct NestedDialogs {
+    pub(in crate::system) titles: Vec<String>,
+    pub(in crate::system) complete: bool,
+}
+
+#[cfg(test)]
+#[path = "menu_surface_tests.rs"]
+mod tests;

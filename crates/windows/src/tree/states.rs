@@ -19,6 +19,7 @@ const STATE_SYSTEM_PRESSED: i32 = 0x0000_0008;
 const TOGGLE_STATE_ON: i32 = 1;
 const TOGGLE_STATE_INDETERMINATE: i32 = 2;
 
+const EXPAND_COLLAPSE_STATE_COLLAPSED: i32 = 0;
 const EXPAND_COLLAPSE_STATE_EXPANDED: i32 = 1;
 
 /// Ungated sources the walk always requests for every node. If every one of
@@ -108,6 +109,7 @@ pub fn resolve_states(
 
     if properties.gated_flag(TreeProperty::SelectionItemIsSelected) == Some(true) {
         states.push(state::SELECTED.to_string());
+        push_chosen_radio(role, &mut states);
     }
     if properties.gated_flag(TreeProperty::ValueIsReadOnly) == Some(true) {
         states.push(state::READONLY.to_string());
@@ -148,15 +150,30 @@ fn push_toggle_state(properties: &ElementProperties, role: &str, states: &mut Ve
     }
 }
 
+/// A chosen radio button is `checked`, as macOS reports it from the control's
+/// value. A radio advertises `SelectionItem`, not Toggle, so its chosen state
+/// is the selection; a Toggle-pattern radio already carries `checked`.
+fn push_chosen_radio(role: &str, states: &mut Vec<String>) {
+    let chosen_radio = matches!(
+        agent_desktop_core::Role::from_token(role),
+        agent_desktop_core::Role::RadioButton
+    );
+    if chosen_radio && !states.iter().any(|existing| existing == state::CHECKED) {
+        states.push(state::CHECKED.to_string());
+    }
+}
+
 /// `ExpandCollapseState`. `LeafNode` is a fourth value this vocabulary does
 /// not model as a token: it means the pattern is implemented but the node
-/// never expands, which is neither `expanded` nor a collapsed state.
+/// never expands, which is neither `expanded` nor `collapsed`.
 fn push_expand_collapse_state(properties: &ElementProperties, states: &mut Vec<String>) {
     let Some(value) = properties.gated_number(TreeProperty::ExpandCollapseState) else {
         return;
     };
-    if value == EXPAND_COLLAPSE_STATE_EXPANDED {
-        states.push(state::EXPANDED.to_string());
+    match value {
+        EXPAND_COLLAPSE_STATE_EXPANDED => states.push(state::EXPANDED.to_string()),
+        EXPAND_COLLAPSE_STATE_COLLAPSED => states.push(state::COLLAPSED.to_string()),
+        _ => {}
     }
 }
 

@@ -1,45 +1,47 @@
-use agent_desktop_core::{AdapterError, Deadline, NativeHandle, Rect};
+use agent_desktop_core::Rect;
 
-use super::*;
-use crate::system::x11::window::window_x11_state::WindowX11State;
+use super::live_judge::bounds_projection;
+use super::live_project::live_state;
+use crate::system::x11::protocol::WindowX11State;
 use crate::tree::element::ancestry;
-use crate::tree::live::test_support::{read_of, words};
+use crate::tree::observe::node_evidence::NodeEvidence;
 use crate::tree::observe::node_evidence::evidence_for;
+use crate::tree::placement::Placement;
+use crate::tree::properties::absence::Liveness;
+use crate::tree::test_support::helpers::{read_of, rect, words};
 use crate::tree::vocabulary::role_numbers::PUSH_BUTTON;
-use crate::tree::{AtspiElement, Extents, Field, live_read::live_offscreen::select_frame_origin};
+use crate::tree::{AtspiElement, Field, live_read::live_offscreen::select_frame_origin};
 
-struct PopupPlacementReader {
-    popup_candidates: Vec<(i32, i32)>,
-    managed: Option<WindowX11State>,
-    managed_reads: usize,
+fn node() -> NodeEvidence {
+    let mut read = read_of(PUSH_BUTTON, "Open", &["click"]);
+    read.node.extents = Field::Present(rect(0, 0, 30, 20));
+    NodeEvidence {
+        evidence: evidence_for(&read, &menu_element(), ""),
+        read,
+        liveness: Liveness::Alive,
+    }
 }
 
-impl NodeReader for PopupPlacementReader {
-    fn read(&mut self, element: &AtspiElement) -> Result<NodeEvidence, AdapterError> {
-        let mut read = read_of(PUSH_BUTTON, "Open", &["click"]);
-        read.node.extents = Field::Present(rect(0, 0, 30, 20));
-        Ok(NodeEvidence {
-            evidence: evidence_for(&read, element),
-            read,
-            liveness: Liveness::Alive,
-        })
-    }
-
-    fn stopped_app(&mut self, _pid: u32) -> Option<String> {
-        None
-    }
-
-    fn placement(&mut self, _element: &AtspiElement, _deadline: Deadline) -> Placement {
-        let frame = rect(100, 200, 400, 300);
-        let (popup_origin, x11) = select_frame_origin(
-            true,
-            Some(frame),
-            |_| (self.popup_candidates.len() == 1).then(|| self.popup_candidates[0]),
-            || {
-                self.managed_reads += 1;
-                self.managed
-            },
-        );
+/// The placement of a popup item as the placement read builds it: the popup
+/// origin from the candidates when they name exactly one, and the managed
+/// window only when no popup origin applies. Returns how often the managed
+/// window was read.
+fn placement_of(
+    popup_candidates: &[(i32, i32)],
+    managed: Option<WindowX11State>,
+) -> (Placement, usize) {
+    let frame = rect(100, 200, 400, 300);
+    let managed_reads = std::cell::Cell::new(0);
+    let (popup_origin, x11) = select_frame_origin(
+        true,
+        Some(frame),
+        |_| (popup_candidates.len() == 1).then(|| popup_candidates[0]),
+        || {
+            managed_reads.set(managed_reads.get() + 1);
+            managed
+        },
+    );
+    (
         Placement {
             node: Some(rect(110, 220, 30, 20)),
             frame: Some(frame),
@@ -47,32 +49,17 @@ impl NodeReader for PopupPlacementReader {
             popup_origin,
             x11,
             ..Placement::default()
-        }
-    }
-
-    fn global_position(&mut self, _element: &AtspiElement, _deadline: Deadline) -> bool {
-        false
-    }
+        },
+        managed_reads.get(),
+    )
 }
 
-fn rect(x: i32, y: i32, width: i32, height: i32) -> Extents {
-    Extents {
-        x,
-        y,
-        width,
-        height,
-    }
-}
-
-fn gtk4() -> crate::system::process::toolkit_id::ToolkitId {
-    crate::system::process::toolkit_id::ToolkitId {
+fn gtk4() -> crate::tree::properties::toolkit_id::ToolkitId {
+    crate::tree::properties::toolkit_id::ToolkitId {
         name: Some("GTK".to_owned()),
         version: Some("4.14.5".to_owned()),
+        ..Default::default()
     }
-}
-
-fn deadline() -> Deadline {
-    Deadline::after(5_000).expect("deadline builds")
 }
 
 fn menu_element() -> AtspiElement {
@@ -80,10 +67,6 @@ fn menu_element() -> AtspiElement {
     element.set_ancestry(ancestry::of_root(&AtspiElement::new(":1.1", "/menu", 40)));
     element.set_menu_owner(&AtspiElement::new(":1.1", "/window", 40));
     element
-}
-
-fn menu_handle() -> NativeHandle {
-    menu_element().into_native_handle()
 }
 
 fn managed_decoy() -> WindowX11State {
@@ -97,15 +80,8 @@ fn managed_decoy() -> WindowX11State {
 
 #[test]
 fn bounds_via_uses_the_unique_popup_origin_and_never_the_managed_decoy() {
-    let mut reader = PopupPlacementReader {
-        popup_candidates: vec![(500, 600)],
-        managed: Some(managed_decoy()),
-        managed_reads: 0,
-    };
-
-    let bounds = bounds_via(&mut reader, &menu_handle(), deadline())
-        .expect("bounds read")
-        .expect("matched popup has bounds");
+    let (placed, managed_reads) = placement_of(&[(500, 600)], Some(managed_decoy()));
+    let bounds = bounds_projection(&node().read, &placed, false).expect("matched popup has bounds");
 
     assert_eq!(
         bounds,
@@ -116,23 +92,15 @@ fn bounds_via_uses_the_unique_popup_origin_and_never_the_managed_decoy() {
             height: 20.0
         }
     );
-    assert_eq!(reader.managed_reads, 0);
+    assert_eq!(managed_reads, 0);
 }
 
 #[test]
 fn an_absent_or_ambiguous_popup_origin_produces_no_bounds_without_fallback() {
     for popup_candidates in [vec![], vec![(500, 600), (700, 800)]] {
-        let mut reader = PopupPlacementReader {
-            popup_candidates,
-            managed: Some(managed_decoy()),
-            managed_reads: 0,
-        };
-        assert!(
-            bounds_via(&mut reader, &menu_handle(), deadline())
-                .expect("bounds read")
-                .is_none()
-        );
-        assert_eq!(reader.managed_reads, 0);
+        let (placed, managed_reads) = placement_of(&popup_candidates, Some(managed_decoy()));
+        assert!(bounds_projection(&node().read, &placed, false).is_none());
+        assert_eq!(managed_reads, 0);
     }
 }
 
@@ -158,17 +126,11 @@ fn ordinary_frames_keep_the_managed_window_origin() {
 fn a_viewable_popup_is_known_not_minimized() {
     let mut read = read_of(PUSH_BUTTON, "Open", &["click"]);
     read.node.traits.states = Field::Present(words(&[8, 25]));
-    let mut reader = PopupPlacementReader {
-        popup_candidates: vec![(500, 600)],
-        managed: None,
-        managed_reads: 0,
-    };
-    let mut placement = reader.placement(&menu_element(), deadline());
-    placement.node = Some(rect(110, 220, 30, 20));
+    let (placement, _) = placement_of(&[(500, 600)], None);
     assert_eq!(
         live_state(
             &read,
-            &evidence_for(&read, &AtspiElement::new(":1.1", "/menu/open", 40)),
+            &evidence_for(&read, &AtspiElement::new(":1.1", "/menu/open", 40), ""),
             &placement
         )
         .expect("state")

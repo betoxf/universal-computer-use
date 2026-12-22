@@ -32,8 +32,8 @@ impl SnapshotOwner {
     pub(crate) fn ref_source(
         &self,
         surface: SnapshotSurface,
-    ) -> crate::refs::ref_alloc_source::RefAllocSource<'_> {
-        use crate::refs::ref_alloc_source::RefAllocSource;
+    ) -> crate::refs::ref_alloc_config::RefAllocSource<'_> {
+        use crate::refs::ref_alloc_config::RefAllocSource;
         match self {
             Self::Application(app) => RefAllocSource {
                 pid: app.pid,

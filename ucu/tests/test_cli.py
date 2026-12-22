@@ -43,6 +43,7 @@ out.chmod(0o755)
 FAKE_CARGO = """
 if Path.home().joinpath("no-rust").exists():
     sys.exit("error: no rust")
+Path.home().joinpath("cargo-args").write_text(" ".join(sys.argv[1:]))
 built = Path.home() / "target/release/agent-desktop"
 built.parent.mkdir(parents=True, exist_ok=True)
 built.write_text("#!/bin/sh\\necho version\\n")
@@ -501,6 +502,13 @@ class CliTest(unittest.TestCase):
         self.updates_off.unlink()
         self.update(clone, "--auto")
         self.assertTrue(self.same(origin, clone))
+
+    def test_the_engine_is_built_for_ucu(self):
+        """Without the feature the engine refuses pop-ups and right clicks in the background, and guards the front
+        window that ucu-window guards."""
+        code, output = self.ucu("install", "--python", sys.executable)
+        self.assertEqual(code, 0, output)
+        self.assertEqual((self.home / "cargo-args").read_text(), "build --release -p agent-desktop --features ucu")
 
     def test_install_changes_nothing_when_the_engine_does_not_build(self):
         (self.home / "no-rust").touch()

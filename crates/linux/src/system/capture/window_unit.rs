@@ -14,29 +14,32 @@ pub(crate) enum Unit {
     Unproven,
 }
 
-fn agrees(size: Extents, bounds: Rect, tolerance: f64) -> bool {
+fn mismatch(size: Extents, bounds: Rect) -> Option<f64> {
     if bounds.width <= 0.0 || bounds.height <= 0.0 {
-        return false;
+        return None;
     }
     let width = (f64::from(size.width) / bounds.width - 1.0).abs();
     let height = (f64::from(size.height) / bounds.height - 1.0).abs();
-    width <= tolerance && height <= tolerance
+    Some(width.max(height))
 }
 
-/// The frame when its size passes the strict ratio check against the bounds,
-/// else the client when it passes the check the debug capture applies, else
-/// `Unproven`.
+/// The drawable whose size is nearest the bounds among those within their
+/// tolerance, the client on a tie, else `Unproven`. A thin frame within the
+/// frame tolerance never wins over a client that is the bounds rectangle.
 pub(crate) fn choose(client: Extents, frame: Option<Extents>, bounds: Option<Rect>) -> Unit {
     let Some(bounds) = bounds else {
         return Unit::Unproven;
     };
-    if frame.is_some_and(|size| agrees(size, bounds, FRAME_TOLERANCE)) {
-        return Unit::Frame;
+    let client = mismatch(client, bounds).filter(|off| *off <= CLIENT_TOLERANCE);
+    let frame = frame
+        .and_then(|size| mismatch(size, bounds))
+        .filter(|off| *off <= FRAME_TOLERANCE);
+    match (client, frame) {
+        (Some(client), Some(frame)) if frame < client => Unit::Frame,
+        (Some(_), _) => Unit::Client,
+        (None, Some(_)) => Unit::Frame,
+        (None, None) => Unit::Unproven,
     }
-    if agrees(client, bounds, CLIENT_TOLERANCE) {
-        return Unit::Client;
-    }
-    Unit::Unproven
 }
 
 #[cfg(test)]

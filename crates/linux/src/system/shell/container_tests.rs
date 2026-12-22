@@ -3,9 +3,9 @@ use std::cell::Cell;
 use agent_desktop_core::{AdapterError, Deadline, DeliverySemantics, ErrorCode};
 
 use super::{Landmark, Located, UNREAD_RETRIES, locate_in, locate_settled};
-use crate::system::shell::anchor::Anchor;
 use crate::system::shell::fake_tree::MENU;
 use crate::system::shell::fake_tree::{FakeTree, PANEL, WINDOW, at, gnome_shell};
+use crate::system::shell::kinds::Anchor;
 use crate::system::shell::light::{Light, Nodes};
 use crate::tree::AtspiElement;
 use crate::tree::vocabulary::role_numbers::{LABEL, PUSH_BUTTON, TOGGLE_BUTTON};
@@ -185,4 +185,66 @@ fn an_unproven_native_tray_uses_only_the_logical_shell_root() {
         locate(&tree, Landmark::TrayPanel).expect("a logical tray is independent of panel layout");
     assert_eq!(located.container.element.path(), "/w");
     assert_eq!(located.container.role, WINDOW);
+}
+
+struct Counting<'a> {
+    tree: &'a FakeTree,
+    full_reads: std::cell::RefCell<Vec<String>>,
+}
+
+impl Nodes for Counting<'_> {
+    fn read(&self, node: &AtspiElement) -> Result<Light, AdapterError> {
+        self.full_reads.borrow_mut().push(node.path().to_owned());
+        self.tree.read(node)
+    }
+}
+
+#[test]
+fn locating_the_message_list_reads_only_the_showing_part_of_a_large_shell_tree() {
+    let mut tree = gnome_shell(true, false);
+    tree.add(Some("/w"), "/hidden_root", PANEL, "", at(0, 0, 10, 10));
+    tree.hide("/hidden_root");
+    for group in 0..30 {
+        let parent = format!("/hidden_{group}");
+        tree.add(Some("/hidden_root"), &parent, PANEL, "", at(0, 0, 10, 10));
+        for leaf in 0..100 {
+            tree.add(
+                Some(&parent),
+                &format!("{parent}_{leaf}"),
+                PANEL,
+                "",
+                at(0, 0, 10, 10),
+            );
+        }
+    }
+    let nodes = Counting {
+        tree: &tree,
+        full_reads: Default::default(),
+    };
+    let located = locate_in(
+        &nodes,
+        &FakeTree::root(),
+        Anchor::Landmark(Landmark::MessageList),
+        Deadline::after(5_000).unwrap(),
+    )
+    .expect("the footer row proves the list");
+    assert_eq!(located.container.element.path(), "/list");
+    let reads = nodes.full_reads.borrow();
+    assert!(reads.len() < 200, "{} reads", reads.len());
+    assert!(!reads.iter().any(|path| path.starts_with("/hidden_0")));
+}
+
+#[test]
+fn a_message_list_that_is_not_showing_is_not_found() {
+    let mut tree = gnome_shell(true, false);
+    tree.hide("/list");
+    let error = locate(&tree, Landmark::MessageList).expect_err("a closed list is unseen");
+    assert_eq!(error.code, ErrorCode::ActionNotSupported);
+}
+
+#[test]
+fn a_showing_list_with_its_clear_button_hidden_is_still_found() {
+    let tree = gnome_shell(false, false);
+    let located = locate(&tree, Landmark::MessageList).expect("an empty list is still the list");
+    assert_eq!(located.container.element.path(), "/list");
 }

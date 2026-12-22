@@ -4,7 +4,10 @@
 //! however many agents drew inside it. Nothing here is told which agents exist
 //! — their ids belong to whoever started them — so the session's endpoints are
 //! found rather than derived, by listing the pipes the OS is serving and
-//! keeping the ones whose names begin with this session's segment.
+//! keeping the ones whose names begin with this session's segment. The
+//! session's segment is taken from every generation in the ledger, not only
+//! the live one, because a renderer left drawing under a retired generation
+//! serves a pipe this build can name but not talk to.
 //!
 //! The reference does the same thing against its socket directory. A named
 //! pipe has no directory entry, but the object namespace is enumerable through
@@ -30,8 +33,8 @@ use windows_sys::Win32::Storage::FileSystem::{
 #[cfg(target_os = "windows")]
 const PIPE_DIRECTORY: &str = r"\\.\pipe\*";
 
-/// The names this session is answering on right now, including the one it
-/// answers on when no agent was named.
+/// The names this session is answering on right now, including the one each
+/// generation serves when no agent was named.
 ///
 /// Returning an empty list is not evidence that a session has no renderer:
 /// an enumeration that fails answers the same way. The caller uses this to
@@ -40,15 +43,35 @@ const PIPE_DIRECTORY: &str = r"\\.\pipe\*";
 /// session already stopped.
 #[cfg(target_os = "windows")]
 pub(crate) fn session_endpoints(root: &Path, session_id: &str) -> Vec<String> {
-    let prefix = pipe_name::session_prefix(root, session_id);
-    let mut found = vec![pipe_name::pipe_name(root, session_id, None)];
-    for name in list_pipes() {
-        if name.starts_with(&prefix) {
-            found.push(format!(r"\\.\pipe\{name}"));
-        }
-    }
+    let prefixes = pipe_name::session_prefixes(root, session_id);
+    let mut found = pipe_name::PROTOCOL_GENERATIONS
+        .iter()
+        .map(|generation| pipe_name::pipe_name_for_generation(root, session_id, None, generation))
+        .collect::<Vec<_>>();
+    found.extend(matching_pipes(&prefixes, list_pipes()));
     found.sort();
     found.dedup();
+    found
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn retired_agent_endpoints(root: &Path, session_id: &str) -> Vec<String> {
+    let prefixes = pipe_name::retired_session_prefixes(root, session_id);
+    matching_pipes(&prefixes, list_pipes())
+}
+
+#[cfg(target_os = "windows")]
+fn matching_pipes(prefixes: &[String], names: Vec<String>) -> Vec<String> {
+    let mut found = names
+        .into_iter()
+        .filter(|name| {
+            prefixes
+                .iter()
+                .any(|prefix| name.starts_with(prefix.as_str()))
+        })
+        .map(|name| format!(r"\\.\pipe\{name}"))
+        .collect::<Vec<_>>();
+    found.sort();
     found
 }
 

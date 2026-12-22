@@ -57,13 +57,13 @@ pub fn execute(
         ref_id: args.from.ref_id.as_deref(),
         xy: args.from.xy,
         missing_input_message: "Provide --from <ref> or --from-xy x,y",
-        headed_requirement: crate::HeadedRequirement::FocusedWindowAndCursor,
+        focuses_window: true,
     };
     let to_args = PointResolveArgs {
         ref_id: args.to.ref_id.as_deref(),
         xy: args.to.xy,
         missing_input_message: "Provide --to <ref> or --to-xy x,y",
-        headed_requirement: crate::HeadedRequirement::None,
+        focuses_window: false,
     };
     let auto_wait = args.timeout_ms.is_some_and(|timeout_ms| timeout_ms > 0);
     let cursor = crate::cursor_overlay::hold_cursor(context, deadline);
@@ -139,7 +139,15 @@ pub fn execute(
         params.validate(deadline)?;
         Ok((from, to, lease, params))
     })?;
-    crate::cursor_overlay::submit_travel(adapter, context, from.point.clone(), &lease, false);
+    let from_owner = from.source_entry.as_ref().map(|entry| entry.process.pid);
+    let to_owner = to.source_entry.as_ref().map(|entry| entry.process.pid);
+    crate::cursor_overlay::submit_travel(
+        adapter,
+        context,
+        from.point.clone(),
+        &lease,
+        crate::CursorArrival::new(false, from_owner),
+    );
     let drag_tracking = crate::cursor_overlay::submit_drag(
         adapter,
         context,
@@ -157,15 +165,16 @@ pub fn execute(
             context,
             from.point.clone(),
             to.point.clone(),
+            to_owner,
         );
     } else if delivered {
-        crate::cursor_overlay::submit(
+        crate::cursor_overlay::submit_effect(
             adapter,
             context,
             to.point.clone(),
             None,
             false,
-            crate::CursorPhase::Effect,
+            to_owner,
         );
     } else {
         crate::cursor_overlay::cancel_drag(adapter, context);

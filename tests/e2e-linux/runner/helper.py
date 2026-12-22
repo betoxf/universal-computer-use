@@ -133,8 +133,8 @@ def activate(node):
 
 
 @contextlib.contextmanager
-def managed(ctx, name, args=()):
-    app = apps.launch_qt(ctx.tier) if name == "Qt" else apps.launch(ctx.tier, name, args)
+def managed(ctx, name, args=(), env=None):
+    app = apps.launch_qt(ctx.tier, env_extra=env) if name == "Qt" else apps.launch(ctx.tier, name, args, env_extra=env)
     try:
         yield app
     finally:

@@ -1,7 +1,8 @@
 use super::Scratch;
+use crate::system::private_directory::wide_null;
 use crate::system::private_file::WindowsPrivateFile;
 use crate::system::private_file::replace::{
-    promote_temp_to_destination, replace_file_call, replace_style_failure_detail, to_wide_null,
+    promote_temp_to_destination, replace_file_call, replace_style_failure_detail,
 };
 use agent_desktop_core::PrivateFileOps;
 use std::fs::{File, OpenOptions};
@@ -25,8 +26,8 @@ fn open_reader_with_share(path: &Path, share: u32) -> File {
 }
 
 fn move_file_call(source: &Path, destination: &Path) -> std::io::Result<()> {
-    let source_wide = to_wide_null(source)?;
-    let destination_wide = to_wide_null(destination)?;
+    let source_wide = wide_null(source)?;
+    let destination_wide = wide_null(destination)?;
     let succeeded = unsafe {
         MoveFileExW(
             source_wide.as_ptr(),
@@ -180,7 +181,7 @@ fn a_failed_promotion_carries_the_replace_style_diagnosis_into_its_message() {
         "the open source must be what fails here, so the diagnosis below is the one under test"
     );
 
-    let refused = promote_temp_to_destination(&destination, &replacement).unwrap_err();
+    let refused = promote_temp_to_destination(&destination, &replacement, true).unwrap_err();
 
     let message = refused.to_string();
     assert!(

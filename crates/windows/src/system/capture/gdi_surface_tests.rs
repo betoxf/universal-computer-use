@@ -1,5 +1,23 @@
-use super::{GdiDcPair, gdi_balance, reject_oversized_capture, restore_selected_bitmap};
+use super::{
+    GdiDcPair, gdi_balance, mark_opaque, reject_oversized_capture, restore_selected_bitmap,
+};
 use agent_desktop_core::ErrorCode;
+
+/// GDI leaves the alpha byte at zero outside DWM composition, and the PNG
+/// encoder keeps it, so an unmarked capture decodes as fully transparent.
+#[test]
+fn gdi_pixels_become_opaque_and_keep_their_colour() {
+    let mut pixels = vec![
+        0x56, 0x34, 0x12, 0x00, 0xff, 0xff, 0xff, 0x00, 0x01, 0x02, 0x03, 0x7f,
+    ];
+    mark_opaque(&mut pixels);
+    assert_eq!(
+        pixels,
+        vec![
+            0x56, 0x34, 0x12, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01, 0x02, 0x03, 0xff
+        ]
+    );
+}
 
 #[test]
 fn capture_dimensions_stop_at_the_png_pixel_budget() {

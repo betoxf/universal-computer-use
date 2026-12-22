@@ -10,31 +10,16 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use agent_desktop_core::{AdapterError, Deadline, DeliverySemantics, ErrorCode};
 use rustix::fs::{MemfdFlags, memfd_create};
 
-use super::owner_record::{self, Outcome, OwnerRecord};
+use super::owner_record::{self, Handshake};
 use crate::input::clipboard::payload::{Payload, frame};
 
 const FIRST_PAUSE: Duration = Duration::from_millis(2);
 const LONGEST_PAUSE: Duration = Duration::from_millis(25);
 const NONCE_BYTES: usize = 8;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Handshake {
-    Ready(OwnerRecord),
-    Failed(String),
-    Exited(String),
-    TimedOut,
-}
-
 pub(crate) trait HandshakeProbe {
-    fn outcome(&mut self) -> Option<Outcome>;
+    fn outcome(&mut self) -> Option<Handshake>;
     fn exit_reason(&mut self) -> Option<String>;
-}
-
-fn conclude(outcome: Outcome) -> Handshake {
-    match outcome {
-        Outcome::Ready(record) => Handshake::Ready(record),
-        Outcome::Failed(message) => Handshake::Failed(message),
-    }
 }
 
 /// Waits for the owner to publish its record, with a backoff that stays
@@ -44,10 +29,10 @@ pub(crate) fn await_handshake(probe: &mut dyn HandshakeProbe, deadline: Deadline
     let mut pause = FIRST_PAUSE;
     loop {
         if let Some(outcome) = probe.outcome() {
-            return conclude(outcome);
+            return outcome;
         }
         if let Some(reason) = probe.exit_reason() {
-            return probe.outcome().map_or(Handshake::Exited(reason), conclude);
+            return probe.outcome().unwrap_or(Handshake::Exited(reason));
         }
         if deadline.is_expired() {
             return Handshake::TimedOut;
@@ -65,8 +50,8 @@ pub(crate) struct ChildProbe<'a> {
 }
 
 impl HandshakeProbe for ChildProbe<'_> {
-    fn outcome(&mut self) -> Option<Outcome> {
-        owner_record::read_outcome(self.dir, self.display, self.nonce)
+    fn outcome(&mut self) -> Option<Handshake> {
+        owner_record::read_handshake(self.dir, self.display, self.nonce)
     }
 
     fn exit_reason(&mut self) -> Option<String> {

@@ -5,14 +5,13 @@ use agent_desktop_core::{
     StepMechanism,
 };
 use zbus::Connection;
-use zbus::zvariant::Value;
+use zbus::export::serde::Serialize;
+use zbus::zvariant::{DynamicType, Value};
 
 use super::TrayTarget;
 use super::call;
-use super::menu_layout::{self, Layout, LayoutEntry};
-use super::menu_resolve;
+use super::menu_layout::{self, Layout, LayoutEntry, MENU_INTERFACE};
 
-const MENU_INTERFACE: &str = "com.canonical.dbusmenu";
 const VERIFY_WINDOW: Duration = Duration::from_millis(600);
 const VERIFY_POLL: Duration = Duration::from_millis(40);
 
@@ -52,12 +51,16 @@ pub(crate) fn validate(entry: &LayoutEntry) -> Result<Pick, AdapterError> {
     })
 }
 
-fn send_clicked(
+fn send_menu<B>(
     connection: &Connection,
     target: &TrayTarget,
-    id: i32,
+    method: &str,
+    body: &B,
     deadline: Deadline,
-) -> Result<(), AdapterError> {
+) -> Result<(), AdapterError>
+where
+    B: Serialize + DynamicType,
+{
     let menu = target.menu_path.as_deref().unwrap_or_default();
     call::call(
         connection,
@@ -66,29 +69,8 @@ fn send_clicked(
             path: menu,
             interface: MENU_INTERFACE,
         },
-        "Event",
-        &(id, "clicked", Value::from(0i32), 0u32),
-        deadline,
-    )
-    .map(|_| ())
-}
-
-fn send_about_to_show(
-    connection: &Connection,
-    target: &TrayTarget,
-    id: i32,
-    deadline: Deadline,
-) -> Result<(), AdapterError> {
-    let menu = target.menu_path.as_deref().unwrap_or_default();
-    call::call(
-        connection,
-        call::Endpoint {
-            destination: &target.owner,
-            path: menu,
-            interface: MENU_INTERFACE,
-        },
-        "AboutToShow",
-        &(id,),
+        method,
+        body,
         deadline,
     )
     .map(|_| ())
@@ -113,7 +95,7 @@ fn checked_after(
     loop {
         let flipped = reread(connection, target, deadline)
             .ok()
-            .and_then(|layout| menu_resolve::find(&layout, target).ok().map(|e| e.checked))
+            .and_then(|layout| menu_layout::find(&layout, target).ok().map(|e| e.checked))
             .is_some_and(|now| now != Some(before));
         if flipped {
             return true;
@@ -139,11 +121,17 @@ pub(crate) fn deliver(
     deadline: Deadline,
 ) -> Result<ActionResult, AdapterError> {
     let layout = reread(connection, target, deadline)?;
-    let entry = menu_resolve::find(&layout, target)?;
+    let entry = menu_layout::find(&layout, target)?;
     let id = entry.id;
     match validate(entry)? {
         Pick::Clicked => {
-            send_clicked(connection, target, id, deadline)?;
+            send_menu(
+                connection,
+                target,
+                "Event",
+                &(id, "clicked", Value::from(0i32), 0u32),
+                deadline,
+            )?;
             let step =
                 ActionStep::succeeded("dbusmenu-event").with_mechanism(StepMechanism::SemanticApi);
             let verified = entry
@@ -157,15 +145,15 @@ pub(crate) fn deliver(
             Ok(result_of(step))
         }
         Pick::ShowSubmenu => {
-            send_about_to_show(connection, target, id, deadline)?;
+            send_menu(connection, target, "AboutToShow", &(id,), deadline)?;
             let step = ActionStep::succeeded("dbusmenu-about-to-show")
                 .with_mechanism(StepMechanism::SemanticApi);
             let opened = reread(connection, target, deadline)
                 .ok()
                 .and_then(|after| {
-                    menu_resolve::find(&after, target)
-                        .ok()
-                        .map(|entry| !entry.children.is_empty())
+                    menu_layout::find(&after, target).ok().map(|after_entry| {
+                        !after_entry.children.is_empty() && after_entry.children != entry.children
+                    })
                 })
                 .unwrap_or(false);
             Ok(result_of(if opened {

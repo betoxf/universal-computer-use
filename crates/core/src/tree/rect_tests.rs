@@ -25,6 +25,19 @@ fn bounds_hash_differs_when_any_coordinate_differs() {
 }
 
 #[test]
+fn contains_holds_the_point_only_within_the_half_open_rectangle() {
+    use crate::Point;
+
+    let area = rect(10.0, 20.0, 30.0, 40.0);
+    for (x, y) in [(10.0, 20.0), (39.5, 59.5), (10.0, 59.0)] {
+        assert!(area.contains(&Point { x, y }), "{x},{y}");
+    }
+    for (x, y) in [(40.0, 20.0), (10.0, 60.0), (9.9, 20.0), (10.0, 19.9)] {
+        assert!(!area.contains(&Point { x, y }), "{x},{y}");
+    }
+}
+
+#[test]
 fn bounds_hash_ignores_sub_centi_unit_jitter() {
     let selected = rect(10.0, 20.0, 30.0, 40.0);
     let jittered = rect(10.004, 20.004, 30.004, 40.004);

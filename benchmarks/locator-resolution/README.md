@@ -23,7 +23,7 @@ The three live modes measure different things:
 
 The harness does not report absolute native AX call counts, because role-dependent action and settable probes make that count inaccurate. Native Slack and Electron measurements need Accessibility permission. Run them with the opt-in live harness, `tests/e2e/electron-live.sh`, not with this benchmark.
 
-To produce the repo-wide report, run `bash scripts/perf-baseline-compare.sh`, optionally with `--apps "Slack,Google Chrome"`. It writes `report.html`. The report covers the HEAD vs merge-base fixture A/B, the optional read-only app probes and this benchmark.
+To produce the repo-wide report, run `bash benchmarks/perf-baseline-compare.sh`, optionally with `--apps "Slack,Google Chrome"`. It writes `report.html`. The report covers the HEAD vs merge-base fixture A/B, the optional read-only app probes and this benchmark.
 
 ## Electron and Chromium activation (macOS)
 

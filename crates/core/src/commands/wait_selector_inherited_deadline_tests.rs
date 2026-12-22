@@ -66,7 +66,7 @@ fn expired_inherited_deadline_without_a_snapshot_still_emits_wait_timeout() {
             timeout_ms: 30_000,
             ..base_input("button:absent", false)
         },
-        &ErrorThenTreeAdapter,
+        &ErrorThenTreeAdapter::default(),
         &CommandContext::default(),
     )
     .unwrap_err();

@@ -1,6 +1,6 @@
 use super::*;
 
-fn isolated(test: &str) -> bool {
+pub(super) fn isolated(test: &str) -> bool {
     const CHILD: &str = "AD_CLIPBOARD_REAPER_TEST_CHILD";
     if std::env::var(CHILD).as_deref() == Ok(test) {
         return false;
@@ -90,6 +90,15 @@ impl SelectionServer for RefuseAfterOwner<'_> {
         self.server.targets(display, deadline)
     }
 
+    fn bytes(
+        &self,
+        display: &str,
+        target: &str,
+        deadline: Deadline,
+    ) -> Result<Option<Vec<u8>>, Fault> {
+        self.server.bytes(display, target, deadline)
+    }
+
     fn release(&self, display: &str, deadline: Deadline) -> Result<(), Fault> {
         self.server.release(display, deadline)
     }
@@ -124,7 +133,6 @@ fn check_failure(world: &World, helper: &Path, display: &str, server: &dyn Selec
             pid as i32
         );
     }
-    fs::remove_dir_all(&world.root).expect("remove this test's scratch");
     assert!(
         reaped,
         "startup failure must terminate and reap the helper before returning"

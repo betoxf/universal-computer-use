@@ -4,13 +4,12 @@ use crate::actions::physical_target::{
     delivery_point, ensure_headed_click_policy, ensure_keyboard_policy, focus_lost_before_delivery,
 };
 use crate::input::elevation::evaluate_integrity_gate;
-use crate::input::keyboard::reject_standalone_key_state;
 use crate::input::mouse::standalone_state_error;
 use crate::input::{
     DragReleaseGuard, KeyReleaseGuard, NormalizedPoint, ensure_chunk_budget,
     keyboard_send_fake_sink as key_sink, mouse_send_fake_sink as mouse_sink, preflight_text,
 };
-use crate::system::fixture::test_time::deadline;
+use crate::system::test_support::test_time::deadline;
 use agent_desktop_core::{
     Action, ActionResult, ActionStep, AdapterError, AppError, Deadline, DeliverySemantics,
     ErrorCode, ErrorPayload, InteractionPolicy, KeyCombo, MouseButton, Point, Rect,
@@ -184,19 +183,6 @@ fn stale_ref_delivery_point_wire_shape() {
 #[test]
 fn standalone_mouse_state_wire_shape() {
     let error = standalone_state_error();
-
-    assert_code_wire(&error, ErrorCode::ActionNotSupported);
-    assert_disposition_wire(&error, DeliverySemantics::not_delivered());
-    assert_details_keys(
-        &error,
-        &["raw_input_emitted", "requires_daemon_owned_transaction"],
-    );
-    assert_no_forbidden_detail_keys(&error);
-}
-
-#[test]
-fn standalone_key_state_wire_shape() {
-    let error = reject_standalone_key_state(&combo(), true).expect_err("held edge");
 
     assert_code_wire(&error, ErrorCode::ActionNotSupported);
     assert_disposition_wire(&error, DeliverySemantics::not_delivered());

@@ -1,12 +1,7 @@
-use std::io::ErrorKind;
-
-use super::failure::Failure;
-use super::liveness::Liveness;
-use super::read_failure::ReadFailure;
-
+use crate::system::{ACCESSIBLE_INTERFACE, NAME_HAS_NO_OWNER, SERVICE_UNKNOWN, within};
 use agent_desktop_core::{AdapterError, ErrorCode};
 
-use crate::system::{NAME_HAS_NO_OWNER, SERVICE_UNKNOWN, within};
+use super::node_read::{call, deserialize, property, read_name};
 
 pub(crate) const UNKNOWN_OBJECT: &str = "org.freedesktop.DBus.Error.UnknownObject";
 pub(crate) const UNKNOWN_METHOD: &str = "org.freedesktop.DBus.Error.UnknownMethod";
@@ -23,11 +18,7 @@ pub(crate) fn failure_of_name(name: &str) -> Failure {
 pub(crate) fn failure(error: &zbus::Error) -> Failure {
     match error {
         zbus::Error::MethodError(name, _, _) => failure_of_name(name.as_str()),
-        zbus::Error::InputOutput(io) | zbus::Error::Connection(io, _)
-            if io.kind() == ErrorKind::TimedOut =>
-        {
-            Failure::TimedOut
-        }
+        _ if crate::system::is_timed_out(error) => Failure::TimedOut,
         _ => Failure::Other,
     }
 }
@@ -97,28 +88,14 @@ async fn parent_listing(
     connection: &zbus::Connection,
     element: &crate::tree::AtspiElement,
 ) -> Option<Option<Vec<(String, String)>>> {
-    use zbus::zvariant::{OwnedValue, Structure, Value};
-    let reply = super::node_read::call(
-        connection,
-        element,
-        crate::system::PROPERTIES_INTERFACE,
-        "Get",
-        &(crate::system::ACCESSIBLE_INTERFACE, "Parent"),
-    )
-    .await
-    .ok()?;
-    let value = reply.body().deserialize::<OwnedValue>().ok()?;
-    let structure = Structure::try_from(value).ok()?;
-    let [Value::Str(name), Value::ObjectPath(path)] = structure.fields() else {
-        return None;
-    };
-    if path.as_str() == "/org/a11y/atspi/null" {
+    let (name, path) = parent_address(connection, element).await?;
+    if path == "/org/a11y/atspi/null" {
         return Some(Some(Vec::new()));
     }
     if name.is_empty() {
         return None;
     }
-    let parent = crate::tree::AtspiElement::new(name.to_string(), path.to_string(), element.pid());
+    let parent = crate::tree::AtspiElement::new(name, path, element.pid());
     Some(
         crate::tree::list_children(connection, &parent)
             .await
@@ -127,6 +104,112 @@ async fn parent_listing(
     )
 }
 
+pub(crate) async fn parent_address(
+    connection: &zbus::Connection,
+    element: &crate::tree::AtspiElement,
+) -> Option<(String, String)> {
+    use zbus::zvariant::{Structure, Value};
+    let value = property(connection, element, ACCESSIBLE_INTERFACE, "Parent")
+        .await
+        .ok()?;
+    let structure = Structure::try_from(value).ok()?;
+    match structure.fields() {
+        [Value::Str(name), Value::ObjectPath(path)] => Some((name.to_string(), path.to_string())),
+        _ => None,
+    }
+}
+
+/// Whether one `Accessible.GetRole` on the element fails in the object-gone
+/// family. Every live object of every toolkit answers `GetRole`, so only an
+/// error of that family corroborates a death; an answer, a timeout, a lost
+/// application and any other error corroborate nothing.
+pub(crate) async fn role_shows_gone(
+    connection: &zbus::Connection,
+    element: &crate::tree::AtspiElement,
+) -> bool {
+    super::node_read::call(
+        connection,
+        element,
+        crate::system::ACCESSIBLE_INTERFACE,
+        "GetRole",
+        &(),
+    )
+    .await
+    .is_err_and(|error| error_shows_gone(&error))
+}
+
+pub(crate) fn error_shows_gone(error: &zbus::Error) -> bool {
+    matches!(failure(error), Failure::Suspect)
+}
+
+/// What one failed call says on its own. The names of the suspect family are
+/// answered both by destroyed objects and by live ones for interfaces they do
+/// not implement (L17-2), so on their own they prove nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Failure {
+    AppGone,
+    Suspect,
+    TimedOut,
+    Other,
+}
+
+/// What a failed read of one field means for the read of its node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReadFailure {
+    AppGone,
+    ObjectGone,
+    Failed,
+}
+
+/// What a node's own `Accessible.GetRole` says about it. The call is
+/// implemented by every live node of every toolkit (L17-11), so its failure in
+/// the suspect family is the corroboration a destroyed object needs. A
+/// destroyed GTK3 or Chromium object keeps answering it for about 16 s
+/// (L17-6, L17-8): an answering node is alive to its own reads only, and
+/// presence is decided by the parent's child list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Liveness {
+    Alive,
+    TimedOut,
+    ObjectGone,
+    AppGone,
+}
+
+impl Liveness {
+    /// The liveness a `GetRole` outcome shows: `None` when the call answered.
+    pub(crate) fn of(role_error: Option<&zbus::Error>) -> Self {
+        match role_error.map(failure) {
+            None | Some(Failure::Other) => Self::Alive,
+            Some(Failure::AppGone) => Self::AppGone,
+            Some(Failure::Suspect) => Self::ObjectGone,
+            Some(Failure::TimedOut) => Self::TimedOut,
+        }
+    }
+}
+
+/// Whether a node that still answers `GetRole` reads as a destroyed GTK3
+/// object the bridge keeps for about 16 s (P5-4): an empty name and a state
+/// set with no state at all (P5-19). A live hidden, insensitive and
+/// unfocusable button also reads no state but keeps its name, a live nameless
+/// container keeps its states, and a read that failed proves nothing.
+pub(crate) fn answers_as_destroyed(name: Option<&str>, states: Option<&[u32]>) -> bool {
+    name == Some("") && states.is_some_and(|words| words.iter().all(|word| *word == 0))
+}
+
+/// Reads the name and state set of `element` and judges them with
+/// [`answers_as_destroyed`].
+pub(crate) async fn reads_as_destroyed(
+    connection: &zbus::Connection,
+    element: &crate::tree::AtspiElement,
+) -> bool {
+    let name = read_name(connection, element);
+    let states = call(connection, element, ACCESSIBLE_INTERFACE, "GetState", &());
+    let (name, states) = futures_util::future::join(name, states).await;
+    let name = name.flatten();
+    let states = deserialize::<Vec<u32>>(states).ok();
+    answers_as_destroyed(name.as_deref(), states.as_deref())
+}
+
 #[cfg(test)]
 #[path = "absence_tests.rs"]
-mod tests;
+mod absence_tests;

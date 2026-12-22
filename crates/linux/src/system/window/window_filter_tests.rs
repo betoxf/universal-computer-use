@@ -1,28 +1,11 @@
 use super::*;
-use crate::tree::live::test_support::words;
+use crate::tree::Field;
 
 #[test]
 fn frames_without_a_component_are_not_top_levels() {
     use crate::tree::surfaces::top_level::is_top_level;
     assert!(!is_top_level(&Field::Present(vec![])));
     assert!(!is_top_level(&Field::Failed("x".into())));
-}
-
-#[test]
-fn state_bits_become_visible_minimized_and_active() {
-    let shown = frame_state(&Field::Present(words(&[25, 1])));
-    assert_eq!(
-        shown,
-        FrameState {
-            visible: Some(true),
-            minimized: Some(false),
-            active: Some(true),
-            modal: Some(false)
-        }
-    );
-    let hidden = frame_state(&Field::Present(words(&[15])));
-    assert_eq!(hidden.visible, Some(false));
-    assert_eq!(hidden.minimized, Some(true));
 }
 
 #[test]
@@ -133,7 +116,7 @@ fn a_proven_native_menu_does_not_hide_a_managed_window() {
     };
     let menu = X11Client {
         id: 21,
-        title: String::new(),
+        title: Default::default(),
         bounds: Some(Extents {
             width: 200,
             height: 300,
@@ -190,13 +173,14 @@ fn listed(
 ) -> crate::system::registry::listed_window::ListedWindow {
     use agent_desktop_core::{WindowInfo, WindowState};
     crate::system::registry::listed_window::ListedWindow {
+        alert: false,
         app: 0,
         info: WindowInfo {
             id: format!("{:?}", frame.extents),
             title: frame.title.clone(),
             app: "app".into(),
             pid: frame.pid.into(),
-            process_instance: Some("boot:1".into()),
+            process_instance: Some("0123456789abcdef0123456789abcdef:1".into()),
             bounds: None,
             state: WindowState {
                 visible: Some(true),
@@ -221,7 +205,7 @@ fn classify_frames(
     helpers: &std::collections::HashSet<u32>,
     complete: bool,
 ) -> Result<bool, agent_desktop_core::AdapterError> {
-    native_group::classify(
+    classify(
         &listed(frame),
         &frames.iter().map(listed).collect::<Vec<_>>(),
         clients,
@@ -263,7 +247,7 @@ fn embedded_accessibility_frames_preserve_the_unique_native_window_and_refuse_un
     let client = X11Client {
         id: 20,
         pid: Some(7),
-        title: main.title.clone(),
+        title: main.title.clone().into(),
         bounds: Some(bounds),
         extents: None,
         hidden: false,
@@ -272,8 +256,8 @@ fn embedded_accessibility_frames_preserve_the_unique_native_window_and_refuse_un
     let users = HashSet::from([20]);
     let helpers = HashSet::new();
     let clients = std::slice::from_ref(&client);
-    assert!(native_group::classify(&frames[0], &frames, clients, &users, &helpers, true).unwrap());
-    assert!(!native_group::classify(&frames[1], &frames, clients, &users, &helpers, true).unwrap());
+    assert!(classify(&frames[0], &frames, clients, &users, &helpers, true).unwrap());
+    assert!(!classify(&frames[1], &frames, clients, &users, &helpers, true).unwrap());
     for variant in 0..9 {
         let mut unsafe_frames = frames.clone();
         let mut unsafe_users = users.clone();
@@ -291,7 +275,7 @@ fn embedded_accessibility_frames_preserve_the_unique_native_window_and_refuse_un
             _ => unsafe_frames[1].info.state.minimized = None,
         }
         assert!(
-            native_group::classify(
+            classify(
                 &unsafe_frames[0],
                 &unsafe_frames,
                 clients,
@@ -303,7 +287,7 @@ fn embedded_accessibility_frames_preserve_the_unique_native_window_and_refuse_un
             "unsafe variant {variant}"
         );
     }
-    assert!(native_group::classify(&frames[0], &frames, clients, &users, &helpers, false).is_err());
+    assert!(classify(&frames[0], &frames, clients, &users, &helpers, false).is_err());
     let menu_bounds = Extents {
         x: 300,
         y: 300,
@@ -326,7 +310,7 @@ fn embedded_accessibility_frames_preserve_the_unique_native_window_and_refuse_un
     let helpers = HashSet::from([21]);
     for (index, expected) in [true, false, false].into_iter().enumerate() {
         assert_eq!(
-            native_group::classify(
+            classify(
                 &mixed_frames[index],
                 &mixed_frames,
                 &mixed_clients,

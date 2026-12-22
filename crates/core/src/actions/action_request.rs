@@ -1,6 +1,7 @@
 use crate::Point;
 use crate::actions::action::Action;
 use crate::actions::interaction_policy::InteractionPolicy;
+use crate::actions::typing_mode::TypingMode;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -13,15 +14,14 @@ pub struct ActionRequest {
     pub(crate) verified_point: Option<Point>,
     #[serde(skip)]
     pub(crate) expected_process: Option<crate::ProcessIdentity>,
+    #[serde(skip)]
+    pub typing_mode: TypingMode,
 }
 
 impl ActionRequest {
-    pub fn headed_requirement(&self) -> crate::HeadedRequirement {
-        if self.policy.is_headed() {
-            self.action.headed_requirement()
-        } else {
-            crate::HeadedRequirement::None
-        }
+    /// What the action focuses before delivery, when the policy is headed.
+    pub fn headed_focus(&self) -> Option<crate::HeadedFocus> {
+        self.policy.is_headed().then(|| self.action.headed_focus())
     }
 
     pub fn headless(action: Action) -> Self {
@@ -31,6 +31,7 @@ impl ActionRequest {
             timeout_ms: None,
             verified_point: None,
             expected_process: None,
+            typing_mode: TypingMode::default(),
         }
     }
 
@@ -41,6 +42,7 @@ impl ActionRequest {
             timeout_ms: None,
             verified_point: None,
             expected_process: None,
+            typing_mode: TypingMode::default(),
         }
     }
 
@@ -51,7 +53,13 @@ impl ActionRequest {
             timeout_ms: None,
             verified_point: None,
             expected_process: None,
+            typing_mode: TypingMode::default(),
         }
+    }
+
+    pub fn with_typing_mode(mut self, typing_mode: TypingMode) -> Self {
+        self.typing_mode = typing_mode;
+        self
     }
 
     pub fn with_timeout_ms(mut self, timeout_ms: Option<u64>) -> Self {
@@ -69,6 +77,18 @@ impl ActionRequest {
         self
     }
 
+    /// The lease this request needs: the application's own, unless it uses real
+    /// input or runs beside the front guard.
+    pub fn lease_scope(
+        &self,
+        adapter: &dyn crate::PlatformAdapter,
+        pid: crate::ProcessId,
+    ) -> crate::InteractionLeaseScope {
+        let real_input = self.policy.allow_focus_steal || self.policy.allow_cursor_move;
+        let guarded = adapter.guards_front() && self.action.can_open_window();
+        crate::InteractionLeaseScope::for_input(real_input || guarded, None, Some(pid))
+    }
+
     pub fn verified_point(&self) -> Option<&Point> {
         self.verified_point.as_ref()
     }
@@ -77,6 +97,10 @@ impl ActionRequest {
         self.expected_process.as_ref()
     }
 }
+
+#[cfg(test)]
+#[path = "action_request_lease_tests.rs"]
+mod lease_tests;
 
 #[cfg(test)]
 mod tests {
@@ -97,18 +121,15 @@ mod tests {
     }
 
     #[test]
-    fn headed_requirement_is_inert_until_the_caller_selects_headed_mode() {
+    fn headed_focus_is_inert_until_the_caller_selects_headed_mode() {
+        assert_eq!(ActionRequest::headless(Action::Click).headed_focus(), None);
         assert_eq!(
-            ActionRequest::headless(Action::Click).headed_requirement(),
-            crate::HeadedRequirement::None
+            ActionRequest::headed(Action::Click).headed_focus(),
+            Some(crate::HeadedFocus::WindowAndCursor)
         );
         assert_eq!(
-            ActionRequest::headed(Action::Click).headed_requirement(),
-            crate::HeadedRequirement::FocusedWindowAndCursor
-        );
-        assert_eq!(
-            ActionRequest::headed(Action::TypeText("text".into())).headed_requirement(),
-            crate::HeadedRequirement::FocusedWindow
+            ActionRequest::headed(Action::TypeText("text".into())).headed_focus(),
+            Some(crate::HeadedFocus::Window)
         );
     }
 

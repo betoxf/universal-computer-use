@@ -1,8 +1,8 @@
-use super::{MenuFamily, in_window, popup_roots, top_level};
+use super::{in_window, popup_roots, top_level};
 use crate::system::menu::menu_fixture::*;
 
-fn families(found: &[super::Found<'_>]) -> Vec<MenuFamily> {
-    found.iter().map(|popup| popup.family).collect()
+fn top_levels(found: &[super::Found<'_>]) -> Vec<bool> {
+    found.iter().map(|popup| popup.top_level).collect()
 }
 
 #[test]
@@ -17,7 +17,7 @@ fn a_checked_menu_toggle_exposes_its_direct_showing_items_as_a_popup() {
         let found = in_window(&frame);
         assert_eq!(!found.is_empty(), expected);
         if expected {
-            assert_eq!(families(&found), [MenuFamily::Gtk3Popover]);
+            assert_eq!(top_levels(&found), [false]);
             assert_eq!(found[0].items, 2);
         }
     }
@@ -37,7 +37,7 @@ fn a_checked_menu_toggle_exposes_its_direct_showing_items_as_a_popup() {
 fn a_gtk4_popover_inside_the_frame_is_one_popup_rooted_at_its_menu() {
     let frame = frame_with(vec![node(PANEL, "", &[SHOWING], vec![gtk4_popover(true)])]);
     let found = in_window(&frame);
-    assert_eq!(families(&found), [MenuFamily::Gtk4Popover]);
+    assert_eq!(top_levels(&found), [false]);
     assert_eq!(found[0].items, 2);
     assert_eq!(
         found[0]
@@ -55,7 +55,7 @@ fn a_gtk4_popover_inside_the_frame_is_one_popup_rooted_at_its_menu() {
 #[test]
 fn a_gtk3_menu_bar_whose_items_show_is_open_and_one_whose_items_do_not_is_not() {
     let open = frame_with(vec![gtk3_bar(true)]);
-    assert_eq!(families(&in_window(&open)), [MenuFamily::Gtk3Bar]);
+    assert_eq!(top_levels(&in_window(&open)), [false]);
     let idle = frame_with(vec![gtk3_bar(false)]);
     assert!(in_window(&idle).is_empty());
 }
@@ -64,7 +64,7 @@ fn a_gtk3_menu_bar_whose_items_show_is_open_and_one_whose_items_do_not_is_not() 
 fn a_qt_popup_is_open_only_while_its_items_show() {
     let open = frame_with(vec![qt_bar(true)]);
     let found = in_window(&open);
-    assert_eq!(families(&found), [MenuFamily::Qt]);
+    assert_eq!(top_levels(&found), [false]);
     assert_eq!(found[0].items, 2);
     let closed = frame_with(vec![qt_bar(false)]);
     assert!(in_window(&closed).is_empty());
@@ -129,19 +129,19 @@ fn check_menu_items_count_toward_the_items_of_a_popup() {
 }
 
 #[test]
-fn a_nameless_top_level_window_holding_a_menu_is_a_gtk3_context_popup() {
+fn a_nameless_top_level_window_holding_a_menu_is_a_top_level_popup() {
     let window = gtk3_context_window();
     let found = top_level(&window).expect("a popup");
-    assert_eq!(found.family, MenuFamily::Gtk3Context);
+    assert!(found.top_level);
     assert_eq!(found.root.payload.node.traits.role.present(), Some(&MENU));
     assert_eq!(found.items, 2);
 }
 
 #[test]
-fn a_nameless_top_level_frame_holding_a_menu_bar_menu_is_a_chromium_popup() {
+fn a_nameless_top_level_frame_holding_a_menu_bar_menu_is_a_top_level_popup() {
     let frame = chromium_frame();
     let found = top_level(&frame).expect("a popup");
-    assert_eq!(found.family, MenuFamily::Chromium);
+    assert!(found.top_level);
     assert_eq!(found.root.payload.node.traits.role.present(), Some(&MENU));
 }
 
@@ -166,7 +166,7 @@ fn a_titled_window_or_one_with_other_content_is_not_a_popup() {
 fn a_hidden_top_level_window_or_one_with_closed_items_is_not_a_popup() {
     let mut hidden = gtk3_context_window();
     hidden.payload.node.traits.states =
-        crate::tree::Field::Present(crate::tree::live::test_support::words(&[]));
+        crate::tree::Field::Present(crate::tree::test_support::helpers::words(&[]));
     assert!(top_level(&hidden).is_none());
     let closed = node(
         WINDOW,
@@ -187,7 +187,7 @@ fn a_menu_that_does_not_show_is_not_open_though_its_items_do() {
 fn a_checked_toggle_with_a_modal_showing_panel_of_buttons_is_a_gtk3_popover() {
     let frame = frame_with(vec![header_toggle(true), header_popover_panel(true)]);
     let found = in_window(&frame);
-    assert_eq!(families(&found), [MenuFamily::Gtk3Popover]);
+    assert_eq!(top_levels(&found), [false]);
     assert_eq!(found[0].items, 2);
 }
 
@@ -228,12 +228,12 @@ fn a_menu_found_by_another_rule_hides_the_popover_rule() {
         header_popover_panel(true),
         gtk3_bar(true),
     ]);
-    assert_eq!(families(&in_window(&frame)), [MenuFamily::Gtk3Bar]);
+    assert_eq!(top_levels(&in_window(&frame)), [false]);
 }
 
 #[test]
 fn menu_regression_expanded_popup_button_exposes_its_showing_panel() {
-    use crate::tree::vocabulary::state_bits::{EXPANDED, PRESSED};
+    use crate::tree::vocabulary::states::{EXPANDED, PRESSED};
     let panel = node(
         PANEL,
         "",
@@ -248,7 +248,7 @@ fn menu_regression_expanded_popup_button_exposes_its_showing_panel() {
         vec![inner, panel],
     );
     let found = in_window(&opener);
-    assert_eq!(families(&found), [MenuFamily::Gtk4Popover]);
+    assert_eq!(top_levels(&found), [false]);
     assert_eq!(
         found[0].root.payload.node.traits.role.present(),
         Some(&PANEL)
@@ -285,7 +285,7 @@ fn an_expanded_menu_button_whose_popover_shows_only_a_label_has_that_popover_as_
 
 #[test]
 fn a_menu_found_by_a_menu_rule_keeps_its_own_roots() {
-    use crate::tree::vocabulary::state_bits::{EXPANDED, PRESSED};
+    use crate::tree::vocabulary::states::{EXPANDED, PRESSED};
     let panel = node(PANEL, "", &[SHOWING], vec![gtk4_popover(true)]);
     let inner = node(TOGGLE, "Open", &[SHOWING, PRESSED], vec![]);
     let opener = node(
@@ -314,8 +314,8 @@ fn a_menu_found_by_a_menu_rule_keeps_its_own_roots() {
 #[test]
 fn a_label_popover_is_a_popup_only_while_the_whole_topology_shows() {
     use crate::tree::Field;
-    use crate::tree::live::test_support::words;
-    use crate::tree::vocabulary::state_bits::EXPANDED;
+    use crate::tree::test_support::helpers::words;
+    use crate::tree::vocabulary::states::EXPANDED;
     assert!(
         popup_roots(&label_popover_opener(false)).is_empty(),
         "a popover that does not show is closed"

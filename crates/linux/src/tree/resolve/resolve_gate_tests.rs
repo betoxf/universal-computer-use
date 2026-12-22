@@ -3,13 +3,13 @@ use agent_desktop_core::{ErrorCode, RefEntry};
 use super::*;
 use crate::system::process::process_facts::ProcessFacts;
 use crate::system::process::process_lookup::Lookup;
-use crate::system::{NAME_HAS_NO_OWNER, window::window_id};
-use crate::tree::live::test_support::{client_timeout, method_error, ref_entry};
+use crate::system::{NAME_HAS_NO_OWNER, bus::window_id};
+use crate::tree::test_support::helpers::{client_timeout, method_error, ref_entry};
 
 fn entry() -> RefEntry {
     let mut entry = ref_entry("button");
     entry.process.pid = 40.into();
-    entry.process.process_instance = Some("boot:100".to_owned());
+    entry.process.process_instance = Some("0123456789abcdef0123456789abcdef:100".to_owned());
     entry.source.source_window_id = window_id::encode(":1.2", "/org/a11y/atspi/accessible/1");
     entry
 }
@@ -73,14 +73,29 @@ fn the_frame_is_the_stored_address_and_its_own_frame() {
 fn a_process_with_another_start_time_is_a_different_process() {
     assert!(
         window()
-            .check_process(&running("boot:100"), &entry())
+            .check_process(&running("0123456789abcdef0123456789abcdef:100"), &entry())
             .is_ok()
     );
     let replaced = window()
-        .check_process(&running("boot:101"), &entry())
+        .check_process(&running("0123456789abcdef0123456789abcdef:101"), &entry())
         .expect_err("another start time");
     assert_eq!(replaced.code, ErrorCode::StaleRef);
     assert_eq!(kind(&replaced), "resolve_window_replaced");
+}
+
+#[test]
+fn a_process_whose_boot_id_cannot_be_read_is_refused_as_unproven_not_as_replaced() {
+    let unproven = window()
+        .check_process(&running("unknown:100"), &entry())
+        .expect_err("the identity is unproven");
+    assert_eq!(unproven.code, ErrorCode::StaleRef);
+    assert_eq!(kind(&unproven), "process_identity_unproven");
+    assert!(!unproven.message.contains("different process"));
+    assert_eq!(
+        unproven.disposition,
+        agent_desktop_core::DeliverySemantics::not_delivered()
+    );
+    assert!(!unproven.is_explicitly_retryable());
 }
 
 #[test]

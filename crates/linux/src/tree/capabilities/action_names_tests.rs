@@ -1,12 +1,16 @@
 use agent_desktop_core::{Action, LocatorField};
 
-use super::{capabilities, capability_of, click_verbs, verbs_for};
+use super::{
+    capabilities, capability_of, checked_click_verbs, click_verbs, selection_verbs, toggle_verbs,
+    unproven_toggle_route, unsupported_entry_activation, verbs_for,
+};
 use crate::tree::Field;
 use crate::tree::RawNode;
-use crate::tree::live::test_support::read_of;
-use crate::tree::vocabulary::role_numbers::{CHECK_BOX, LIST_ITEM};
+use crate::tree::properties::toolkit_id::ToolkitId;
+use crate::tree::test_support::helpers::read_of;
+use crate::tree::vocabulary::role_numbers::{CHECK_BOX, ENTRY, LIST_ITEM, PAGE_TAB, SWITCH};
 use crate::tree::vocabulary::role_numbers::{MENU_ITEM, PUSH_BUTTON};
-use crate::tree::vocabulary::state_bits::{CHECKABLE, SELECTABLE};
+use crate::tree::vocabulary::states::{CHECKABLE, SELECTABLE};
 
 fn node(actions: &[&str]) -> RawNode {
     read_of(PUSH_BUTTON, "n", actions).node
@@ -164,4 +168,134 @@ fn dispatch_verb_orders_are_fixed() {
     assert!(verbs_for(&Action::Hover).is_empty());
     assert!(verbs_for(&Action::Clear).is_empty());
     assert!(verbs_for(&Action::SetFocus).is_empty());
+}
+
+fn gtk4() -> ToolkitId {
+    ToolkitId {
+        name: Some("gtk".to_owned()),
+        version: Some("4.12.0".to_owned()),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn the_toolkit_is_read_only_for_a_text_role() {
+    let names = vec!["activate".to_owned()];
+    let reads = std::cell::Cell::new(0);
+    let counted = || {
+        reads.set(reads.get() + 1);
+        gtk4()
+    };
+    assert!(!unsupported_entry_activation(
+        Some(PUSH_BUTTON),
+        &names,
+        counted
+    ));
+    assert!(!unsupported_entry_activation(None, &names, counted));
+    assert_eq!(reads.get(), 0);
+    assert!(unsupported_entry_activation(Some(ENTRY), &names, counted));
+    assert_eq!(reads.get(), 1);
+}
+
+#[test]
+fn a_selectable_tab_that_advertises_select_is_selected_by_the_verb_it_does_name() {
+    use crate::actions::call::resolve_verb;
+    let names = ["click".to_owned()];
+    let advertised = selection_verbs(Some(PAGE_TAB), Some(true), Some(false));
+    assert_eq!(resolve_verb(&names, advertised), Some(0));
+    let unselectable = selection_verbs(Some(PAGE_TAB), Some(false), Some(false));
+    assert_eq!(resolve_verb(&names, unselectable), None);
+}
+
+fn named(verbs: &[&str]) -> Vec<String> {
+    verbs.iter().map(|verb| (*verb).to_owned()).collect()
+}
+
+fn other_toolkit() -> ToolkitId {
+    ToolkitId {
+        name: Some("qt".to_owned()),
+        version: Some("6.5.0".to_owned()),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn a_check_box_without_any_verb_has_no_proven_route_on_every_toolkit() {
+    assert!(unproven_toggle_route(Some(CHECK_BOX), &[], gtk4));
+    assert!(unproven_toggle_route(Some(CHECK_BOX), &[], other_toolkit));
+    assert!(unproven_toggle_route(
+        Some(CHECK_BOX),
+        &named(&["showContextMenu"]),
+        other_toolkit
+    ));
+}
+
+#[test]
+fn a_click_class_verb_on_a_gtk4_check_box_is_not_a_proven_route() {
+    assert!(unproven_toggle_route(
+        Some(CHECK_BOX),
+        &named(&["click"]),
+        gtk4
+    ));
+    assert!(!unproven_toggle_route(
+        Some(CHECK_BOX),
+        &named(&["click"]),
+        other_toolkit
+    ));
+}
+
+#[test]
+fn a_press_or_activate_verb_is_a_proven_route_on_a_non_gtk4_check_box() {
+    for verb in ["press", "activate"] {
+        assert!(!unproven_toggle_route(
+            Some(CHECK_BOX),
+            &named(&[verb]),
+            other_toolkit
+        ));
+        assert!(unproven_toggle_route(
+            Some(CHECK_BOX),
+            &named(&[verb]),
+            gtk4
+        ));
+    }
+}
+
+#[test]
+fn a_toggle_class_verb_is_a_proven_route_on_gtk4() {
+    for verb in ["toggle", "check", "uncheck", "switch"] {
+        assert!(!unproven_toggle_route(
+            Some(CHECK_BOX),
+            &named(&[verb]),
+            gtk4
+        ));
+    }
+    assert!(!unproven_toggle_route(
+        Some(SWITCH),
+        &named(&["click"]),
+        gtk4
+    ));
+}
+
+#[test]
+fn a_role_that_cannot_be_checked_is_never_an_unproven_toggle() {
+    assert!(!unproven_toggle_route(Some(PUSH_BUTTON), &[], gtk4));
+    assert!(!unproven_toggle_route(None, &[], gtk4));
+}
+
+#[test]
+fn a_qt_check_box_click_uses_its_own_press_verb() {
+    let chosen = checked_click_verbs(Some(CHECK_BOX), &named(&["press", "toggle"]), other_toolkit);
+    assert_eq!(chosen, &["press"]);
+}
+
+#[test]
+fn a_gtk4_check_box_click_uses_the_toggle_verb() {
+    let chosen = checked_click_verbs(Some(CHECK_BOX), &named(&["press", "toggle"]), gtk4);
+    assert_eq!(chosen, toggle_verbs(None));
+}
+
+#[test]
+fn a_check_box_with_only_a_toggle_verb_uses_it() {
+    let chosen = checked_click_verbs(Some(CHECK_BOX), &named(&["toggle"]), other_toolkit);
+    assert_eq!(chosen, toggle_verbs(None));
 }

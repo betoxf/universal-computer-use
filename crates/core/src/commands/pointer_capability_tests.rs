@@ -86,11 +86,12 @@ fn a_headed_mouse_move_is_refused_before_the_cursor_is_ever_moved() {
 #[test]
 fn a_headed_ref_click_is_refused_before_target_resolution() {
     let adapter = NoPointerAdapter::new();
-    let error = click::execute(
+    let error = ref_action_command::execute(
         helpers::RefArgs {
             ref_id: "@missing:e1".into(),
             timeout_ms: Some(5_000),
         },
+        crate::Action::Click,
         &adapter,
         &CommandContext::default().with_headed(true),
     )

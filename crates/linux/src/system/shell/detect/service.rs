@@ -1,6 +1,8 @@
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
+use crate::system::process::foreign;
+
 const SERVICE_MODULE: &str = "org.gnome.Shell.Notifications";
 const SERVICE_DIRECTORY: &str = "gnome-shell";
 
@@ -20,6 +22,9 @@ pub(super) fn runs_shell_service(argv: &[String]) -> bool {
 }
 
 fn argv_of(pid: u32) -> Option<Vec<String>> {
+    if foreign::token(pid).is_some() {
+        return None;
+    }
     let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
     Some(
         raw.split(|byte| *byte == 0)
@@ -30,6 +35,9 @@ fn argv_of(pid: u32) -> Option<Vec<String>> {
 }
 
 fn user_of(pid: u32) -> Option<u32> {
+    if foreign::token(pid).is_some() {
+        return None;
+    }
     std::fs::metadata(format!("/proc/{pid}"))
         .ok()
         .map(|metadata| metadata.uid())

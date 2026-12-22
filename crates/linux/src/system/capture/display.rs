@@ -3,9 +3,11 @@ use agent_desktop_core::{
 };
 
 use super::fullscreen_route::paint;
-use super::window_context::grab_failure;
-use crate::system::capture::capture_env::CaptureEnv;
-use crate::system::x11::capture::grab_rect::GrabRect;
+use super::pixels::to_rgb;
+use super::png_encode::encode_png;
+use super::window::Capturer;
+use super::window_plan::grab_failure;
+use crate::system::x11::capture::grab::GrabRect;
 use crate::tree::Extents;
 
 fn invalid(message: String, count: usize) -> AdapterError {
@@ -124,35 +126,44 @@ pub(crate) fn grab_rect(area: Extents) -> Result<GrabRect, AdapterError> {
     }
 }
 
+/// Proves the display grabbed is still the one the target named.
+pub(crate) fn unchanged(
+    after: &[DisplayInfo],
+    index: usize,
+    display: &DisplayInfo,
+) -> Result<(), AdapterError> {
+    if after.get(index) == Some(display) {
+        return Ok(());
+    }
+    Err(invalid(
+        "The display changed while it was being captured".to_owned(),
+        after.len(),
+    ))
+}
+
 /// Captures one display, proving before and after the grab that it is still
 /// the display the target named.
 pub(crate) fn capture(
-    env: &CaptureEnv,
+    cx: &Capturer,
     target: &ScreenshotTarget,
     deadline: Deadline,
 ) -> Result<ImageBuffer, AdapterError> {
     deadline.ensure_remaining()?;
-    let displays = env.lookup.displays(deadline)?;
+    let displays = cx.displays(deadline)?;
     let (index, display) = select(&displays, target)?;
     let area = area_of(display.bounds)?;
     deadline.ensure_remaining()?;
-    let compositing = env
+    let compositing = cx
         .grabber
         .compositing(deadline)
         .map_err(|error| grab_failure(error, deadline))?;
-    let raw = paint(env, compositing, area, deadline)?;
+    let raw = paint(cx, compositing, area, deadline)?;
     let (width, height) = (raw.width, raw.height);
-    let rgb = (env.decode)(&raw)?;
+    let rgb = to_rgb(&raw.format, &raw.data, raw.width, raw.height, raw.stride)?;
     drop(raw);
     deadline.ensure_remaining()?;
-    let after = env.lookup.displays(deadline)?;
-    if after.get(index) != Some(&display) {
-        return Err(invalid(
-            "The display changed while it was being captured".to_owned(),
-            after.len(),
-        ));
-    }
-    (env.encode)(&rgb, width, height, display.scale)
+    unchanged(&cx.displays(deadline)?, index, &display)?;
+    encode_png(&rgb, width, height, display.scale)
 }
 
 #[cfg(test)]

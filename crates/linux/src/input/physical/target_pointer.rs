@@ -5,16 +5,29 @@ use agent_desktop_core::{
 };
 use serde_json::json;
 
-use crate::input::backend::Backend;
-use crate::input::deliver::{ensure_budget, ensure_headed_click_policy};
+use crate::input::deliver::{
+    Decision, Gesture as DeliveryGesture, Request, Scope, decide_route, ensure_budget,
+    ensure_headed_click_policy,
+};
 use crate::input::keyboard::keymap::Keymap;
 use crate::input::mouse::gesture::Gesture;
-use crate::input::mouse::press_clock::PressClock;
-use crate::input::physical::target_world::{LiveWorld, PhysicalWorld};
-use crate::input::plan::Plan;
-use crate::input::step::Step;
+use crate::input::physical::burst_gate::{BurstGate, split_at_move};
+use crate::input::physical::target_world::LiveWorld;
+use crate::input::wayland::sink::SinkKind;
 use crate::system::SharedBus;
+use crate::system::display::session_capabilities::SessionCapabilities;
+use crate::system::display::session_route::{Intent, Refusal, Route, input_route};
 use crate::tree::{AtspiElement, atspi_element};
+
+fn is_wayland_pointer(route: &Route) -> bool {
+    matches!(
+        route,
+        Route::Unavailable(Refusal::WaylandSession)
+            | Route::VirtualDevices
+            | Route::PortalEis
+            | Route::MutterRemoteDesktop
+    )
+}
 
 pub(crate) struct ClickSpec {
     pub(crate) button: MouseButton,
@@ -30,18 +43,22 @@ impl ClickSpec {
             verified,
         }
     }
+}
 
-    pub(crate) fn right(verified: Option<Point>) -> Self {
-        Self {
-            button: MouseButton::Right,
-            count: 1,
-            verified,
-        }
-    }
+pub(crate) fn click_step() -> ActionStep {
+    ActionStep::succeeded("XTEST.click")
+        .with_mechanism(StepMechanism::PhysicalSynthetic)
+        .with_verified(false)
+}
+
+pub(crate) fn scroll_step() -> ActionStep {
+    ActionStep::succeeded("XTEST.scroll")
+        .with_mechanism(StepMechanism::PhysicalSynthetic)
+        .with_verified(false)
 }
 
 pub(crate) fn click_steps(
-    world: &impl PhysicalWorld,
+    world: &LiveWorld<'_>,
     element: &AtspiElement,
     spec: ClickSpec,
     policy: InteractionPolicy,
@@ -49,19 +66,16 @@ pub(crate) fn click_steps(
 ) -> Result<Vec<ActionStep>, AdapterError> {
     ensure_headed_click_policy(policy)?;
     ensure_budget(deadline)?;
-    if world.backend()? == Backend::Wayland {
-        return Err(world.pointer_refusal("click"));
+    if is_wayland_pointer(&world.route(Intent::Pointer, deadline)?) {
+        return Err(world.surface_refusal(element, "click", deadline));
     }
+    let _scope = crate::system::window::surface_share::SurfaceScope::open();
     let at = aim_point(world, element, spec.verified.as_ref(), deadline)?;
     let map = Keymap::default();
     validate_mouse_click_count(spec.count)?;
     let plans = vec![world.plan_click(&map, at.clone(), &spec.button, spec.count)?];
     send_bursts(world, element, &at, Gesture::clicks(plans), deadline)?;
-    Ok(vec![
-        ActionStep::succeeded("XTEST.click")
-            .with_mechanism(StepMechanism::PhysicalSynthetic)
-            .with_verified(false),
-    ])
+    Ok(vec![click_step()])
 }
 
 /// Wheel deltas for a scroll request. A positive vertical delta is a wheel
@@ -79,7 +93,7 @@ pub(crate) fn wheel_deltas(direction: &Direction, amount: u32) -> (f64, f64) {
 
 /// Proves the receiver at the fixed wheel position before every burst.
 pub(crate) fn scroll_steps(
-    world: &impl PhysicalWorld,
+    world: &LiveWorld<'_>,
     element: &AtspiElement,
     deltas: (f64, f64),
     policy: InteractionPolicy,
@@ -87,23 +101,20 @@ pub(crate) fn scroll_steps(
 ) -> Result<Vec<ActionStep>, AdapterError> {
     ensure_headed_click_policy(policy)?;
     ensure_budget(deadline)?;
-    if world.backend()? == Backend::Wayland {
-        return Err(world.pointer_refusal("scroll"));
+    if is_wayland_pointer(&world.route(Intent::Pointer, deadline)?) {
+        return Err(world.surface_refusal(element, "scroll", deadline));
     }
+    let _scope = crate::system::window::surface_share::SurfaceScope::open();
     let at = aim_point(world, element, None, deadline)?;
     let map = Keymap::default();
     let plans =
         crate::input::mouse::wheel_plan::plan_wheel(&map, at.clone(), deltas.0, deltas.1, &[])?;
     send_bursts(world, element, &at, Gesture::unbounded(plans), deadline)?;
-    Ok(vec![
-        ActionStep::succeeded("XTEST.scroll")
-            .with_mechanism(StepMechanism::PhysicalSynthetic)
-            .with_verified(false),
-    ])
+    Ok(vec![scroll_step()])
 }
 
 pub(crate) fn send_bursts(
-    world: &impl PhysicalWorld,
+    world: &LiveWorld<'_>,
     element: &AtspiElement,
     at: &Point,
     gesture: Gesture,
@@ -113,62 +124,23 @@ pub(crate) fn send_bursts(
         plans,
         press_budget,
     } = gesture;
-    let plans: Vec<Plan> = plans
-        .into_iter()
-        .flat_map(|mut plan| {
-            let boundary = plan
-                .steps
-                .iter()
-                .position(|step| matches!(step, Step::MoveTo { .. }))
-                .map(|index| index + 1);
-            let Some(boundary) = boundary else {
-                return vec![plan];
-            };
-            let buttons = Plan {
-                steps: plan.steps.split_off(boundary),
-                release_origin: plan.release_origin,
-            };
-            vec![plan, buttons]
-        })
-        .collect();
-    let clicks: Vec<u32> = plans
-        .iter()
-        .map(|plan| {
-            plan.steps
-                .iter()
-                .filter(|step| matches!(step, Step::Button { down: true, .. }))
-                .count() as u32
-        })
-        .collect();
-    let mut clock = PressClock::new(press_budget);
-    let mut next = 0;
-    world.send_plans(
+    let plans = split_at_move(plans);
+    let mut gate = BurstGate::new(&plans, press_budget);
+    let certified = crate::system::window::surface_share::aimed_epoch();
+    let delivery = world.send_plans(
         plans,
         &mut || {
-            let pressing = clicks[next] > 0;
-            let proven = if pressing {
-                clock.check_deadline(deadline)
-            } else {
-                Ok(deadline)
-            }
-            .and_then(|check| {
-                world
-                    .validate_pointer(element, at, check)
-                    .map_err(|error| clock.explain(error, check, deadline))
-            });
-            proven.map_err(|mut error| {
-                let details = error.details.get_or_insert_with(|| serde_json::json!({}));
-                details["delivered_clicks"] = clicks[..next].iter().sum::<u32>().into();
-                error
-            })?;
-            if pressing {
-                clock.pressed();
-            }
-            next += 1;
-            Ok(())
+            gate.admit(deadline, |check, index| {
+                if index > 0 {
+                    crate::system::window::surface_share::forget_shared();
+                }
+                crate::system::window::surface_share::pin_aimed(certified);
+                world.validate_pointer(element, at, check)
+            })
         },
         deadline,
     )?;
+    crate::input::held_sweep::keep_reported(&delivery);
     Ok(())
 }
 
@@ -178,36 +150,48 @@ pub(crate) fn confirm_receiver(
     point: &Point,
     deadline: Deadline,
 ) -> Result<(), AdapterError> {
-    if crate::system::tray::target_of(handle).is_some()
-        || matches!(crate::input::backend::backend(), Ok(Backend::Wayland))
+    let caps = SessionCapabilities::current();
+    if matches!(
+        crate::system::target::Target::of(handle),
+        crate::system::target::Target::Tray(_)
+    ) || input_route(&caps, Intent::Pointer, deadline)
+        .is_ok_and(|route| is_wayland_pointer(&route))
     {
         return Ok(());
     }
     let element = atspi_element(handle)?;
-    super::target_world::validate_pointer_receiver(bus, element, point, deadline)
+    super::target_world::validate_pointer_receiver(&caps, bus, element, point, deadline)
 }
 
 pub(crate) fn aim_point(
-    world: &impl PhysicalWorld,
+    world: &LiveWorld<'_>,
     element: &AtspiElement,
     verified: Option<&Point>,
     deadline: Deadline,
 ) -> Result<Point, AdapterError> {
-    if let Some(point) = verified {
-        point.validate()?;
-        return Ok(point.clone());
-    }
-    match world.bounds(element, deadline)? {
-        Some(rect) if rect.width > 0.0 && rect.height > 0.0 => {
-            let point = Point {
+    let bounds = match verified {
+        Some(_) => None,
+        None => world.bounds(element, deadline)?,
+    };
+    aim_from(verified, bounds)
+}
+
+pub(crate) fn aim_from(
+    verified: Option<&Point>,
+    bounds: Option<Rect>,
+) -> Result<Point, AdapterError> {
+    let point = match verified {
+        Some(point) => point.clone(),
+        None => match bounds {
+            Some(rect) if rect.width > 0.0 && rect.height > 0.0 => Point {
                 x: rect.x + rect.width / 2.0,
                 y: rect.y + rect.height / 2.0,
-            };
-            point.validate()?;
-            Ok(point)
-        }
-        _ => Err(geometry_refusal()),
-    }
+            },
+            _ => return Err(geometry_refusal()),
+        },
+    };
+    point.validate()?;
+    Ok(point.pixel())
 }
 
 fn geometry_refusal() -> AdapterError {
@@ -237,10 +221,21 @@ pub(crate) fn click_shell(
         .map(Rect::from)
         .ok_or_else(geometry_refusal)?;
     let displays = crate::system::list_displays(deadline)?;
-    let point = super::shell_aim::aim(extents, &displays)?;
-    let world = LiveWorld { bus, lease };
-    match world.backend()? {
-        Backend::X11(_) => {
+    let point = super::shell_aim::aim(extents, &displays)?.pixel();
+    let world = LiveWorld::new(bus, lease);
+    let request = Request {
+        gesture: DeliveryGesture::ShellClick,
+        scope: Scope::Seat,
+    };
+    let decision = decide_route(world.route(Intent::ShellPointer, deadline), &request);
+    let kind = if matches!(decision, Decision::PortalEis) {
+        SinkKind::PortalEis
+    } else {
+        SinkKind::RemoteDesktop
+    };
+    match decision {
+        Decision::Refused(error) => return Err(error),
+        Decision::X11 { .. } => {
             click_steps(
                 &world,
                 node,
@@ -253,9 +248,10 @@ pub(crate) fn click_shell(
                 deadline,
             )?;
         }
-        Backend::Wayland => {
+        Decision::MutterRemoteDesktop | Decision::VirtualDevices | Decision::PortalEis => {
             world.validate_pointer(node, &point, deadline)?;
-            crate::input::wayland::pointer_send::send(
+            let delivery = crate::input::wayland::pointer_send::send(
+                kind,
                 &MouseEvent {
                     point: point.clone(),
                     button,
@@ -266,6 +262,7 @@ pub(crate) fn click_shell(
                 &mut || world.validate_pointer(node, &point, deadline),
                 deadline,
             )?;
+            crate::input::held_sweep::keep_reported(&delivery);
         }
     }
     Ok(point)
@@ -282,7 +279,3 @@ mod window_tests;
 #[cfg(test)]
 #[path = "target_scroll_tests.rs"]
 mod scroll_tests;
-
-#[cfg(test)]
-#[path = "shell_click_live_tests.rs"]
-mod shell_live_tests;

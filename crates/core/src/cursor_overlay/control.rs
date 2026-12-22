@@ -1,3 +1,4 @@
+use super::timing::CURSOR_IDLE_REST_MS;
 use super::{CursorMotionProfile, CursorOverlayInstruction, CursorOverlayStyle, CursorPhase};
 use crate::{AdapterError, ErrorCode, context::validate_session_id, session::validate_agent_id};
 use serde::{Deserialize, Serialize};
@@ -16,6 +17,11 @@ pub enum CursorOverlayControl {
         style: CursorOverlayStyle,
         #[serde(default, skip_serializing_if = "CursorMotionProfile::is_default")]
         motion: CursorMotionProfile,
+        #[serde(
+            default = "default_rest_ms",
+            skip_serializing_if = "is_default_rest_ms"
+        )]
+        rest_ms: u64,
     },
     Present {
         session_id: String,
@@ -26,6 +32,11 @@ pub enum CursorOverlayControl {
         style: CursorOverlayStyle,
         #[serde(default, skip_serializing_if = "CursorMotionProfile::is_default")]
         motion: CursorMotionProfile,
+        #[serde(
+            default = "default_rest_ms",
+            skip_serializing_if = "is_default_rest_ms"
+        )]
+        rest_ms: u64,
     },
     Hide {
         session_id: String,
@@ -50,6 +61,7 @@ impl CursorOverlayControl {
             agent_id: None,
             style,
             motion: CursorMotionProfile::default(),
+            rest_ms: CURSOR_IDLE_REST_MS,
         }
     }
 
@@ -75,6 +87,7 @@ impl CursorOverlayControl {
             agent_id: None,
             style,
             motion: CursorMotionProfile::default(),
+            rest_ms: CURSOR_IDLE_REST_MS,
         }
     }
 
@@ -118,6 +131,26 @@ impl CursorOverlayControl {
             *current = motion;
         }
         self
+    }
+
+    pub fn with_rest_ms(mut self, rest_ms: u64) -> Self {
+        if let Self::Enable {
+            rest_ms: current, ..
+        }
+        | Self::Present {
+            rest_ms: current, ..
+        } = &mut self
+        {
+            *current = rest_ms;
+        }
+        self
+    }
+
+    pub const fn rest_ms(&self) -> Option<u64> {
+        match self {
+            Self::Enable { rest_ms, .. } | Self::Present { rest_ms, .. } => Some(*rest_ms),
+            _ => None,
+        }
     }
 
     pub fn motion(&self) -> Option<&CursorMotionProfile> {
@@ -195,15 +228,24 @@ impl CursorOverlayControl {
         })
     }
 
-    /// A caret-follow after a key press. A renderer that has rested has
-    /// already cleared its caret, so it acknowledges this without waking.
+    /// Whether the control puts the overlay on screen: `Enable` and `Present`
+    /// draw it, `Show` asks for its window, and `Hide` and `Disable` take it
+    /// away.
+    pub const fn wakes_overlay(&self) -> bool {
+        !matches!(self, Self::Hide { .. } | Self::Disable { .. })
+    }
+
+    /// A caret-follow after a key press. A renderer whose overlay has rested
+    /// or been hidden has already cleared its caret, so it acknowledges this
+    /// without waking.
     pub fn is_caret_follow(&self) -> bool {
         self.instruction()
             .is_some_and(|instruction| instruction.phase() == CursorPhase::CaretFollow)
     }
 
     pub fn expects_acknowledgement(&self) -> bool {
-        self.is_hide()
+        self.is_enable()
+            || self.is_hide()
             || self.is_show()
             || self.is_disable()
             || self.is_travel()
@@ -229,4 +271,12 @@ impl CursorOverlayControl {
             _ => None,
         }
     }
+}
+
+const fn default_rest_ms() -> u64 {
+    CURSOR_IDLE_REST_MS
+}
+
+fn is_default_rest_ms(value: &u64) -> bool {
+    *value == CURSOR_IDLE_REST_MS
 }

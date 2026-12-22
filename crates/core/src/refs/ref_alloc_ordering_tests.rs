@@ -18,13 +18,13 @@ fn allocate_refs_assigns_refs_in_depth_first_order() {
     let mut refmap = RefMap::new();
     let config = RefAllocConfig {
         capture: None,
-        options: crate::refs::ref_alloc_options::RefAllocOptions {
+        options: crate::refs::ref_alloc_config::RefAllocOptions {
             include_bounds: false,
             interactive_only: false,
             compact: false,
             force_renderer_accessibility: false,
         },
-        source: crate::refs::ref_alloc_source::RefAllocSource {
+        source: crate::refs::ref_alloc_config::RefAllocSource {
             pid: crate::ProcessId::new(1),
             app: None,
             window_id: None,
@@ -33,7 +33,7 @@ fn allocate_refs_assigns_refs_in_depth_first_order() {
             process_instance: Some("test-instance"),
             surface: crate::adapter::SnapshotSurface::Window,
         },
-        scope: crate::refs::ref_alloc_scope::RefAllocScope {
+        scope: crate::refs::ref_alloc_config::RefAllocScope {
             root_ref_id: None,
             path_prefix: &[],
         },
@@ -100,13 +100,13 @@ fn allocate_refs_keeps_bounds_in_refmap_when_snapshot_includes_bounds() {
     let mut refmap = RefMap::new();
     let config = RefAllocConfig {
         capture: None,
-        options: crate::refs::ref_alloc_options::RefAllocOptions {
+        options: crate::refs::ref_alloc_config::RefAllocOptions {
             include_bounds: true,
             interactive_only: false,
             compact: false,
             force_renderer_accessibility: false,
         },
-        source: crate::refs::ref_alloc_source::RefAllocSource {
+        source: crate::refs::ref_alloc_config::RefAllocSource {
             pid: crate::ProcessId::new(7),
             app: Some("Finder"),
             window_id: Some("w-42"),
@@ -115,7 +115,7 @@ fn allocate_refs_keeps_bounds_in_refmap_when_snapshot_includes_bounds() {
             process_instance: Some("test-instance"),
             surface: crate::adapter::SnapshotSurface::Window,
         },
-        scope: crate::refs::ref_alloc_scope::RefAllocScope {
+        scope: crate::refs::ref_alloc_config::RefAllocScope {
             root_ref_id: None,
             path_prefix: &[],
         },
@@ -198,13 +198,13 @@ fn structural_allocation_failure_still_aborts_snapshot() {
 fn allocation_config(include_bounds: bool) -> RefAllocConfig<'static> {
     RefAllocConfig {
         capture: None,
-        options: crate::refs::ref_alloc_options::RefAllocOptions {
+        options: crate::refs::ref_alloc_config::RefAllocOptions {
             include_bounds,
             interactive_only: false,
             compact: false,
             force_renderer_accessibility: false,
         },
-        source: crate::refs::ref_alloc_source::RefAllocSource {
+        source: crate::refs::ref_alloc_config::RefAllocSource {
             pid: crate::ProcessId::new(7),
             app: Some("Finder"),
             window_id: Some("w-42"),
@@ -213,7 +213,7 @@ fn allocation_config(include_bounds: bool) -> RefAllocConfig<'static> {
             process_instance: Some("test-instance"),
             surface: crate::adapter::SnapshotSurface::Window,
         },
-        scope: crate::refs::ref_alloc_scope::RefAllocScope {
+        scope: crate::refs::ref_alloc_config::RefAllocScope {
             root_ref_id: None,
             path_prefix: &[],
         },

@@ -1,6 +1,6 @@
 use self::top_level::is_dialog_role;
 use super::RawNode;
-use super::vocabulary::state_bits::{MODAL, SHOWING, StateBits};
+use super::vocabulary::states::{MODAL, SHOWING, StateBits};
 
 /// A top-level is a sheet when it carries MODAL or has a dialog role and
 /// SHOWING. Unread role or state evidence does not establish a sheet.
@@ -22,8 +22,8 @@ pub(crate) fn is_surface(node: &RawNode, surface: agent_desktop_core::SnapshotSu
                 && node
                     .traits
                     .states
-                    .present()
-                    .is_some_and(|words| StateBits::new(words).has(SHOWING))
+                    .state_bits()
+                    .is_some_and(|bits| bits.has(SHOWING))
         }
         _ => false,
     }
@@ -35,6 +35,5 @@ pub(crate) mod nested_dialog;
 #[path = "surfaces_tests.rs"]
 mod tests;
 pub(crate) mod top_level;
-pub(crate) mod twin_frames;
 pub(crate) mod window_extents;
 pub(crate) mod window_tie;

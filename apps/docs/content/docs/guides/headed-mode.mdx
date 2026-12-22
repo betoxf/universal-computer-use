@@ -17,7 +17,7 @@ A result shows which mechanism ran: in `data.steps`, `semantic_api` is an access
 `--headed` authorizes the focus and cursor side effects an action declares:
 
 - For a ref, core focuses the exact source window before headed pointer input and verifies the target point before delivery. A process-owned ref has no window to focus, but physical input still requires a verified point.
-- On macOS, clicking a native menu-bar item uses `AXPress`; it works headless and does not move the pointer under `--headed`. A headless `right-click` can use `AXShowMenu` when the target provides it.- Raw coordinates (`--xy`) carry no window identity, so they never focus anything.
+- On macOS, clicking a native menu-bar item uses `AXPress`; it works headless and does not move the pointer under `--headed`.- Raw coordinates (`--xy`) carry no window identity, so they never focus anything.
 - It applies to every entry of a [batch](/desktop/guides/batch).
 - It permits physical input; it does not force it. Each platform decides per action whether to use a physical or a semantic path, and `check`, `set-value`, and `expand` stay semantic under `--headed` everywhere.
 - It does not lift other guards. A blocked key combo still needs `--force`, and a platform that cannot deliver physical input, such as pointer input on Wayland, still refuses.
@@ -32,7 +32,7 @@ On macOS, `mouse-click --app APP --xy X,Y` is the exception: it clicks that app 
 
 ## Which commands need `--headed`
 
-On every platform: `triple-click`, `hover`, `drag`, `mouse-move`, `mouse-click`, and `mouse-wheel`. `double-click` needs it too, except on macOS when the element offers `AXOpen`. `key-down`, `key-up`, `mouse-down`, and `mouse-up` never deliver input in either mode; see the [keyboard](/desktop/commands/keyboard#key-down) and [mouse](/desktop/commands/mouse#mouse-down) references.
+On every platform: `triple-click`, `hover`, `drag`, `mouse-move`, `mouse-click --xy`, and `mouse-wheel`. `mouse-click --window-id --window-xy` works headless, because it never moves the pointer. `double-click` needs it too, except on macOS when the element offers `AXOpen`. `key-down`, `key-up`, `mouse-down`, and `mouse-up` never deliver input in either mode; see the [keyboard](/desktop/commands/keyboard#key-down) and [mouse](/desktop/commands/mouse#mouse-down) references.
 
 Depending on the OS:
 
@@ -41,17 +41,17 @@ Depending on the OS:
     <tr><th>Command</th><th>macOS</th><th>Windows</th><th>Linux</th></tr>
   </thead>
   <tbody>
-    <tr><td><code>right-click</code></td><td>Headless</td><td><code>--headed</code></td><td>Headless, if the element has a context-menu action</td></tr>
-    <tr><td><code>type</code></td><td>Headless</td><td><code>--headed</code></td><td>Headless, except into a terminal text node</td></tr>
+    <tr><td><code>right-click</code></td><td><code>--headed</code></td><td><code>--headed</code></td><td>Headless, if the element has a context-menu action</td></tr>
+    <tr><td><code>type</code></td><td>Headless</td><td>Headless into a native edit or an empty, readable writable value, otherwise <code>--headed</code></td><td>Headless, except into a terminal text node</td></tr>
     <tr><td><code>focus</code></td><td>Headless</td><td><code>--headed</code></td><td><code>--headed</code></td></tr>
     <tr><td><code>scroll</code></td><td>Headless</td><td>Headless</td><td><code>--headed</code>, X11 only</td></tr>
     <tr><td>Listing notifications</td><td>Headless while the surface is open</td><td>Headless while the surface is open</td><td>Headless</td></tr>
     <tr><td>Notification mutations</td><td><code>--headed</code></td><td><code>--headed</code></td><td><code>--headed</code>, X11 only</td></tr>
-    <tr><td><code>open-system-surface</code></td><td>Headless</td><td><code>--headed</code></td><td><code>--headed</code></td></tr>
+    <tr><td><code>open-system-surface</code></td><td><code>--headed</code> for a closed <code>notification-center</code>; <code>dock</code> and <code>menu-bar-extras</code> return <code>INVALID_ARGS</code> and are read with <code>snapshot --surface</code></td><td><code>--headed</code></td><td><code>--headed</code></td></tr>
   </tbody>
 </table>
 
-`press` is keyboard input and does not need `--headed` for an unscoped press; scoped presses have platform rules. Each platform page has the full capability table: [macOS](/desktop/platforms/macos), [Windows](/desktop/platforms/windows), [Linux](/desktop/platforms/linux).
+`press` is keyboard input. A press without `--app` or `--window-id` needs `--headed`; scoped presses have platform rules. Each platform page has the full capability table: [macOS](/desktop/platforms/macos), [Windows](/desktop/platforms/windows), [Linux](/desktop/platforms/linux).
 
 ## Handle `POLICY_DENIED`
 
@@ -59,7 +59,7 @@ Depending on the OS:
 
 ```json
 {
-  "version": "2.6",
+  "version": "2.7",
   "ok": false,
   "command": "hover",
   "error": {

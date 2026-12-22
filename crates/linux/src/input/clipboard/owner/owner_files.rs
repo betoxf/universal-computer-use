@@ -72,13 +72,13 @@ pub(crate) fn read_named(dir: &Path, name: &str) -> io::Result<Vec<u8>> {
     read_file_at(&directory, std::ffi::OsStr::new(name))
 }
 
-pub(crate) fn read_matching(
+pub(crate) fn read_matching<T>(
     dir: &Path,
     prefix: &str,
     suffix: &str,
     deadline: agent_desktop_core::Deadline,
-    mut retain: impl FnMut(&[u8]) -> bool,
-) -> io::Result<Vec<Vec<u8>>> {
+    mut parse: impl FnMut(&[u8]) -> Option<T>,
+) -> io::Result<Vec<T>> {
     let directory = match open_private_dir(dir) {
         Ok(directory) => directory,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -97,17 +97,17 @@ pub(crate) fn read_matching(
         if bytes.starts_with(prefix.as_bytes()) && bytes.ends_with(suffix.as_bytes()) {
             let name = std::ffi::OsStr::from_bytes(bytes);
             match read_file_at(&directory, name) {
-                Ok(record) => {
-                    if !retain(&record) {
+                Ok(bytes) => {
+                    let Some(record) = parse(&bytes) else {
                         continue;
-                    }
+                    };
                     if records.len() >= MAX_RECORD_COUNT {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
                             "the clipboard owner record count exceeds the limit",
                         ));
                     }
-                    total_bytes = total_bytes.checked_add(record.len()).ok_or_else(|| {
+                    total_bytes = total_bytes.checked_add(bytes.len()).ok_or_else(|| {
                         io::Error::new(
                             io::ErrorKind::InvalidData,
                             "the clipboard owner records exceed the size limit",

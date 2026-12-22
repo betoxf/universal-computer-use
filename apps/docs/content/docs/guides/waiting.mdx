@@ -25,6 +25,8 @@ A fixed sleep either wastes time or races the app. agent-desktop gives you two w
   </tbody>
 </table>
 
+Each `wait` takes exactly one mode. An option that belongs to another mode, such as `--count` without `--text`, returns `INVALID_ARGS`. Only `wait MS` runs without accessibility permission; every other wait reads the app's accessibility tree.
+
 ## Wait inside the action
 
 `--wait-for` polls the ref's original process until the selector matches, then returns a fresh snapshot with the action's own report under `after_action`, so you can act on the new refs at once. Application-owned refs keep their source surface. Window-owned refs stay pinned to their original window, including refs captured from a sheet, alert, popover, focused view, or window-owned Linux menu:
@@ -55,7 +57,9 @@ agent-desktop wait --window "Save As" --app gedit --timeout 10000
 agent-desktop wait --text "Save" --app gedit --timeout 10000
 ```
 
-`--window` matches a title that contains your text. If an app has a document and a dialog open, `wait --text` returns `AMBIGUOUS_TARGET` before it checks any text; wait for the dialog by title with `--window`, then read it with `snapshot --surface sheet` or `--window-id`.
+`--window` matches a title that contains your text. If an app has a document and a dialog open, `wait --text` returns `AMBIGUOUS_TARGET` before it checks any text. Name the window with `--window-id` from `list-windows`: `wait --text TEXT --window-id ID` reads only that window.
+
+With two running copies of one app, `--window-id ID` also picks the copy for `wait --surface`, `wait --menu`, `wait --menu-closed`, `list-surfaces --window-id ID` and `close-app APP --window-id ID`. Without it these commands return `AMBIGUOUS_TARGET`. Any other `wait` mode refuses `--window-id`.
 
 ## Wait for an event your action causes
 
@@ -69,6 +73,8 @@ agent-desktop batch '[
 ```
 
 On Linux this returned the new window 144 ms after the launch; the [`wait` reference](/desktop/commands/wait#event) shows the result. A misspelled `--app` makes closing events such as `app-terminated` return at once with `target_unresolved: true`, so check the name with `list-apps` first.
+
+An event wait that times out after it took a baseline returns `TIMEOUT` with `details.retryable: false` and no retry hint. Retrying the same wait repeats the miss, because an event that happened before the baseline cannot be seen. Check the current state with `wait --window TITLE --app APP`, `wait --surface KIND --app APP`, or `list-windows`, or put the action and the event wait in one batch.
 
 ## Wait for a menu
 

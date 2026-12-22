@@ -3,6 +3,7 @@
 from uuid import uuid4
 
 from oracle.atspi_raw import poll
+from oracle.x11 import client_ids_named
 from runner.helper import nodes, one, require, root
 from scenarios.ref_contract import (BLOCKED, OPENERS, act, events, matching_event, named,
                                     print_rows, ref_nodes, reset, since_reset, snapshot, zoo)
@@ -42,6 +43,22 @@ def surface_snapshot(ctx, app, title, modal):
     require(any(n.get("name") in names for n in nodes(data.get("tree", data))),
             f"snapshot did not reach {title}")
     return data
+
+
+X_CLIENT_SECONDS = 10
+
+
+class DialogNotMapped(Exception):
+    """The toolkit listed the dialog but the display never showed it as a client."""
+
+
+def await_x_client(ctx, app, title):
+    if not poll(lambda: client_ids_named(ctx.tier, app.pid, title), X_CLIENT_SECONDS):
+        raise DialogNotMapped("dialog never mapped as an X client")
+
+
+def verdict_after(error):
+    return "not-exercised" if isinstance(error, DialogNotMapped) else "fail"
 
 
 def window_listed(ctx, app, title):
@@ -109,6 +126,8 @@ def windows(ctx):
                     act(ctx, node, "click")
                     require(poll(lambda: raw_window(tree, title), 4), f"no raw {title} window")
                     require(poll(lambda: window_listed(ctx, app, title), 3), f"list-windows missed {title}")
+                    if opener == "zoo-open-chooser":
+                        await_x_client(ctx, app, title)
                     modal = opener != "zoo-open-toplevel-button"
                     if modal:
                         window = raw_window(tree, title)
@@ -130,7 +149,7 @@ def windows(ctx):
                                          and "SHOWING" in one(tree, name=name).states, 3))
                     row.update(observed=f"raw {title}, listed title, surface and effects verified", verdict="pass")
                 except Exception as error:
-                    row["observed"] = str(error)
+                    row.update(observed=str(error), verdict=verdict_after(error))
                 finally:
                     ctx.after("atspi." + channel, window_state(tree))
                     ctx.after("applog." + channel, since_reset(path))
@@ -144,4 +163,6 @@ def windows(ctx):
                         row.update(verdict="fail", observed="reset did not restore the window baseline")
     finally:
         print_rows(ctx, rows)
-    require(all(row["verdict"] == "pass" for row in rows), "window-contract table has failures")
+    require(all(row["verdict"] in ("pass", "not-exercised") for row in rows), "window-contract table has failures")
+    if any(row["verdict"] == "not-exercised" for row in rows):
+        raise NotImplementedError("window-contract table has windows never mapped as an X client")

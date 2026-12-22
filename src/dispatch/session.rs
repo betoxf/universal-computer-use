@@ -53,7 +53,8 @@ fn show_default_cursor(
     };
     let config = CursorOverlayConfig::enabled(None, 6)?.with_multi_agent(multi_agent);
     let control = CursorOverlayControl::enable(id.clone(), config.style().clone())
-        .with_motion(config.motion().clone());
+        .with_motion(config.motion().clone())
+        .with_rest_ms(config.rest_ms());
     let enabled = cursor_overlay::execute(
         &id,
         cursor_overlay::CursorOverlayAction::Enable(Box::new(config)),

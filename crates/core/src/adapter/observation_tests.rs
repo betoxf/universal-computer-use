@@ -24,12 +24,44 @@ fn locator_anchor_never_falls_back_to_the_public_strict_resolver() {
     };
 
     let error = resolver
-        .resolve_locator_anchor(&entry(), crate::Deadline::standard().unwrap())
+        .resolve_locator_anchor(&entry(), None, crate::Deadline::standard().unwrap())
         .err()
         .expect("unsupported exact-path resolution must fail closed");
 
     assert_eq!(error.code, ErrorCode::PlatformNotSupported);
     assert_eq!(*resolver.observed.lock().expect("capture lock"), None);
+}
+
+struct Tokenless;
+
+impl ObservationOps for Tokenless {}
+
+struct AlwaysTokened;
+
+impl ObservationOps for AlwaysTokened {
+    fn retains_element_tokens(&self) -> bool {
+        true
+    }
+}
+
+struct TokensByToolkit;
+
+impl ObservationOps for TokensByToolkit {
+    fn may_retain_element_tokens(&self) -> bool {
+        true
+    }
+}
+
+/// A capture reads the whole window first only for a platform that never
+/// records a token: a platform that records them for some toolkits and not
+/// others walks shallow first and pays for the census only when an entry it
+/// presents carries none.
+#[test]
+fn a_capture_trusts_tokens_only_where_the_adapter_may_record_them() {
+    assert!(!Tokenless.may_retain_element_tokens());
+    assert!(AlwaysTokened.may_retain_element_tokens());
+    assert!(TokensByToolkit.may_retain_element_tokens());
+    assert!(!TokensByToolkit.retains_element_tokens());
 }
 
 fn entry() -> RefEntry {
@@ -45,7 +77,7 @@ fn entry() -> RefEntry {
             value: None,
             description: None,
             native_id: None,
-            unique_at_capture: true,
+            proof: crate::IdentityProof::Unique,
         },
         geometry: crate::RefGeometry {
             bounds_space: None,
@@ -68,6 +100,7 @@ fn entry() -> RefEntry {
             root_ref: None,
             path_is_absolute: false,
             path: Default::default(),
+            chain: Default::default(),
         },
     }
 }

@@ -1,0 +1,114 @@
+---
+title: Driving apps with decision models
+navTitle: Decision models
+description: Connect a decision model loop to agent-desktop. Project snapshot elements into bounded candidates, validate the chosen ref, gate execution, and verify delivery.
+---
+
+agent-desktop never embeds a model or calls a remote API. Your caller runs the loop, whether it uses an LLM or a decision model that picks one action from a bounded list of candidates. Read [Observe, act, verify](/desktop/guides/observe-act-verify) first for the CLI contract.
+
+## How a decision model loop works
+
+Each turn runs five steps:
+
+1. **Observe:** check `list-surfaces --app=APP` for open overlays (`alert`, `sheet`, `popover`, `menu`), then run `snapshot --app=APP --surface=TYPE -i --compact` or a window snapshot.
+2. **Project:** collect enabled elements carrying a qualified `ref_id` into compact candidates (`id`, `role`, `name`, `states`, `actions`). Omit `value` when fields can hold private text, and treat screen labels as untrusted data.
+3. **Decide:** POST `{ goal, candidates, history }` over HTTPS to your decision model endpoint and require `{ action, target, confidence, destructive }`.
+4. **Gate:** check `action` against a local table of permitted subcommands, check `target` is a ref you offered this turn, and check that element advertised the capability. The model's `action` string never reaches argv. Stop when confidence is below your threshold, the action is destructive, or the pair is not allowed.
+5. **Act and verify:** run the argv your table built (`agent-desktop <subcommand> -- <ref> <value>`, with `--` before the positional values), strip model credentials from the child environment, inspect `data.disposition.delivery`, and confirm the postcondition with `wait` or `is` before acting again.
+
+## Minimal loop example
+
+```javascript
+import { spawnSync } from 'node:child_process';
+
+const ALLOWED_ACTIONS = {
+  click: { accepts: ['Click'], argv: (target) => ['click', '--', target] },
+  toggle: { accepts: ['Toggle', 'Click'], argv: (target) => ['toggle', '--', target] },
+  check: { accepts: ['Toggle', 'Click'], argv: (target) => ['check', '--', target] },
+  uncheck: { accepts: ['Toggle', 'Click'], argv: (target) => ['uncheck', '--', target] },
+  expand: { accepts: ['Expand'], argv: (target) => ['expand', '--', target] },
+  collapse: { accepts: ['Collapse'], argv: (target) => ['collapse', '--', target] },
+  focus: { accepts: ['SetFocus'], argv: (target) => ['focus', '--', target] },
+  'set-value': {
+    accepts: ['SetValue'],
+    argv: (target, choice) => (typeof choice.value === 'string' ? ['set-value', '--', target, choice.value] : null),
+  },
+};
+
+export function actionArgv(choice, offeredByRef) {
+  if (typeof choice?.action !== 'string' || typeof choice?.target !== 'string') return null;
+  if (!Object.hasOwn(ALLOWED_ACTIONS, choice.action)) return null;
+  const { accepts, argv } = ALLOWED_ACTIONS[choice.action];
+  const candidate = offeredByRef.get(choice.target);
+  if (!candidate) return null;
+  if (!accepts.some((capability) => candidate.actions.includes(capability))) return null;
+  return argv(choice.target, choice);
+}
+
+function desktop(args) {
+  const env = Object.fromEntries(
+    Object.entries(process.env).filter(([k]) => !k.toUpperCase().startsWith('DECISION_MODEL_')),
+  );
+  const res = spawnSync('agent-desktop', args, { encoding: 'utf8', env, timeout: 30_000 });
+  if (res.error) throw res.error;
+  if (!res.stdout) throw new Error(res.stderr || `agent-desktop exited ${res.status}`);
+  return JSON.parse(res.stdout);
+}
+
+function candidatesFrom(node, out = []) {
+  if (!node) return out;
+  const states = node.states || [];
+  if (node.ref_id && !states.includes('disabled')) {
+    out.push({ id: node.ref_id, role: node.role, name: node.name || '', states, actions: node.available_actions || [] });
+  }
+  for (const child of node.children || []) candidatesFrom(child, out);
+  return out;
+}
+
+export async function runDecisionLoop({ app, goal, endpointUrl, apiKey, maxSteps = 10 }) {
+  const history = [];
+  for (let step = 1; step <= maxSteps; step += 1) {
+    const snap = desktop(['snapshot', `--app=${app}`, '-i', '--compact']);
+    if (!snap.ok) return { stopped: 'observe_failed', error: snap.error };
+    const candidates = candidatesFrom(snap.data.tree);
+
+    const res = await fetch(endpointUrl, {
+      method: 'POST',
+      redirect: 'error',
+      signal: AbortSignal.timeout(30_000),
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${apiKey}` },
+      body: JSON.stringify({ goal, candidates, history }),
+    });
+    if (!res.ok) throw new Error(`Decision model HTTP ${res.status}`);
+    const choice = await res.json();
+
+    const usable = typeof choice === 'object' && choice !== null
+      && typeof choice.confidence === 'number' && choice.confidence >= 0.75;
+    if (!usable || choice.destructive) return { stopped: 'confirm', choice };
+    if (choice.action === 'done') return { stopped: 'done', step };
+
+    const offeredByRef = new Map(candidates.map((c) => [c.id, c]));
+    const args = actionArgv(choice, offeredByRef);
+    if (!args) return { stopped: 'not_allowed', choice };
+
+    const result = desktop(args);
+    history.push({ step, action: choice.action, target: choice.target, ok: result.ok, delivery: result.data?.disposition?.delivery });
+
+    if (!result.ok && result.error?.code !== 'STALE_REF') return { stopped: 'action_failed', error: result.error };
+    if (result.ok && result.data?.disposition?.delivery !== 'delivered_verified') {
+      return { stopped: 'verify_postcondition', result };
+    }
+  }
+  return { stopped: 'max_steps' };
+}
+```
+
+`ALLOWED_ACTIONS` is a closed table of the ref-scoped subcommands this loop may run. Each entry owns the whole fixed argv and the payload check for that subcommand, so action validation and argv construction cannot drift apart. A response asking for `screenshot`, `launch`, `close-app`, `session`, `batch`, `mcp`, or any other subcommand is refused by `Object.hasOwn` before `spawnSync` is reached, so a model cannot name a command that writes files, reads the screen, or manages processes. Lookups go through `Object.hasOwn` rather than a plain truthiness test because a response can name inherited keys such as `constructor`.
+
+`action` and `target` also have to be strings before the table is consulted. A property key is coerced, so a reply like `{"action": ["set-value"], "target": "@s8f3k2p9:e3"}` selects the `set-value` entry even though the array never compares equal to the string `set-value`; the type check rejects that reply first, so only a real string can choose an entry.
+
+The second check is the element, not just the ref. `offeredByRef` holds the candidates you sent this turn, so a ref you never offered is refused, and `accepts` requires the element to have advertised the matching capability in its own `available_actions` (`Toggle` or `Click` for `toggle`, `check`, and `uncheck`; `Expand` and `Collapse` for those two; `SetFocus` for `focus`; `SetValue` for `set-value`). A button that advertised only `Click` is therefore never expanded.
+
+`--` ends option parsing, so the ref and the `set-value` text always land in positional slots. Without it, a target or value beginning with `-` would be read as a flag such as `--app` or `--help` instead of the element to act on. The `set-value` entry returns `null` unless the value is a string, which keeps objects, numbers, and missing values out of argv. Whatever survives those checks is still only a ref: the CLI resolves it from the capture proof and fails with `STALE_REF` when the window moved on.
+
+On Windows, global npm installs expose `.cmd` and `.ps1` shims at `agent-desktop`, so pass the native `agent-desktop.exe` path instead of enabling a shell. For error recovery and delivery semantics, see [Errors and recovery](/desktop/errors-and-recovery).

@@ -1,15 +1,12 @@
 use super::every_window_hidden;
 use crate::system::x11::X11Client;
+use crate::tree::test_support::helpers::x11_client;
 
 fn client(pid: u32, hidden: bool) -> X11Client {
     X11Client {
-        shadow: (0, 0, 0, 0),
-        id: 1,
         pid: Some(pid),
-        title: String::new(),
-        extents: None,
-        bounds: None,
         hidden,
+        ..x11_client(1)
     }
 }
 
@@ -65,7 +62,6 @@ impl Value {
 #[test]
 fn a_scroll_range_reads_only_advertised_value_properties() {
     use super::BusPort;
-    use crate::actions::scroll::scroll_into_view::ScrollPort;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use zbus::connection::Builder;
@@ -91,6 +87,7 @@ fn a_scroll_range_reads_only_advertised_value_properties() {
         let handle = node.clone().into_native_handle();
         let mut port = BusPort::new(
             &bus,
+            crate::actions::call::test_caps(),
             &handle,
             &node,
             agent_desktop_core::Deadline::after(5_000).unwrap(),
@@ -165,6 +162,7 @@ fn the_container_fast_path_never_uses_a_bar_to_reveal_another_bar() {
         let handle = target.clone().into_native_handle();
         let port = BusPort::new(
             &bus,
+            crate::actions::call::test_caps(),
             &handle,
             &target,
             agent_desktop_core::Deadline::after(5_000).unwrap(),
@@ -180,7 +178,7 @@ fn the_container_fast_path_never_uses_a_bar_to_reveal_another_bar() {
 #[test]
 fn clipped_viewport_refuses_recovery_but_unknown_placement_does_not() {
     use super::super::scroll_plan::viewport_clipped;
-    use crate::system::x11::window::window_x11_state::WindowX11State;
+    use crate::system::x11::protocol::WindowX11State;
     use crate::tree::placement::Placement;
     let mut placed = Placement {
         container: Some(crate::tree::Extents {
@@ -201,6 +199,11 @@ fn clipped_viewport_refuses_recovery_but_unknown_placement_does_not() {
             width: 1280,
             height: 800,
         }]),
+        transform: Some(crate::tree::placement::transform::Transform::at_for_test(
+            4,
+            (0, 0),
+            crate::tree::placement::transform::Space::Window,
+        )),
         ..Placement::default()
     };
     assert!(viewport_clipped(&placed));
@@ -214,4 +217,46 @@ fn clipped_viewport_refuses_recovery_but_unknown_placement_does_not() {
     placed.x11 = None;
     assert!(!viewport_clipped(&placed));
     assert!(!viewport_clipped(&Placement::default()));
+}
+
+#[test]
+fn a_viewport_is_measured_in_physical_pixels_on_a_scaled_window() {
+    use super::super::scroll_plan::viewport_clipped;
+    use crate::system::x11::protocol::WindowX11State;
+    use crate::tree::placement::Placement;
+    let mut placed = Placement {
+        container: Some(crate::tree::Extents {
+            x: 0,
+            y: 300,
+            width: 600,
+            height: 100,
+        }),
+        x11: Some(WindowX11State {
+            client_id: 1,
+            hidden: false,
+            client_origin: (0, 0),
+            shadow: (0, 0, 0, 0),
+        }),
+        displays: Some(vec![crate::tree::Extents {
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 800,
+        }]),
+        transform: Some(crate::tree::placement::transform::Transform::at_for_test(
+            4,
+            (0, 0),
+            crate::tree::placement::transform::Space::Window,
+        )),
+        ..Placement::default()
+    };
+    assert!(!viewport_clipped(&placed));
+    placed.transform = Some(crate::tree::placement::transform::Transform::at_for_test(
+        8,
+        (0, 0),
+        crate::tree::placement::transform::Space::Window,
+    ));
+    assert!(!viewport_clipped(&placed));
+    placed.container.as_mut().unwrap().y = 350;
+    assert!(viewport_clipped(&placed));
 }

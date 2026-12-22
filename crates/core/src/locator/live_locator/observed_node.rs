@@ -11,13 +11,16 @@ pub struct ObservedNode {
     pub(crate) completeness: ObservationCompleteness,
     pub(crate) children_count: Option<u32>,
     pub(crate) ref_id: Option<String>,
+    pub(crate) native_id_is_positional: bool,
 }
 
 impl ObservedNode {
-    /// A container whose descendants were not read cannot support any verdict
-    /// about the elements it might hide.
+    /// A container that holds more children than were read cannot support any
+    /// verdict about the elements it might hide, however many it did list.
     pub(crate) fn omits_descendants(&self) -> bool {
         !self.completeness.subtree_complete
-            || (self.children_count.is_some_and(|count| count > 0) && self.children.is_empty())
+            || self
+                .children_count
+                .is_some_and(|count| count as usize > self.children.len())
     }
 }

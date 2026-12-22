@@ -1,19 +1,14 @@
-use super::{
-    NcSession, NcSessionOps, closed_center_policy_error, merge_session_result, nc_pid_from_output,
+use super::{NcSession, NcSessionOps};
+use agent_desktop_core::{
+    AdapterError, AppError, Deadline, DeliveryDisposition, DeliverySemantics, ErrorCode,
+    ErrorPayload, NotificationInfo, ProcessIdentity, RetryDisposition,
 };
-use agent_desktop_core::{AdapterError, ErrorCode, ProcessIdentity};
-
-#[test]
-fn nc_pid_preserves_probe_errors() {
-    let error = nc_pid_from_output(Err(AdapterError::timeout("pid probe timed out")))
-        .expect_err("timeout must not become process-not-found");
-
-    assert_eq!(error.code, ErrorCode::Timeout);
-}
 
 #[test]
 fn closed_notification_center_is_policy_denied_headlessly() {
-    let error = closed_center_policy_error(agent_desktop_core::InteractionPolicy::headless());
+    let error = crate::tree::notification_center::closed_center_policy_error(
+        agent_desktop_core::InteractionPolicy::headless(),
+    );
 
     assert_eq!(error.code, ErrorCode::PolicyDenied);
     assert!(error.message.contains("headless"));
@@ -72,22 +67,76 @@ fn cleanup_retries_only_the_failed_step_with_a_fresh_budget() {
 }
 
 #[test]
-fn operation_failure_wins_when_cleanup_also_fails() {
-    let operation = AdapterError::new(ErrorCode::ElementNotFound, "operation failed");
-    let cleanup = AdapterError::timeout("cleanup failed");
+fn a_completed_dismissal_stays_retry_unsafe_when_focus_restoration_fails() {
+    let mut session = NcSession {
+        pid: 7,
+        close_pending: false,
+        previous_app: Some(ProcessIdentity::new(9_u32, "instance")),
+        cleanup_on_drop: false,
+    };
+    let restore_attempts = std::cell::Cell::new(0);
 
-    let error = merge_session_result::<()>(Err(operation), Err(cleanup)).unwrap_err();
+    let cleanup = session
+        .close_with(
+            |_| Ok(()),
+            |_, _| {
+                restore_attempts.set(restore_attempts.get() + 1);
+                Err(crate::system::focus::map_ax_read_error(
+                    accessibility_sys::kAXErrorCannotComplete,
+                    "restore focus to the previous app",
+                ))
+            },
+        )
+        .expect_err("focus restoration fails twice");
 
-    assert_eq!(error.code, ErrorCode::ElementNotFound);
-}
+    assert_eq!(
+        cleanup.suggestion.as_deref(),
+        Some("Refresh the target and retry"),
+        "the teardown failure carries the real focus-restoration advice"
+    );
 
-#[test]
-fn cleanup_failure_replaces_an_apparent_operation_success() {
-    let cleanup = AdapterError::timeout("cleanup failed");
+    assert_eq!(
+        restore_attempts.get(),
+        2,
+        "close_with retries the failed cleanup step once"
+    );
 
-    let error = merge_session_result(Ok("value"), Err(cleanup)).unwrap_err();
+    let dismissed = NotificationInfo {
+        index: 1,
+        app_name: "Mail".into(),
+        title: "Hello".into(),
+        body: None,
+        actions: Vec::new(),
+    };
+    let error = DeliverySemantics::merge_session_cleanup(
+        Ok::<_, AdapterError>(dismissed),
+        Err(cleanup),
+        |_| DeliverySemantics::delivered_verified(),
+    )
+    .expect_err("the teardown failure is still reported");
 
     assert_eq!(error.code, ErrorCode::Timeout);
+    assert_eq!(error.disposition.retry(), RetryDisposition::Unsafe);
+
+    let payload = ErrorPayload::from_app_error(&AppError::Adapter(error));
+    assert_eq!(
+        payload.disposition.delivery(),
+        DeliveryDisposition::DeliveredVerified
+    );
+    assert_eq!(payload.disposition.retry(), RetryDisposition::Unsafe);
+    assert!(
+        payload.recovery.is_none(),
+        "a completed dismissal must not advertise a safe retry"
+    );
+    let suggestion = payload.suggestion.as_deref().unwrap_or_default();
+    assert!(
+        !suggestion.to_lowercase().contains("retry"),
+        "the teardown suggestion must not offer a retry: {suggestion}"
+    );
+    assert!(
+        suggestion.contains("Inspect the current desktop state"),
+        "the teardown suggestion must name what to inspect: {suggestion}"
+    );
 }
 
 #[test]
@@ -153,7 +202,7 @@ fn partial_open_failure_closes_center_and_restores_previous_app() {
 
     let result = NcSession::open_with(
         Some(previous.clone()),
-        agent_desktop_core::Deadline::after(0).unwrap(),
+        Deadline::after(0).unwrap(),
         NcSessionOps {
             open: |_| Ok(()),
             wait_until_ready: |_| Err(AdapterError::timeout("readiness failed")),

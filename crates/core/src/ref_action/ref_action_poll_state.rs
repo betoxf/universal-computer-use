@@ -52,6 +52,17 @@ impl RefActionPollState {
         self.last_settled_identity_error.as_ref()
     }
 
+    pub(crate) fn target_stayed_disabled(&self) -> bool {
+        self.last_report
+            .as_ref()
+            .and_then(|last| last["report"]["checks"].as_array())
+            .is_some_and(|checks| {
+                checks
+                    .iter()
+                    .any(|check| check["check"] == "enabled" && check["status"] == "fail")
+            })
+    }
+
     pub(crate) fn only_live_read_incomplete(&self) -> bool {
         self.live_read_incomplete_only == Some(true)
     }

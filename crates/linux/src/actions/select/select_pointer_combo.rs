@@ -1,15 +1,14 @@
 use std::time::Duration;
 
-use agent_desktop_core::{
-    ActionResult, ActionStep, AdapterError, Deadline, DeliverySemantics, ErrorCode,
-};
+use agent_desktop_core::{ActionResult, AdapterError, Deadline, DeliverySemantics, ErrorCode};
 use serde_json::json;
 
-use super::select_pointer::{Pointer, already_satisfied, pointer_required};
+use super::select_open::after_opened;
+use super::select_popup::{Hit, Search, name_matches, search};
 use super::select_popup::{Shown, commit, first_label};
-use super::select_search::{Hit, Search, name_matches, search};
-use crate::actions::click::{POLL_STEP, poll_until};
-use crate::actions::context::Target;
+use super::select_route::{Pointer, already_satisfied, pointer_required};
+use crate::actions::call::Target;
+use crate::actions::click::POLL_STEP;
 use crate::actions::popup_verify::name_open_overview;
 use crate::actions::select::{
     BusReader, advertises_selection, children_of, handle_of, miss_error, no_route,
@@ -18,7 +17,7 @@ use crate::system::menu::overview;
 use crate::tree::AtspiElement;
 use crate::tree::capabilities::action_read::{NodeView, read_node_view};
 use crate::tree::capabilities::capability_rules::pointer_only_combo;
-use crate::tree::vocabulary::state_bits::HAS_POPUP;
+use crate::tree::vocabulary::states::HAS_POPUP;
 
 const POPUP_WAIT: Duration = Duration::from_millis(1500);
 const CLOSE_WAIT: Duration = Duration::from_millis(1000);
@@ -85,7 +84,7 @@ impl Choices for BusChoices<'_> {
                 lists.push(node.clone());
             }
             if depth < SCAN_DEPTH_LIMIT {
-                let children =
+                let (children, _) =
                     children_of(self.reader.bus, &node, view.role(), self.reader.deadline)?;
                 stack.extend(children.into_iter().rev().map(|child| (child, depth + 1)));
             }
@@ -126,7 +125,7 @@ impl Choices for BusChoices<'_> {
 }
 
 fn same(left: &AtspiElement, right: &AtspiElement) -> bool {
-    left.bus_name() == right.bus_name() && left.path() == right.path()
+    left.same_object(right)
 }
 
 fn new_list(choices: &mut dyn Choices, closed: &[AtspiElement]) -> Option<AtspiElement> {
@@ -159,8 +158,7 @@ fn popup_not_observed(overview: Option<bool>) -> AdapterError {
 }
 
 fn wait_closed(choices: &mut dyn Choices, closed: &[AtspiElement], deadline: Deadline) -> bool {
-    poll_until(
-        deadline,
+    deadline.poll_until(
         CLOSE_WAIT,
         POLL_STEP,
         || new_list(choices, closed).is_none(),
@@ -181,11 +179,6 @@ fn close_popup(
     sent && wait_closed(choices, closed, deadline)
 }
 
-fn after_opening(opened: Vec<ActionStep>, mut result: ActionResult) -> ActionResult {
-    let committed = std::mem::take(&mut result.steps);
-    result.with_steps(opened.into_iter().chain(committed).collect())
-}
-
 /// Selects a choice of a combo that only a pointer can open: click it, find
 /// the choice in the list that appears, commit the choice through the list and
 /// the popover that holds it, and wait for the popup to close by itself, which
@@ -203,18 +196,18 @@ fn choose_by_pointer(
     let closed = choices.lists()?;
     let current = closed.first().ok_or_else(no_route)?.clone();
     if shows(choices, &current, wanted) == Some(true) {
-        return Ok(already_satisfied());
+        return Ok(already_satisfied("select"));
     }
     let pointer = pointer.ok_or_else(pointer_required)?;
     let opened = pointer.click(combo)?;
-    let popup = poll_until(
-        deadline,
-        POPUP_WAIT,
-        POLL_STEP,
-        || new_list(choices, &closed),
-        |popup| popup.is_some(),
-    )
-    .ok_or_else(|| popup_not_observed(choices.overview_open()))?;
+    let popup = deadline
+        .poll_until(
+            POPUP_WAIT,
+            POLL_STEP,
+            || new_list(choices, &closed),
+            |popup| popup.is_some(),
+        )
+        .ok_or_else(|| popup_not_observed(choices.overview_open()))?;
     let hit = match choices.find(&popup, wanted)? {
         Search::Found(hit) => hit,
         miss => {
@@ -231,7 +224,7 @@ fn choose_by_pointer(
     if committed.is_err() || !wait_closed(choices, &closed, deadline) {
         close_popup(choices, pointer, &closed, deadline);
     }
-    committed.map(|result| after_opening(opened, result))
+    committed.and_then(|result| after_opened(opened, Ok(result)))
 }
 
 pub(in crate::actions) fn select_in_pointer_combo(
@@ -240,11 +233,7 @@ pub(in crate::actions) fn select_in_pointer_combo(
     pointer: Option<&dyn Pointer>,
 ) -> Result<ActionResult, AdapterError> {
     let mut choices = BusChoices {
-        reader: BusReader {
-            bus: target.bus,
-            deadline: target.deadline,
-            inspected_role: None,
-        },
+        reader: BusReader::of(target),
         target,
     };
     choose_by_pointer(

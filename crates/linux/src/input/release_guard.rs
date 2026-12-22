@@ -1,15 +1,15 @@
+use super::x11::xtest_sink::XtestSink;
 use agent_desktop_core::AdapterError;
 
-use super::held_input::HeldInput;
+use super::held_journal::HeldJournal;
+use super::held_scope::HeldInput;
 
 use super::keyboard::keymap_edit::KeymapEdit;
-use super::release_state::ReleaseState;
-use super::x11::held_journal::HeldJournal;
-use super::x11::sink::X11Sink;
+use super::release_state::{ReleaseState, with_emergency_release};
 use super::x11::sink_error::SinkError;
 
 pub(crate) struct ReleaseGuard<'a> {
-    sink: &'a mut dyn X11Sink,
+    sink: &'a mut XtestSink,
     state: ReleaseState,
     held: HeldInput,
     touched: HeldInput,
@@ -29,7 +29,7 @@ fn pointer_coordinate(value: i32) -> Result<i16, SinkError> {
 }
 
 impl<'a> ReleaseGuard<'a> {
-    pub(crate) fn new(sink: &'a mut dyn X11Sink) -> Self {
+    pub(crate) fn new(sink: &'a mut XtestSink) -> Self {
         Self {
             sink,
             state: ReleaseState::default(),
@@ -66,7 +66,11 @@ impl<'a> ReleaseGuard<'a> {
         &self.touched
     }
 
-    pub(crate) fn sink(&mut self) -> &mut dyn X11Sink {
+    pub(crate) fn has_remaps(&self) -> bool {
+        !self.remaps.is_empty()
+    }
+
+    pub(crate) fn sink(&mut self) -> &mut XtestSink {
         self.sink
     }
 
@@ -176,9 +180,15 @@ impl<'a> ReleaseGuard<'a> {
 
     pub(crate) fn abort(&mut self, error: AdapterError, suggestion: &str) -> AdapterError {
         let enriched = self.state.enrich_error(error, suggestion);
-        let _ = self.release_everything();
+        let holding =
+            !(self.held.keys.is_empty() && self.held.buttons.is_empty() && self.remaps.is_empty());
+        let released = self.release_everything();
         self.state.disarm();
-        enriched
+        if holding {
+            with_emergency_release(enriched, released.is_ok())
+        } else {
+            enriched
+        }
     }
 
     fn release_everything(&mut self) -> Result<(), SinkError> {

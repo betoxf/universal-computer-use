@@ -22,6 +22,13 @@ pub fn sanitize_trace_value(value: Value) -> Value {
     }
 }
 
+/// The one classifier that decides whether a trace key names a sensitive value.
+/// A key matches by whole word after it is split on case and separators, so
+/// `monkey`, `hotkey` and `key_code` stay readable. Two neighboring words also
+/// match as one, so `api_key`, `X-Api-Key` and `privateKey` match `apikey` and
+/// `privatekey` without a substring rule that would redact ordinary labels. A
+/// trailing plural `s` is ignored on both words and pairs, so `api_keys`,
+/// `apiKeys`, `privateKeys` and `passwords` match their singular forms.
 fn is_sensitive_trace_key(key: &str) -> bool {
     const SENSITIVE_KEYS: &[&str] = &[
         "text",
@@ -36,6 +43,15 @@ fn is_sensitive_trace_key(key: &str) -> bool {
         "secret",
         "token",
         "password",
+        "passwd",
+        "authorization",
+        "cookie",
+        "credential",
+        "jwt",
+        "bearer",
+        "apikey",
+        "accesskey",
+        "privatekey",
         "title",
         "url",
         "help",
@@ -46,10 +62,21 @@ fn is_sensitive_trace_key(key: &str) -> bool {
         "body",
     ];
     const SENSITIVE_WHOLE_KEYS: &[&str] = &["actions", "key"];
+    let tokens = trace_key_tokens(key);
+    let joined_neighbors = tokens.windows(2).map(|pair| pair.concat());
     SENSITIVE_WHOLE_KEYS.contains(&key.to_ascii_lowercase().as_str())
-        || trace_key_tokens(key)
+        || tokens
             .iter()
-            .any(|part| SENSITIVE_KEYS.contains(&part.as_str()))
+            .cloned()
+            .chain(joined_neighbors)
+            .any(|part| matches_sensitive_word(&part, SENSITIVE_KEYS))
+}
+
+fn matches_sensitive_word(word: &str, sensitive: &[&str]) -> bool {
+    sensitive.contains(&word)
+        || word
+            .strip_suffix('s')
+            .is_some_and(|singular| sensitive.contains(&singular))
 }
 
 fn trace_key_tokens(key: &str) -> Vec<String> {
@@ -102,3 +129,7 @@ fn redacted_value(value: Value) -> Value {
 #[cfg(test)]
 #[path = "trace_sanitize_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "trace_sanitize_property_tests.rs"]
+mod trace_sanitize_property_tests;

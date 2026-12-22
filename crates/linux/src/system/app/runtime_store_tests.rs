@@ -4,14 +4,13 @@ use super::write_private_atomically;
 
 #[test]
 fn concurrent_writes_publish_complete_records() {
-    let stamp = std::time::SystemTime::now()
+    let _stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .expect("clock")
         .as_nanos();
-    let dir = std::env::temp_dir().join(format!(
-        "agent-desktop-runtime-writes-{}-{stamp}",
-        std::process::id()
-    ));
+    let dir =
+        crate::system::test_support::scratch_dir::ScratchDir::new("agent-desktop-runtime-writes")
+            .into_path();
     let path = dir.join("record");
     let payloads: Vec<Vec<u8>> = (1..=8).map(|id| vec![id; usize::from(id) * 4096]).collect();
     let barrier = Barrier::new(payloads.len());

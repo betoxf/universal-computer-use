@@ -47,17 +47,27 @@ fn default_permission_report_is_unknown_not_denied() {
 }
 
 #[test]
-fn default_open_session_is_explicitly_unsupported() {
-    let affinity = crate::SessionAffinity {
-        session_id: Some("test-session".into()),
-    };
-    let error = match DefaultOnly.open_session(&affinity, crate::Deadline::standard().unwrap()) {
-        Ok(_) => panic!("default session affinity must fail closed"),
-        Err(error) => error,
-    };
+fn an_empty_scope_reads_no_permission_through_the_default() {
+    let report = DefaultOnly
+        .permission_report_for(
+            crate::PermissionScope::NONE,
+            crate::Deadline::standard().unwrap(),
+        )
+        .expect("an empty scope never fails");
 
-    assert_eq!(error.code, crate::ErrorCode::PlatformNotSupported);
-    assert!(error.message.contains("open_session"));
+    assert_eq!(report, crate::PermissionReport::default());
+}
+
+#[test]
+fn a_non_empty_scope_falls_back_to_the_adapter_report() {
+    let report = DefaultOnly
+        .permission_report_for(
+            crate::PermissionScope::ACCESSIBILITY,
+            crate::Deadline::standard().unwrap(),
+        )
+        .expect("the default report is never an error");
+
+    assert_eq!(report.accessibility, crate::PermissionState::Unknown);
 }
 
 #[test]

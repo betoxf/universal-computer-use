@@ -3,8 +3,11 @@ use agent_desktop_core::{AdapterError, RefEntry};
 use crate::tree::AXElement;
 use crate::tree::resolve::resolve_read_context::ResolveReadContext;
 
-/// Window-owned sources are checked by application name. A process-owned source is already
-/// identified by its saved pid and process instance, which resolution verifies first.
+/// Window-owned sources are checked by application name. The process is already the saved one,
+/// so `AXTitle` and the names the window server reports for the same pid are equal evidence of
+/// its name: an application title that differs from the process name still matches through
+/// the second. A process-owned source is identified by its saved pid and process instance,
+/// which resolution verifies first.
 #[cfg(target_os = "macos")]
 pub(in crate::tree) fn verify_source_application(
     application: &AXElement,
@@ -30,7 +33,7 @@ pub(in crate::tree) fn verify_source_application(
     )?;
     if source_app_matches(expected, actual.as_deref(), || {
         let pid = crate::system::process::process_identity::to_pid_t(entry.process.pid)?;
-        let records = crate::system::window::cg_window::window_records_until(
+        let records = crate::system::window::cg_window::capture_once(
             context.deadline,
             crate::system::window::cg_window::WindowRecordScope::Pid(pid),
         )?;
@@ -60,8 +63,8 @@ fn source_app_matches(
     title: Option<&str>,
     inventory_names: impl FnOnce() -> Result<Vec<String>, AdapterError>,
 ) -> Result<bool, AdapterError> {
-    if let Some(title) = title.filter(|title| !title.trim().is_empty()) {
-        return Ok(agent_desktop_core::app_name_matches(title, expected));
+    if title.is_some_and(|title| agent_desktop_core::app_name_matches(title, expected)) {
+        return Ok(true);
     }
     Ok(inventory_names()?
         .iter()
@@ -115,16 +118,22 @@ mod tests {
     }
 
     #[test]
-    fn readable_title_never_reads_inventory() {
-        for (title, matches) in [("fIXTURE", true), ("Other", false)] {
-            assert_eq!(
-                source_app_matches("Fixture", Some(title), || {
-                    panic!("readable AXTitle must not read inventory")
-                })
-                .unwrap(),
-                matches
-            );
-        }
+    fn matching_title_never_reads_inventory() {
+        assert!(
+            source_app_matches("Fixture", Some("fIXTURE"), || {
+                panic!("a matching AXTitle must not read inventory")
+            })
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn different_title_matches_a_same_pid_owner_name_only() {
+        let records = [(7, "Microsoft Word"), (8, "Other PID")];
+        let names = || Ok(source_names_for_pid(7, records));
+        assert!(source_app_matches("Microsoft Word", Some("Word"), names).unwrap());
+        assert!(!source_app_matches("Other PID", Some("Word"), names).unwrap());
+        assert!(!source_app_matches("Microsoft Word", Some("Word"), || Ok(vec![])).unwrap());
     }
 
     #[test]

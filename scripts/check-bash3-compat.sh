@@ -15,7 +15,7 @@ set -euo pipefail
 
 cd "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-files=(.githooks/pre-commit scripts/*.sh tests/e2e/*.sh tests/e2e-linux/*.sh)
+files=(.githooks/pre-commit scripts/*.sh tests/e2e/*.sh tests/e2e-linux/*.sh tests/e2e-linux/session/*.sh tests/e2e-linux/oracle/notification-oracle.sh benchmarks/*.sh)
 for file in "${files[@]}"; do
     /bin/bash -n "$file"
 done
@@ -115,7 +115,26 @@ self_test
 # This file is excluded from its own scan: the pattern string and the fixtures
 # above are the constructs written out verbatim, and matching them would fail
 # the gate on the gate.
-if bash4_hits "${files[@]}" | grep -v '^scripts/check-bash3-compat\.sh:'; then
-    echo "Bash 4+ syntax is not allowed in scripts that promise macOS Bash 3.2 support" >&2
+set +e
+hits="$(bash4_hits "${files[@]}")"
+hits_status=$?
+set -e
+if [ "$hits_status" -gt 1 ]; then
+    echo "Bash 3.2 compatibility scan failed (grep exit $hits_status)" >&2
     exit 1
+fi
+if [ "$hits_status" -eq 0 ]; then
+    set +e
+    filtered="$(printf '%s\n' "$hits" | grep -v '^scripts/check-bash3-compat\.sh:')"
+    filter_status=$?
+    set -e
+    if [ "$filter_status" -gt 1 ]; then
+        echo "Bash 3.2 compatibility filter failed (grep exit $filter_status)" >&2
+        exit 1
+    fi
+    if [ "$filter_status" -eq 0 ]; then
+        printf '%s\n' "$filtered"
+        echo "Bash 4+ syntax is not allowed in scripts that promise macOS Bash 3.2 support" >&2
+        exit 1
+    fi
 fi

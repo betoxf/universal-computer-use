@@ -4,10 +4,11 @@
 The window has a display and two buttons. Each step changes the display, so a look after it finds a change, except
 `focus`, which changes nothing. Pressing cmd+k fails as in a hidden app, which has no focused field. No element expands,
 and none takes a double click except where it is on screen. An app called "Slow" takes a while, "Many" has two windows,
-"Twins" two buttons called Add, "Long" 400 more buttons, and "Broken" answers with a snapshot ucu can't read. "Rebuilt"
-has a button called Fresh that is a new element at every read, and the one from the first read is gone. "Stale" has a
-button called Old at its first read only. "Ghost" has an image called Shown that is in every read and that the
-engine never finds. "Closing" loses its second window at the first step. After two clicks every
+"Twins" two buttons called Add, "Long" 400 more buttons, "Processes" a list with one of its 900 rows, and "Broken"
+answers with a snapshot ucu can't read. "Rebuilt" has a button called Fresh that is a new element at every read, and
+the one from the first read is gone. "Stale" has a button called Old at its first read only. "Ghost" has an image
+called Shown that is in every read and that the engine never finds. "Closing" loses its second window at the first
+step. After two clicks every
 window has a button called Later. Google Chrome has two windows with the same title: the user's, and one where ucu puts
 the agent's on the fake desktop. For an app whose name starts with "Dated" it is an engine from before a click
 could name its window, and "Dated Twin" has two windows at one place. While $HOME/list-gone exists, a click in a
@@ -43,6 +44,9 @@ def snapshot(app):
         extra = [{"role": "button", "name": "Add", "ref_id": "@s1:e3", "available_actions": ["Click"]}]
     if app == "Long":
         extra = [{"role": "button", "name": f"Item {at}", "ref_id": f"@s1:e{at}"} for at in range(10, 410)]
+    if app == "Processes":
+        extra = [{"role": "outline", "ref_id": "@s1:e50", "children_count": 900, "children": [
+            {"role": "treeitem", "name": "launchd", "ref_id": "@s1:e51"}]}]
     if app == "Rebuilt":  # its window is new at every read, and what the first read saw is gone
         reads = LOG.with_name("rebuilt")
         reads.write_text(str(int(reads.read_text()) + 1 if reads.exists() else 1))

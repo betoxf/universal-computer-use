@@ -298,7 +298,8 @@ class ServerTest(unittest.TestCase):
         text = self.server.text(self.server.look(find="add"))
         self.assertEqual(text.splitlines(), ['Window: "Calculator". Lines with "add":', "window Calculator",
                                              "\t1 button Add"])
-        self.assertIn('Nothing in "Calculator" contains "zzz"', self.server.text(self.server.look(find="zzz")))
+        self.assertEqual(self.server.text(self.server.look(find="zzz")), 'Nothing in "Calculator" contains "zzz".')
+        self.assertIn("scroll it for its other rows", self.server.text(self.server.look("Processes", find="zzz")))
 
     def test_keeps_a_long_window_short_and_says_how_to_see_the_rest(self):
         lines = self.server.text(self.server.look("Long")).splitlines()
@@ -479,7 +480,7 @@ class ServerTest(unittest.TestCase):
     def test_gives_the_chat_an_engine_session_of_its_own_and_ends_it(self):
         self.server.look()
         lines = [json.loads(line) for line in self.server.engine_log.read_text().splitlines()]
-        self.assertEqual(lines[0]["args"], ["session", "start"])
+        self.assertEqual(lines[0]["args"], ["session", "start", "--no-trace"])
         self.assertEqual(lines[1]["session"], "run-1")
         self.server.process.stdin.close()
         self.server.process.wait(10)

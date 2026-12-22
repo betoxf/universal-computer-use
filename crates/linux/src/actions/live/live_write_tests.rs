@@ -1,16 +1,13 @@
 use std::time::{Duration, Instant};
 
 use agent_desktop_core::{
-    AdapterError, DeliveryDisposition, ErrorCode, NativeHandle, RetryDisposition,
+    Action, AdapterError, ChainRung, DeliveryDisposition, DeliveryObservation, DeliveryOutcome,
+    ErrorCode, NativeHandle, RetryDisposition, StepMechanism,
 };
 use zbus::zvariant::Value;
 
-use crate::actions::action_call::do_action;
-use crate::actions::chain::chain_def::ChainDef;
-use crate::actions::chain::chain_delivery_outcome::DeliveryOutcome;
-use crate::actions::chain::chain_observed::Observed;
-use crate::actions::chain::chain_rung::Rung;
-use crate::actions::chain::execute_chain;
+use crate::actions::call::do_action;
+use crate::actions::call::run_semantic_chain;
 use crate::actions::write::mutation::{WriteKind, WriteReply};
 use crate::actions::write::write_call::{Call, invoke};
 
@@ -43,7 +40,7 @@ fn assert_stays<T: std::fmt::Debug + PartialEq>(
 }
 
 fn set_current_value(
-    target: &crate::actions::context::Target<'_>,
+    target: &crate::actions::call::Target<'_>,
     value: f64,
 ) -> Result<WriteReply, AdapterError> {
     invoke(
@@ -58,7 +55,7 @@ fn set_current_value(
 }
 
 #[test]
-#[ignore = "drives real desktop applications; run through scripts/private-session.sh"]
+#[ignore = "drives real desktop applications; run through tests/e2e-linux/session/private-session.sh"]
 fn write_live_the_chain_skips_an_absent_verb_and_reports_what_a_re_read_saw() {
     for label in TOOLKITS {
         let app = launch(label);
@@ -69,35 +66,36 @@ fn write_live_the_chain_skips_an_absent_verb_and_reports_what_a_re_read_saw() {
         let before = probe.checked(&flag).expect("the state reads");
         let t = target(&probe, &handle, &flag, 5_000);
         let mut rungs = [
-            Rung {
+            ChainRung {
                 label: "Action.DoAction",
+                effects: &[],
+                mechanism: StepMechanism::SemanticApi,
                 run: Box::new(|| {
                     Ok(match do_action(&t, &names, &["no-such-verb"])? {
-                        WriteReply::Done => DeliveryOutcome::Delivered(Observed::Unread),
+                        WriteReply::Done => DeliveryOutcome::Delivered(DeliveryObservation::Unread),
                         WriteReply::Absent => DeliveryOutcome::NotDelivered,
                     })
                 }),
             },
-            Rung {
+            ChainRung {
                 label: "Action.DoAction",
+                effects: &[],
+                mechanism: StepMechanism::SemanticApi,
                 run: Box::new(|| match do_action(&t, &names, &TOGGLE_VERBS)? {
                     WriteReply::Absent => Ok(DeliveryOutcome::NotDelivered),
                     WriteReply::Done => {
                         let flipped = wait_until(SETTLE, || probe.checked(&flag) == Some(!before));
                         Ok(DeliveryOutcome::Delivered(if flipped {
-                            Observed::Matched
+                            DeliveryObservation::Verified
                         } else {
-                            Observed::Unchanged
+                            DeliveryObservation::Unverified
                         }))
                     }
                 }),
             },
         ];
-        let def = ChainDef {
-            action: "toggle",
-            suggestion: "refresh",
-        };
-        let result = execute_chain(&def, &mut rungs, t.deadline).expect("the chain delivers");
+        let result = run_semantic_chain(&Action::Toggle, &mut rungs, t.deadline, "refresh")
+            .expect("the chain delivers");
         println!("write_live {label}: chain {:?}", result.disposition());
         assert_eq!(result.steps.len(), 2, "[{label}]");
         assert_eq!(result.steps[0].verified(), None, "[{label}]");
@@ -111,7 +109,7 @@ fn write_live_the_chain_skips_an_absent_verb_and_reports_what_a_re_read_saw() {
 }
 
 #[test]
-#[ignore = "drives real desktop applications; run through scripts/private-session.sh"]
+#[ignore = "drives real desktop applications; run through tests/e2e-linux/session/private-session.sh"]
 fn write_live_a_read_only_value_never_reads_back_as_written() {
     for label in TOOLKITS {
         let app = launch(label);
@@ -128,7 +126,7 @@ fn write_live_a_read_only_value_never_reads_back_as_written() {
 }
 
 #[test]
-#[ignore = "drives real desktop applications; run through scripts/private-session.sh"]
+#[ignore = "drives real desktop applications; run through tests/e2e-linux/session/private-session.sh"]
 fn write_live_an_index_the_node_does_not_have_changes_nothing() {
     for label in TOOLKITS {
         let app = launch(label);
@@ -160,7 +158,7 @@ fn write_live_an_index_the_node_does_not_have_changes_nothing() {
 }
 
 #[test]
-#[ignore = "drives real desktop applications; run through scripts/private-session.sh"]
+#[ignore = "drives real desktop applications; run through tests/e2e-linux/session/private-session.sh"]
 fn write_live_a_destroyed_widget_is_stale_where_the_toolkit_reports_it() {
     for label in TOOLKITS {
         let app = launch(label);
@@ -196,7 +194,10 @@ fn write_live_a_destroyed_widget_is_stale_where_the_toolkit_reports_it() {
             );
         }
         let framed_handle = NativeHandle::new(framed.clone());
-        let clicked = crate::actions::click::click(&target(&probe, &framed_handle, &framed, 4_000));
+        let clicked = crate::actions::click::activate(
+            &target(&probe, &framed_handle, &framed, 4_000),
+            &Action::Click,
+        );
         println!(
             "write_live {label}: destroyed click {:?}",
             clicked.as_ref().map_err(describe)
@@ -212,7 +213,7 @@ fn write_live_a_destroyed_widget_is_stale_where_the_toolkit_reports_it() {
 }
 
 #[test]
-#[ignore = "drives real desktop applications; run through scripts/private-session.sh"]
+#[ignore = "drives real desktop applications; run through tests/e2e-linux/session/private-session.sh"]
 fn write_live_a_stopped_app_is_a_timeout_that_may_have_landed() {
     for label in TOOLKITS {
         let app = launch(label);
@@ -256,7 +257,7 @@ fn write_live_a_stopped_app_is_a_timeout_that_may_have_landed() {
 }
 
 #[test]
-#[ignore = "drives real desktop applications; run through scripts/private-session.sh"]
+#[ignore = "drives real desktop applications; run through tests/e2e-linux/session/private-session.sh"]
 fn write_live_a_killed_app_is_a_stale_ref_that_was_not_delivered() {
     for label in TOOLKITS {
         let app = launch(label);

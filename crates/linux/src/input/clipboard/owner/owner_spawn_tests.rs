@@ -8,18 +8,18 @@ use agent_desktop_core::Deadline;
 use rustix::io::{FdFlags, fcntl_getfd};
 
 use super::*;
+use crate::input::clipboard::formats::Target;
 use crate::input::clipboard::owner::owner_spawn_spec::build_command;
 use crate::input::clipboard::payload::unframe;
-use crate::input::clipboard::target::Target;
-use crate::input::clipboard::test_nonce::test_nonce;
+use crate::input::clipboard::test_support::test_nonce;
 
 struct Script {
-    outcomes: VecDeque<Option<Outcome>>,
+    outcomes: VecDeque<Option<Handshake>>,
     exit: Option<String>,
 }
 
 impl HandshakeProbe for Script {
-    fn outcome(&mut self) -> Option<Outcome> {
+    fn outcome(&mut self) -> Option<Handshake> {
         self.outcomes.pop_front().flatten()
     }
 
@@ -35,7 +35,7 @@ fn deadline(ms: u64) -> Deadline {
 #[test]
 fn a_record_written_on_the_way_out_still_counts_when_the_child_has_exited() {
     let mut probe = Script {
-        outcomes: VecDeque::from([None, Some(Outcome::Failed("late".into()))]),
+        outcomes: VecDeque::from([None, Some(Handshake::Failed("late".into()))]),
         exit: Some("status 1".into()),
     };
     assert_eq!(

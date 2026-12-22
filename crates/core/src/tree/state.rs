@@ -4,6 +4,7 @@ pub const FOCUSED: &str = "focused";
 pub const DISABLED: &str = "disabled";
 pub const SECURE: &str = "secure";
 pub const EXPANDED: &str = "expanded";
+pub const COLLAPSED: &str = "collapsed";
 pub const CHECKED: &str = "checked";
 pub const SELECTED: &str = "selected";
 pub const HIDDEN: &str = "hidden";
@@ -35,6 +36,7 @@ pub const STATE_VOCABULARY: &[&str] = &[
     DISABLED,
     SECURE,
     EXPANDED,
+    COLLAPSED,
     CHECKED,
     SELECTED,
     HIDDEN,
@@ -52,6 +54,17 @@ pub const STATE_VOCABULARY: &[&str] = &[
 
 pub fn has_state(states: &[String], token: &str) -> bool {
     states.iter().any(|state| state == token)
+}
+
+/// Whether the tokens say the element is expanded (`Some(true)`), collapsed
+/// (`Some(false)`), or say nothing about expansion (`None`). `expanded` wins
+/// over `collapsed`.
+pub fn expansion(states: &[String]) -> Option<bool> {
+    if has_state(states, EXPANDED) {
+        Some(true)
+    } else {
+        has_state(states, COLLAPSED).then_some(false)
+    }
 }
 
 pub fn assert_states_in_vocabulary(states: &[String]) {

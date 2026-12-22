@@ -1,6 +1,6 @@
 use crate::{
     AdapterError, ClipboardContent, ClipboardFormat, Deadline, DragParams, InteractionLease,
-    KeyCombo, MouseEvent, OperationReport,
+    InteractionPolicy, MouseEvent, OperationReport,
 };
 
 /// `get_clipboard`/`set_clipboard` were removed pre-1.0 in favor of
@@ -24,6 +24,21 @@ pub trait InputOps: Send + Sync {
         true
     }
 
+    /// Whether a `press` for a named app injects its modifier key edges into the
+    /// one session keyboard, and so has to take the machine-wide lease. An
+    /// adapter that posts the whole chord to the named process answers false.
+    fn targeted_press_shares_session_keyboard(&self) -> bool {
+        false
+    }
+
+    /// Whether an action here can run beside the front guard, which takes every
+    /// window but its target's for the user's. Two such actions at once would
+    /// take each other's windows for the user's, so they need the machine-wide
+    /// lease.
+    fn guards_front(&self) -> bool {
+        false
+    }
+
     fn mouse_event(
         &self,
         _event: MouseEvent,
@@ -32,8 +47,10 @@ pub trait InputOps: Send + Sync {
         Err(AdapterError::not_supported("mouse_event"))
     }
 
-    /// Clicks a window of `pid` without moving the pointer or activating the app: the one `window_id` names,
-    /// also under another window of the app, or else the frontmost at the point.
+    /// Clicks at a screen point of the application `pid`, which stays behind the
+    /// user's windows: the pointer does not move and nothing is activated. The
+    /// click is for the window `window_id` names, also under other windows, or
+    /// else for the application's frontmost window at the point.
     fn background_click(
         &self,
         _pid: i32,
@@ -44,13 +61,20 @@ pub trait InputOps: Send + Sync {
         Err(AdapterError::not_supported("background_click"))
     }
 
-    fn key_event(
+    /// Clicks the window-relative point of the window with `window_id`, without
+    /// activating the window or moving the OS pointer. The adapter reads the live
+    /// window bounds, refuses a point outside the window or owned by another
+    /// process, and sends nothing in those cases. A click on a control that
+    /// shows a menu or opens a dialog takes the user's foreground, so the
+    /// adapter refuses it unsent with `POLICY_DENIED` unless `policy` allows it.
+    fn mouse_click_for_window(
         &self,
-        _combo: &KeyCombo,
-        _down: bool,
+        _window_id: &str,
+        _event: MouseEvent,
+        _policy: InteractionPolicy,
         _lease: &InteractionLease,
-    ) -> Result<(), AdapterError> {
-        Err(AdapterError::not_supported("key_event"))
+    ) -> Result<OperationReport, AdapterError> {
+        Err(AdapterError::not_supported("mouse_click_for_window"))
     }
 
     fn drag(

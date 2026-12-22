@@ -12,6 +12,7 @@
 //! produce a budget the paint cannot meet. Both ends are bounded here so no
 //! caller has to remember to.
 
+use agent_desktop_core::CURSOR_HIGHLIGHT_HOLD_MS;
 use std::time::Duration;
 
 /// Below this, a reading is treated as absent. Some drivers report 0 or 1 for
@@ -44,6 +45,17 @@ pub(crate) fn clamp_refresh(reported_hz: u32) -> u32 {
 /// so a click on the cursor's current position does not wait.
 pub(crate) fn has_arrived(elapsed_ms: u64, motion_duration_ms: u64) -> bool {
     elapsed_ms >= motion_duration_ms
+}
+
+/// How long an effect holds the outline around its target: the full highlight
+/// hold when there is a target to draw and the style wants one, and nothing
+/// when there is no highlight to draw.
+pub(crate) fn effect_hold_ms(has_target: bool, highlight_enabled: bool) -> u64 {
+    if has_target && highlight_enabled {
+        CURSOR_HIGHLIGHT_HOLD_MS
+    } else {
+        0
+    }
 }
 
 /// The highlight's opacity across its hold: it rises, holds, and falls.

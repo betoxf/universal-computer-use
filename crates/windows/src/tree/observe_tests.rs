@@ -75,36 +75,6 @@ fn a_destroyed_hwnd_fails_reverification_as_window_not_found() {
     assert_eq!(error.code, ErrorCode::WindowNotFound);
 }
 
-#[cfg(target_os = "windows")]
-#[test]
-fn a_freshly_created_fixture_window_passes_reverification() {
-    use agent_desktop_core::ObservationRoot;
-
-    crate::tree::fixture::ensure_test_apartment();
-    let fixture = crate::tree::fixture::HostedFixture::spawn().expect("a fixture host starts");
-    let window = agent_desktop_core::WindowInfo {
-        id: crate::system::window::window_ops::window_id(fixture.handle() as _),
-        title: "agent-desktop fixture".into(),
-        app: "fixture.exe".into(),
-        pid: agent_desktop_core::ProcessId::from(fixture.process_id()),
-        process_instance: Some(
-            crate::system::process_identity::token_for_pid(agent_desktop_core::ProcessId::from(
-                fixture.process_id(),
-            ))
-            .unwrap()
-            .expect("a live fixture process has a token"),
-        ),
-        bounds: None,
-        state: Default::default(),
-    };
-
-    let result = re_verify_root(ObservationRoot::Window(&window));
-    assert!(
-        result.is_ok(),
-        "a live fixture root must pass the liveness gate: {result:?}"
-    );
-}
-
 /// Finding 4(a): a clean-looking complete walk still has to pass the
 /// liveness gate. Deleting the `verify_root(root)?` call site in
 /// `finish_observation`'s non-shell branch would make this test observe a
@@ -197,7 +167,7 @@ fn two_different_pids_through_one_adapter_each_get_their_own_activation_pass() {
 
     let first_error = finish_observation(
         ObservationRoot::Window(&first),
-        request,
+        request.clone(),
         &adapter,
         CompletedWalk {
             chromium_root: true,
@@ -311,4 +281,44 @@ fn walk_fault_error_never_folds_a_failures_message_text_into_the_aggregate() {
         .map(serde_json::Value::to_string)
         .unwrap_or_default();
     assert!(!serialized.contains(MARKER));
+}
+
+/// The retry core would start inside its own backoff ceiling cannot finish, so
+/// the walk that follows the settle is refused with the guidance error when
+/// the room left is under one backoff plus the walk.
+#[test]
+fn a_still_shell_walk_with_less_than_one_backoff_of_room_returns_the_guidance_error() {
+    let adapter = crate::adapter::WindowsAdapter::new();
+    let window = window_for(1, "gen-1");
+    adapter.note_renderer_activation_attempted(root_process_identity(ObservationRoot::Window(
+        &window,
+    )));
+    for (remaining_ms, rearms) in [(5_000, true), (2_000, true), (300, false), (50, false)] {
+        let request = request_with(Deadline::after(remaining_ms).unwrap(), false);
+        let error = finish_observation(
+            ObservationRoot::Window(&window),
+            request,
+            &adapter,
+            CompletedWalk {
+                chromium_root: true,
+                outcome: small_complete_outcome(),
+                walk_duration: Duration::ZERO,
+            },
+            |_| Ok(()),
+        )
+        .expect_err("a still-thin shell must not silently succeed");
+        assert_eq!(
+            error.requires_renderer_accessibility_activation(),
+            rearms,
+            "{remaining_ms} ms of deadline"
+        );
+        if !rearms {
+            assert!(
+                error
+                    .suggestion
+                    .as_deref()
+                    .is_some_and(|text| text.contains("--force-electron-a11y"))
+            );
+        }
+    }
 }

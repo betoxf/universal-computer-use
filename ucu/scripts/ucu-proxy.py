@@ -2964,9 +2964,9 @@ class Engine:
     def environment(cls):
         with cls.lock:
             if cls.session is None:
-                try:
-                    done = subprocess.run([str(ENGINE), "session", "start"], capture_output=True, text=True,
-                                          timeout=ENGINE_TIMEOUT, stdin=subprocess.DEVNULL)
+                try:  # a trace, which nothing here reads, would take the engine longer than the steps it records
+                    done = subprocess.run([str(ENGINE), "session", "start", "--no-trace"], capture_output=True,
+                                          text=True, timeout=ENGINE_TIMEOUT, stdin=subprocess.DEVNULL)
                     cls.session = json.loads(done.stdout)["data"]["activation"]["value"]
                 except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired):
                     return None  # the shared engine process works too
@@ -3088,9 +3088,10 @@ def interactive_lines(elements, page):
 
 def describe(node):
     """One element as a person would read it, or None for a container with nothing to say. Nearly every element of a
-    web page can be scrolled to, so that isn't worth saying."""
+    web page can be scrolled to, and Mac apps call text and buttons collapsed, so neither is worth saying. Of a list
+    too long for one snapshot, the engine reads the rows on screen."""
     name, value, about = node.get("name"), node.get("value"), node.get("description")
-    states = [state for state in node.get("states") or [] if state != "offscreen"]
+    states = [state for state in node.get("states") or [] if state not in ("offscreen", "collapsed")]
     actions = [action for action in node.get("available_actions") or []
                if action not in ("Click", "RightClick", "SetFocus", "ScrollTo")]
     parts = [str(node.get("role") or "element") + (f" ({', '.join(states)})" if states else "")
@@ -3098,6 +3099,8 @@ def describe(node):
     parts += [f"Value: {value}"] if value not in (None, "", name) else []
     parts += [f"Description: {about}"] if about and about != name else []
     parts += [f"Actions: {', '.join(actions)}"] if actions else []
+    rows, listed = node.get("children_count") or 0, len(node.get("children") or [])
+    parts += [f"{listed} of {rows} {ROWS_LISTED}"] if node.get("role") in ("outline", "table") and listed < rows else []
     return ", ".join(parts) if name or value or about or node.get("ref_id") else None
 
 
@@ -3169,6 +3172,8 @@ def changes(title, before, after):
 
 
 MORE_NOTE = "Call look with `find` to search the window, or with full: true for all of it."
+ROWS_LISTED = "rows listed"
+ROWS_NOTE = "A list there is too long to read whole: scroll it for its other rows, or search in the app."
 
 
 class Ask:
@@ -5239,7 +5244,8 @@ class Server:
         if find:
             found = containing(view.lines, str(find))
             if not found:
-                return f"Nothing in {view.title} contains {quoted(str(find))}."
+                return " ".join([f"Nothing in {view.title} contains {quoted(str(find))}.",
+                                 *([ROWS_NOTE] if containing(view.lines, ROWS_LISTED) else [])])
             return "\n".join(capped([f"Window: {view.title}. Lines with {quoted(str(find))}:", *found],
                                     "Search for something narrower."))
         if full:

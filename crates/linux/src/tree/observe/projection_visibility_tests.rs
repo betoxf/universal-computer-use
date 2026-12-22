@@ -1,19 +1,10 @@
 use super::*;
 use crate::tree::element::ancestry;
-use crate::tree::live::test_support::{read_of, words};
 use crate::tree::live_read::live_project::live_state;
+use crate::tree::test_support::helpers::{read_of, rect, words};
 use crate::tree::vocabulary::role_numbers::{FRAME, PUSH_BUTTON, SCROLL_PANE};
-use crate::tree::vocabulary::state_bits::{ICONIFIED, SHOWING, VISIBLE};
+use crate::tree::vocabulary::states::{ICONIFIED, SHOWING, VISIBLE};
 use crate::tree::{AtspiElement, WalkCounts};
-
-fn rect(x: i32, y: i32, width: i32, height: i32) -> Extents {
-    Extents {
-        x,
-        y,
-        width,
-        height,
-    }
-}
 
 fn walked(
     payload: ObservedRead,
@@ -125,8 +116,8 @@ fn snapshot_and_live_visibility_agree_on_the_same_walk_facts() {
         };
         let snapshot = super::tests::tree_of(walk, &WalkLimits::default());
         let snapshot = &snapshot.children[0].presentation.states;
-        let mut evidence = project_node(&button, false, &WalkLimits::default());
-        evidence.states = resolve_vocabulary(&button.node, &button.label, false).states;
+        let mut evidence = project_node(&button, false, &WalkLimits::default(), "");
+        evidence.states = resolve_vocabulary(&button.node, &button.label, false, false).states;
         let placed = Placement {
             node: Some(bounds),
             frame: Some(frame_rect),
@@ -193,11 +184,31 @@ fn snapshot_uses_retained_window_geometry_and_the_walked_scroll_container() {
 fn snapshot_and_live_agree_when_a_shown_node_is_beyond_every_display() {
     let display = [rect(0, 0, 1000, 600)];
     let bounds = rect(1, 664, 600, 63);
-    for (displays, screen, expected) in [
-        (Some(display.as_slice()), Some(bounds), vec!["offscreen"]),
-        (None, Some(bounds), vec![]),
-        (Some([].as_slice()), Some(bounds), vec![]),
-        (Some(display.as_slice()), None, vec![]),
+    use crate::tree::placement::transform::{Space, Transform, Uncalibrated};
+    let measured = Some(Transform::at_for_test(4, (0, 0), Space::Screen));
+    let unmeasured = Some(Transform::Uncalibrated(Uncalibrated::RatioUnmatched));
+    for (displays, screen, expected, transform) in [
+        (
+            Some(display.as_slice()),
+            Some(bounds),
+            vec!["offscreen"],
+            measured,
+        ),
+        (
+            Some(display.as_slice()),
+            Some(bounds),
+            vec!["offscreen"],
+            unmeasured,
+        ),
+        (
+            Some(display.as_slice()),
+            Some(bounds),
+            vec!["offscreen"],
+            None,
+        ),
+        (None, Some(bounds), vec![], measured),
+        (Some([].as_slice()), Some(bounds), vec![], measured),
+        (Some(display.as_slice()), None, vec![], measured),
     ] {
         let mut frame = read_of(FRAME, "frame", &[]);
         frame.node.element = AtspiElement::new(":1.1", "/frame", 1);
@@ -224,12 +235,7 @@ fn snapshot_and_live_agree_when_a_shown_node_is_beyond_every_display() {
             max_depth: 1,
             counts: WalkCounts::default(),
         };
-        let (subtree, stats) = project_with(
-            walk,
-            &WalkLimits::default(),
-            &mut crate::tree::observe::decorate::Plain,
-            displays,
-        );
+        let (subtree, stats) = project_with(walk, &WalkLimits::default(), None, displays, "");
         let window = agent_desktop_core::WindowInfo {
             id: "w-1.1-p".into(),
             title: "frame".into(),
@@ -256,13 +262,15 @@ fn snapshot_and_live_agree_when_a_shown_node_is_beyond_every_display() {
             node: Some(bounds),
             frame: Some(rect(0, 0, 600, 900)),
             displays: displays.map(<[Extents]>::to_vec),
-            toolkit: crate::system::process::toolkit_id::ToolkitId {
+            toolkit: crate::tree::properties::toolkit_id::ToolkitId {
                 name: Some("GTK".into()),
                 version: Some("3.24".into()),
+                ..Default::default()
             },
+            transform,
             ..Placement::default()
         };
-        let evidence = project_node(&button, false, &WalkLimits::default());
+        let evidence = project_node(&button, false, &WalkLimits::default(), "");
         let live = live_state(&button, &evidence, &placement).unwrap();
         assert_eq!(
             visibility(&snapshot.children[0].presentation.states),

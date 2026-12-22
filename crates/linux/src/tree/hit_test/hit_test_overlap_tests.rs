@@ -65,3 +65,67 @@ fn native_target_landings_do_not_prove_sibling_stacking_order() {
         assert_eq!(error.details.unwrap()["reason"], "child_bounds_unknown");
     }
 }
+
+#[test]
+fn a_point_query_that_stops_at_a_node_without_geometry_does_not_refute_the_target() {
+    let mut world = reachable(gtk3_facts(), (100, 137), vec![]);
+    assert_eq!(test(&mut world, (310, 154)), HitTestResult::ReachesTarget);
+    world.nodes.leads.clear();
+    world.nodes.lead("/frame", "/pane");
+    unknown(&mut world, (310, 154));
+    world.nodes.described.insert(
+        "/pane".to_owned(),
+        Described {
+            window_extents: Some(rect(-1, -1, -1, -1)),
+            ..Described::default()
+        },
+    );
+    assert_eq!(test(&mut world, (310, 154)), HitTestResult::ReachesTarget);
+}
+
+#[test]
+fn a_sibling_without_a_component_interface_stands_in_for_its_children() {
+    let mut world = reachable(gtk3_facts(), (100, 137), vec![]);
+    world.nodes.described.insert(
+        "/other".to_owned(),
+        Described {
+            without_component: true,
+            ..Described::default()
+        },
+    );
+    assert_eq!(test(&mut world, (310, 154)), HitTestResult::ReachesTarget);
+
+    world.nodes.parent("/hidden_child", "/other");
+    world.nodes.described.insert(
+        "/hidden_child".to_owned(),
+        Described {
+            window_extents: Some(rect(0, 0, 420, 400)),
+            ..Described::default()
+        },
+    );
+    let error = hit_test_via(
+        &mut world,
+        &el("/target"),
+        &el("/frame"),
+        (310, 154),
+        Deadline::after(5_000).unwrap(),
+    )
+    .expect_err("a child of a node without geometry that covers the point is an overlap");
+    assert_eq!(error.details.unwrap()["reason"], "sibling_overlap");
+
+    world
+        .nodes
+        .described
+        .get_mut("/other")
+        .unwrap()
+        .without_component = false;
+    let error = hit_test_via(
+        &mut world,
+        &el("/target"),
+        &el("/frame"),
+        (310, 154),
+        Deadline::after(5_000).unwrap(),
+    )
+    .expect_err("a node whose bounds are unreadable while it advertises geometry stays unproven");
+    assert_eq!(error.details.unwrap()["reason"], "child_bounds_unknown");
+}

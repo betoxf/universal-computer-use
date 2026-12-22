@@ -1,5 +1,6 @@
-use super::desktop_stamp::DesktopStamp;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const SUFFIX: &str = ".desktop";
 const DEFAULT_DATA_DIRS: &str = "/usr/local/share:/usr/share";
@@ -125,6 +126,56 @@ pub(crate) fn stamps(dirs: &[PathBuf]) -> Vec<DesktopStamp> {
         .collect()
 }
 
+#[derive(PartialEq, Eq)]
+pub(crate) struct DesktopStamp {
+    path: PathBuf,
+    version: Option<(u64, u64, i64, i64)>,
+}
+
+impl DesktopStamp {
+    pub(in crate::system) fn read(path: PathBuf) -> Self {
+        let version = std::fs::metadata(&path).ok().map(|metadata| {
+            (
+                metadata.ino(),
+                metadata.len(),
+                metadata.ctime(),
+                metadata.ctime_nsec(),
+            )
+        });
+        Self { path, version }
+    }
+
+    pub(crate) fn is_older_than(&self, cutoff: SystemTime) -> bool {
+        let Some((_, _, seconds, nanoseconds)) = self.version else {
+            return false;
+        };
+        let Ok(cutoff) = cutoff.duration_since(UNIX_EPOCH) else {
+            return false;
+        };
+        (seconds as u64, nanoseconds as u32) < (cutoff.as_secs(), cutoff.subsec_nanos())
+    }
+
+    pub(crate) fn path(&self) -> &PathBuf {
+        &self.path
+    }
+
+    pub(crate) fn is_desktop_file(&self) -> bool {
+        self.path
+            .extension()
+            .is_some_and(|extension| extension == "desktop")
+    }
+}
+
+pub(in crate::system) struct IndexedEntry {
+    pub(in crate::system) id: String,
+    pub(in crate::system) name: String,
+    pub(in crate::system) argv: Vec<String>,
+}
+
 #[cfg(test)]
 #[path = "desktop_lookup_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "desktop_stamp_tests.rs"]
+mod desktop_stamp_tests;

@@ -2,12 +2,11 @@
 //! `live_element` rather than the predicate directly so that a hardcoded
 //! `states_complete` cannot keep these cases green.
 //!
-//! Split from `live_read_tests.rs`, which sits near the per-file line cap:
-//! the predicate is a pure function of the read set and the resolved role, so
+//! The predicate is a pure function of the read set and the resolved role, so
 //! these cases build `LiveRead` values by hand, need no UI Automation client,
 //! and run on every target.
 
-use super::{LiveRead, live_element};
+use crate::tree::live_read::{LiveRead, live_element};
 use crate::tree::properties::element_properties::ElementProperties;
 use crate::tree::properties::property_ids::TreeProperty;
 use crate::tree::properties::property_outcome::{PropertyOutcome, PropertyValue};
@@ -51,6 +50,7 @@ fn read_with(role: &str, reads: Vec<(TreeProperty, PropertyOutcome)>) -> LiveRea
                 descriptors: NodeDescriptor::default(),
             },
         },
+        value_oversize: None,
     }
 }
 
@@ -224,6 +224,48 @@ fn an_expandable_role_whose_provider_answers_no_pattern_is_complete() {
         vec![
             flag(TreeProperty::ExpandCollapseAvailable, false),
             absent(TreeProperty::ExpandCollapseState),
+        ],
+    ));
+}
+
+#[test]
+fn a_radio_without_the_toggle_pattern_completes_on_its_selection_state() {
+    assert!(complete(
+        "radiobutton",
+        vec![
+            absent(TreeProperty::ExpandCollapseAvailable),
+            flag(TreeProperty::ToggleAvailable, false),
+            absent(TreeProperty::ToggleState),
+            flag(TreeProperty::SelectionItemAvailable, true),
+            flag(TreeProperty::SelectionItemIsSelected, false),
+        ],
+    ));
+}
+
+#[test]
+fn a_radio_without_toggle_or_readable_selection_is_incomplete() {
+    assert!(!complete(
+        "radiobutton",
+        vec![
+            absent(TreeProperty::ExpandCollapseAvailable),
+            flag(TreeProperty::ToggleAvailable, false),
+            absent(TreeProperty::ToggleState),
+            flag(TreeProperty::SelectionItemAvailable, true),
+            unknown(TreeProperty::SelectionItemIsSelected),
+        ],
+    ));
+}
+
+#[test]
+fn a_toggle_pattern_radio_still_needs_its_toggle_state() {
+    assert!(!complete(
+        "radiobutton",
+        vec![
+            absent(TreeProperty::ExpandCollapseAvailable),
+            flag(TreeProperty::ToggleAvailable, true),
+            unknown(TreeProperty::ToggleState),
+            flag(TreeProperty::SelectionItemAvailable, true),
+            flag(TreeProperty::SelectionItemIsSelected, true),
         ],
     ));
 }

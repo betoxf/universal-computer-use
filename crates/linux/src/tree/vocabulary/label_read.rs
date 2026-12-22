@@ -1,13 +1,14 @@
-use zbus::Connection;
-use zbus::zvariant::OwnedObjectPath;
-
 use super::roles::role_of;
 use crate::system::ACCESSIBLE_INTERFACE;
-use crate::tree::properties::liveness::Liveness;
+use crate::tree::element::child_list::child_at_index;
+use crate::tree::interfaces::TEXT_INTERFACE;
+use crate::tree::properties::absence::Liveness;
 use crate::tree::properties::node_read::{NAME, call, get_one, string_value};
-use crate::tree::{AtspiElement, Field, LabelOutcome, RawNode};
+use crate::tree::{AtspiElement, Field, RawNode};
 use agent_desktop_core::tree::roles::is_interactive_role;
 use agent_desktop_core::{AdapterError, ErrorCode};
+use zbus::Connection;
+use zbus::zvariant::OwnedObjectPath;
 
 const LABELLED_BY: u32 = 2;
 
@@ -41,13 +42,11 @@ async fn name_of(
     get_one(connection, target, NAME, string_value, Liveness::Alive).await
 }
 
-const TEXT_INTERFACE: &str = "org.a11y.atspi.Text";
-
 /// The text a label node holds when its own `Name` is blank: GTK 4 puts the
 /// visible label of a menu item in the `Text` of its label node and leaves
 /// the `Name` empty.
 async fn text_of(connection: &Connection, target: &AtspiElement) -> Result<String, zbus::Error> {
-    if !crate::tree::properties::interface_support::supports(connection, target, TEXT_INTERFACE)
+    if !crate::tree::properties::interface_reads::supports(connection, target, TEXT_INTERFACE)
         .await?
     {
         return Ok(String::new());
@@ -144,10 +143,66 @@ fn from_text(text: Result<String, zbus::Error>) -> Result<LabelOutcome, AdapterE
     }
 }
 
+/// What reading a node's `LabelledBy` relation produced.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum LabelOutcome {
+    /// The node has no label relation, or its target has no text.
+    Unlabelled,
+    /// The label resolved and its text is readable.
+    Text(String),
+    /// The relation or the target's name could not be read.
+    Failed,
+}
+
+const CONTENT_DEPTH: usize = 3;
+
+/// The text a nameless node shows through its first descendant: a GTK 4 list
+/// row names nothing itself and holds its item text in a label child. The
+/// text feeds the ref's identity fingerprint and never the node's name, so a
+/// recycled row that now shows another item is told from the item it showed.
+/// The walk follows first children to `CONTENT_DEPTH` levels and stops at the
+/// first node that has text.
+pub(crate) async fn read_content_text(
+    connection: &Connection,
+    node: &RawNode,
+    label: &LabelOutcome,
+) -> Result<Option<String>, AdapterError> {
+    if !matches!(label, LabelOutcome::Unlabelled) || !needs_label(node) {
+        return Ok(None);
+    }
+    let mut current = node.element.clone();
+    for _ in 0..CONTENT_DEPTH {
+        let Some((bus, path)) = child_at_index(connection, &current, 0).await? else {
+            return Ok(None);
+        };
+        current = AtspiElement::new(bus, path, node.element.pid());
+        let name = match name_of(connection, &current).await {
+            Ok(name) => Some(name),
+            Err(error)
+                if matches!(
+                    error.code,
+                    ErrorCode::AppNotFound | ErrorCode::ElementNotFound
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        let outcome = match from_name(name) {
+            Some(outcome) => outcome,
+            None => from_text(text_of(connection, &current).await)?,
+        };
+        if let LabelOutcome::Text(text) = outcome {
+            return Ok(Some(text));
+        }
+    }
+    Ok(None)
+}
+
 #[cfg(test)]
 #[path = "label_read_tests.rs"]
-mod tests;
+mod label_read_tests;
 
 #[cfg(test)]
 #[path = "label_transport_tests.rs"]
-mod transport_tests;
+mod label_transport_tests;

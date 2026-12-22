@@ -61,6 +61,7 @@ fn enable_args() -> CursorOverlayArgs {
             multi_agent: false,
             label: None,
             max_words: None,
+            rest_ms: None,
             style: CursorOverlayStyleArgs::default(),
             motion: Default::default(),
         })),

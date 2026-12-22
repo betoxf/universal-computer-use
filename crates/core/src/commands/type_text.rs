@@ -67,7 +67,10 @@ pub fn execute(
             return super::type_text_interval::execute(args, interval_ms, adapter, context);
         }
     }
-    let request = context.request_base(Action::TypeText(args.text));
+    let mut request = context.request_base(Action::TypeText(args.text));
+    if args.interval_ms.is_some() {
+        request = request.with_typing_mode(crate::actions::TypingMode::FixedIntervalUnit);
+    }
     execute_ref_action_with_context(
         RefArgs {
             ref_id: args.ref_id,

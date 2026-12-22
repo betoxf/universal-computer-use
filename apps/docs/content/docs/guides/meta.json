@@ -1,12 +1,15 @@
 {
   "title": "Guides",
   "pages": [
+    "choosing-an-approach",
     "observe-act-verify",
+    "decision-models",
     "waiting",
     "batch",
     "chromium-and-electron",
     "headed-mode",
     "traces",
+    "docker-container",
     "mcp"
   ]
 }

@@ -6,3 +6,4 @@ pub(crate) mod keymap_edit;
 pub(crate) mod keysym_names;
 pub(crate) mod keysym_step;
 pub(crate) mod text_plan;
+pub(crate) mod text_stream_plan;

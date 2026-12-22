@@ -1,12 +1,11 @@
-use std::collections::HashMap;
-
+use super::{TrayTarget, call};
 use agent_desktop_core::{AdapterError, Deadline, DeliverySemantics, ErrorCode};
+use std::collections::HashMap;
 use zbus::Connection;
 use zbus::zvariant::{OwnedValue, Value};
 
-use super::{TrayTarget, call, introspect};
-
-const ITEM_INTERFACE: &str = "org.kde.StatusNotifierItem";
+pub(super) const ITEM_INTERFACE: &str = "org.kde.StatusNotifierItem";
+const READ_PROPERTIES: &[&str] = &["Title", "Status", "Menu"];
 const NO_MENU: &str = "/NO_DBUSMENU";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,11 +39,14 @@ pub(super) fn read(
     target: &TrayTarget,
     deadline: Deadline,
 ) -> Result<ItemEvidence, AdapterError> {
-    let props = call::all_properties(
+    let props = call::properties(
         connection,
-        &target.owner,
-        &target.object_path,
-        ITEM_INTERFACE,
+        call::Endpoint {
+            destination: &target.owner,
+            path: &target.object_path,
+            interface: ITEM_INTERFACE,
+        },
+        READ_PROPERTIES,
         deadline,
     )
     .map_err(|error| error.with_disposition(DeliverySemantics::not_delivered()))?;
@@ -58,13 +60,50 @@ pub(super) fn read(
         )
         .with_disposition(DeliverySemantics::not_delivered()));
     }
-    let methods = introspect::item_methods(
+    let methods = item_methods(
         &call::introspect(connection, &target.owner, &target.object_path, deadline)
             .map_err(|error| error.with_disposition(DeliverySemantics::not_delivered()))?,
     );
     Ok(from_map(&props, methods))
 }
 
+const ITEM_SUFFIX: &str = "StatusNotifierItem";
+
+fn attribute<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+    let marker = format!("{name}=\"");
+    let start = tag.find(&marker)? + marker.len();
+    let rest = &tag[start..];
+    Some(&rest[..rest.find('"')?])
+}
+
+/// The method names an item lists on its status notifier interface, read from
+/// introspection XML. Methods of other interfaces are not the item's.
+pub(crate) fn item_methods(xml: &str) -> Vec<String> {
+    let mut methods = Vec::new();
+    let mut rest = xml;
+    while let Some(start) = rest.find("<interface ") {
+        let block = &rest[start..];
+        let end = block.find("</interface>").unwrap_or(block.len());
+        let body = &block[..end];
+        let tag = &body[..body.find('>').unwrap_or(body.len())];
+        if attribute(tag, "name").is_some_and(|name| name.ends_with(ITEM_SUFFIX)) {
+            let mut scan = body;
+            while let Some(at) = scan.find("<method ") {
+                scan = &scan[at + "<method ".len()..];
+                let tag = &scan[..scan.find('>').unwrap_or(scan.len())];
+                if let Some(name) = attribute(tag, "name") {
+                    methods.push(name.to_owned());
+                }
+            }
+        }
+        rest = &block[end..];
+    }
+    methods
+}
+
+#[cfg(test)]
+#[path = "introspect_tests.rs"]
+mod introspect_tests;
 #[cfg(test)]
 #[path = "item_tests.rs"]
 mod tests;

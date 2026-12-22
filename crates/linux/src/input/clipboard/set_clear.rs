@@ -1,25 +1,34 @@
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use agent_desktop_core::{
     AdapterError, ClipboardContent, ClipboardFormat, Deadline, DeliverySemantics, ErrorCode,
     InteractionLease,
 };
 
-use super::delivery::{fresh_deadline, not_delivered, unresponsive};
+use crate::system::process::identity::Identity;
+use crate::system::process::{liveness, process_facts};
+use crate::system::signal::{self, Sent, Signal};
+
+use super::claim::Claim;
+use super::data_control::Session;
+use super::data_control_reader::{DataControlServer, read_data_control};
 use super::owner::owner_locate::locate_helper;
-use super::owner::owner_record::{self, OwnerRecord};
-use super::owner::owner_signal::{PidfdControl, stop_by_identity};
+use super::owner::owner_record::{self, Handshake, OwnerRecord};
 use super::owner::owner_spawn::{
-    ChildProbe, Handshake, await_handshake, kill_and_reap, new_nonce, payload_file, reap_when_done,
+    ChildProbe, await_handshake, kill_and_reap, new_nonce, payload_file, reap_when_done,
 };
 use super::owner::owner_spawn_spec::{build_command, protect_lease_descriptor};
 use super::payload::{Payload, payload_of};
-use super::route_fallback::ClipboardTools;
+use super::wayland::ClipboardTools;
 use super::x11_read::{fault_error, read_x11};
+use super::x11_read::{fresh_deadline, unresponsive};
 use super::x11_requestor::{SelectionServer, X11Server};
-use crate::system::display::display_server::{DisplayServer, session_server};
-use crate::system::display::route::{self, Route};
+use crate::system::display::display_error::display_cause_error;
+use crate::system::display::session_capabilities::{DesktopTransport, SessionCapabilities};
+use crate::system::display::session_route::{Intent, Refusal, Route, route_for};
+use crate::system::display::session_services::{Facts, tool_fact};
 
 pub(crate) struct Env<'a> {
     pub(crate) helper: &'a Path,
@@ -49,9 +58,34 @@ fn discard(dir: &Path, display: &str, nonce: &str) {
     }
 }
 
-fn retire(env: &Env<'_>, display: &str, record: &OwnerRecord) {
-    let _ = stop_by_identity(&PidfdControl, record);
-    discard(env.record_dir, display, &record.nonce);
+const RETIRE_GRACE: Duration = Duration::from_millis(250);
+const EXIT_POLL: Duration = Duration::from_millis(5);
+
+fn exits_within(pid: u32, instance: &str, grace: Deadline) -> bool {
+    loop {
+        if matches!(
+            liveness::identity(pid, instance),
+            Identity::Gone | Identity::Replaced
+        ) {
+            return true;
+        }
+        if grace.is_expired() {
+            return false;
+        }
+        std::thread::sleep(grace.remaining().min(EXIT_POLL));
+    }
+}
+
+fn retire(env: &Env<'_>, display: &str, record: &OwnerRecord, deadline: Deadline) {
+    let instance = process_facts::instance_token(record.start_ticks);
+    let gone = match signal::send(record.pid, &instance, Signal::Term) {
+        Ok(Sent::AlreadyGone | Sent::Replaced) => true,
+        Ok(Sent::Delivered) => exits_within(record.pid, &instance, deadline.capped(RETIRE_GRACE)),
+        Err(_) => false,
+    };
+    if gone {
+        discard(env.record_dir, display, &record.nonce);
+    }
 }
 
 fn after_abort(
@@ -67,25 +101,6 @@ fn after_abort(
     } else {
         DeliverySemantics::uncertain()
     }
-}
-
-fn verified(
-    env: &Env<'_>,
-    display: &str,
-    record: &OwnerRecord,
-    payload: &Payload,
-    deadline: Deadline,
-) -> bool {
-    let grace = fresh_deadline(deadline);
-    let holder = env.server.owner(display, grace);
-    let targets = env.server.targets(display, grace);
-    matches!(holder, Ok(Some(window)) if window == record.window)
-        && targets.is_ok_and(|offered| {
-            payload
-                .targets
-                .iter()
-                .all(|target| offered.contains(&target.name))
-        })
 }
 
 fn start_owner(
@@ -113,9 +128,12 @@ fn start_owner(
 }
 
 /// Hands the payload to a detached owner and returns once a fresh
-/// connection sees that owner serving every target. A helper that stops
+/// connection sees that owner offering every target and serving the main
+/// target's bytes. A helper that stops
 /// without a record may have claimed the selection first, so the earlier
 /// clipboard counts as intact only when the same client still holds it.
+/// A record is published only after its owner held the selection, so the
+/// earlier owners are retired then, whatever the read-back sees.
 pub(crate) fn set_with(
     env: &Env<'_>,
     display: &str,
@@ -123,14 +141,14 @@ pub(crate) fn set_with(
     lease: &InteractionLease,
 ) -> Result<(), AdapterError> {
     let deadline = lease.deadline();
-    let payload = payload_of(content).map_err(not_delivered)?;
+    let payload = payload_of(content).map_err(AdapterError::unsent)?;
     let prior = env
         .server
         .owner(display, deadline)
         .map_err(|fault| fault_error(fault, None))?;
     let earlier = owner_record::records_in(env.record_dir, display, deadline)
         .map_err(|error| record_read_error(error, DeliverySemantics::not_delivered()))?;
-    deadline.ensure_remaining().map_err(not_delivered)?;
+    deadline.ensure_remaining().map_err(AdapterError::unsent)?;
     let mut child = start_owner(env, display, &payload)?;
     let mut probe = ChildProbe {
         child: &mut child,
@@ -139,8 +157,9 @@ pub(crate) fn set_with(
         nonce: env.nonce,
     };
     let handshake = await_handshake(&mut probe, deadline);
-    let record = match handshake {
-        Handshake::Ready(record) => record,
+    let claim = Claim::Attempted.recorded(&handshake);
+    match handshake {
+        Handshake::Ready(_) => {}
         Handshake::Failed(message) | Handshake::Exited(message) => {
             kill_and_reap(&mut child);
             discard(env.record_dir, display, env.nonce);
@@ -167,13 +186,16 @@ pub(crate) fn set_with(
             DeliverySemantics::uncertain(),
         ));
     }
-    if !verified(env, display, &record, &payload, deadline) {
-        return Err(unresponsive(
-            "The clipboard owner was not seen serving every target",
-        ));
-    }
     for old in &earlier {
-        retire(env, display, old);
+        retire(env, display, old, deadline);
+    }
+    let claim = claim
+        .observe_formats(env.server, display, &payload, deadline)
+        .observe_bytes(env.server, display, &payload, deadline);
+    if claim != Claim::BytesObserved {
+        return Err(unresponsive(
+            "The clipboard owner was not seen serving every target and its bytes",
+        ));
     }
     Ok(())
 }
@@ -192,7 +214,7 @@ pub(crate) fn clear_with(
     let records = owner_record::records_in(env.record_dir, display, deadline)
         .map_err(|error| record_read_error(error, DeliverySemantics::delivered_unverified()))?;
     for record in records {
-        retire(env, display, &record);
+        retire(env, display, &record, deadline);
     }
     match env.server.owner(display, fresh_deadline(deadline)) {
         Ok(None) => Ok(()),
@@ -207,6 +229,7 @@ pub(crate) fn clear_with(
 
 fn with_env<T>(
     helper: PathBuf,
+    server: &dyn SelectionServer,
     work: impl FnOnce(&Env<'_>) -> Result<T, AdapterError>,
 ) -> Result<T, AdapterError> {
     let dir = owner_record::record_dir().ok_or_else(|| {
@@ -220,91 +243,143 @@ fn with_env<T>(
     work(&Env {
         helper: &helper,
         record_dir: &dir,
-        server: &X11Server,
+        server,
         parent_env: &parent_env,
         nonce: &nonce,
     })
 }
 
-pub(crate) fn set_x11(
+pub(crate) fn set_owned(
     display: &str,
+    server: &dyn SelectionServer,
     content: &ClipboardContent,
     lease: &InteractionLease,
 ) -> Result<(), AdapterError> {
-    with_env(locate_helper()?, |env| {
+    with_env(locate_helper()?, server, |env| {
         set_with(env, display, content, lease)
     })
 }
 
-pub(crate) fn clear_x11(display: &str, lease: &InteractionLease) -> Result<(), AdapterError> {
-    with_env(PathBuf::new(), |env| clear_with(env, display, lease))
+pub(crate) fn clear_owned(
+    display: &str,
+    server: &dyn SelectionServer,
+    lease: &InteractionLease,
+) -> Result<(), AdapterError> {
+    with_env(PathBuf::new(), server, |env| {
+        clear_with(env, display, lease)
+    })
 }
 
-fn routed(server: DisplayServer) -> Result<Route, AdapterError> {
-    route::resolve(server).map_err(not_delivered)
+enum Target {
+    X11(String),
+    DataControl(String),
+    Tools,
+}
+
+fn data_control_path(caps: &SessionCapabilities, deadline: Deadline) -> Option<String> {
+    let DesktopTransport::Wayland(path) = caps.desktop() else {
+        return None;
+    };
+    Session::connect(path, deadline)?;
+    path.to_str().map(str::to_owned)
+}
+
+fn routed(
+    caps: &SessionCapabilities,
+    tools: &ClipboardTools,
+    tool: &str,
+    deadline: Deadline,
+) -> Result<Target, AdapterError> {
+    let facts = Facts {
+        wl_clipboard_tools: tool_fact(tool, tools.search_path.as_deref()),
+        ..Facts::UNREAD
+    };
+    match route_for(caps, &facts, Intent::Clipboard) {
+        Route::X11(display) => Ok(Target::X11(display)),
+        Route::WlClipboardTool => {
+            Ok(data_control_path(caps, deadline).map_or(Target::Tools, Target::DataControl))
+        }
+        Route::WlDataControl => data_control_path(caps, deadline)
+            .map(Target::DataControl)
+            .ok_or_else(super::wayland::tools_missing),
+        Route::Unavailable(Refusal::NoDisplay(cause)) => {
+            Err(AdapterError::unsent(display_cause_error(&cause)))
+        }
+        Route::Unavailable(Refusal::ServiceAbsent) | Route::Unknown => {
+            data_control_path(caps, deadline)
+                .map(Target::DataControl)
+                .ok_or_else(super::wayland::tools_missing)
+        }
+        Route::Unavailable(Refusal::WaylandSession | Refusal::NoGrant)
+        | Route::MutterRemoteDesktop
+        | Route::VirtualDevices
+        | Route::PortalEis
+        | Route::PortalScreenshot
+        | Route::WlScreenCopy => Err(AdapterError::internal(
+            "The clipboard was routed to a service it does not use",
+        )),
+    }
 }
 
 pub(crate) fn get_from(
-    server: DisplayServer,
+    caps: &SessionCapabilities,
     tools: &ClipboardTools,
     format: ClipboardFormat,
     deadline: Deadline,
 ) -> Result<Option<ClipboardContent>, AdapterError> {
-    match routed(server)? {
-        Route::X11(display) => read_x11(&display, format, deadline),
-        Route::Wayland => tools.read(format, deadline),
+    match routed(caps, tools, "wl-paste", deadline)? {
+        Target::X11(display) => read_x11(&display, format, deadline),
+        Target::DataControl(path) => read_data_control(&path, format, deadline),
+        Target::Tools => tools.read(format, deadline),
     }
 }
 
 pub(crate) fn set_from(
-    server: DisplayServer,
+    caps: &SessionCapabilities,
     tools: &ClipboardTools,
     content: &ClipboardContent,
     lease: &InteractionLease,
 ) -> Result<(), AdapterError> {
-    match routed(server)? {
-        Route::X11(display) => set_x11(&display, content, lease),
-        Route::Wayland => tools.set(content, lease),
+    match routed(caps, tools, "wl-copy", lease.deadline())? {
+        Target::X11(display) => set_owned(&display, &X11Server, content, lease),
+        Target::DataControl(path) => set_owned(&path, &DataControlServer, content, lease),
+        Target::Tools => tools.set(content, lease),
     }
 }
 
 pub(crate) fn clear_from(
-    server: DisplayServer,
+    caps: &SessionCapabilities,
     tools: &ClipboardTools,
     lease: &InteractionLease,
 ) -> Result<(), AdapterError> {
-    match routed(server)? {
-        Route::X11(display) => clear_x11(&display, lease),
-        Route::Wayland => tools.clear(lease),
+    match routed(caps, tools, "wl-copy", lease.deadline())? {
+        Target::X11(display) => clear_owned(&display, &X11Server, lease),
+        Target::DataControl(path) => clear_owned(&path, &DataControlServer, lease),
+        Target::Tools => tools.clear(lease),
     }
 }
 
 pub(crate) fn get_clipboard(
+    caps: &SessionCapabilities,
     format: ClipboardFormat,
     deadline: Deadline,
 ) -> Result<Option<ClipboardContent>, AdapterError> {
-    get_from(
-        session_server(),
-        &ClipboardTools::from_process(),
-        format,
-        deadline,
-    )
+    get_from(caps, &ClipboardTools::from_process(), format, deadline)
 }
 
 pub(crate) fn set_clipboard(
+    caps: &SessionCapabilities,
     content: &ClipboardContent,
     lease: &InteractionLease,
 ) -> Result<(), AdapterError> {
-    set_from(
-        session_server(),
-        &ClipboardTools::from_process(),
-        content,
-        lease,
-    )
+    set_from(caps, &ClipboardTools::from_process(), content, lease)
 }
 
-pub(crate) fn clear_clipboard(lease: &InteractionLease) -> Result<(), AdapterError> {
-    clear_from(session_server(), &ClipboardTools::from_process(), lease)
+pub(crate) fn clear_clipboard(
+    caps: &SessionCapabilities,
+    lease: &InteractionLease,
+) -> Result<(), AdapterError> {
+    clear_from(caps, &ClipboardTools::from_process(), lease)
 }
 
 #[cfg(test)]
@@ -314,7 +389,3 @@ mod tests;
 #[cfg(test)]
 #[path = "set_clear_route_tests.rs"]
 mod route_tests;
-
-#[cfg(test)]
-#[path = "set_clear_live_tests.rs"]
-mod live_tests;

@@ -1,97 +1,97 @@
-use agent_desktop_core::{AdapterError, Deadline, ErrorCode, WindowInfo};
+use std::sync::Arc;
 
-use crate::system::SharedBus;
+use agent_desktop_core::{AdapterError, Deadline, ErrorCode, ProcessIdentity, WindowInfo};
+
+use crate::system::bus::window_id;
+use crate::system::display::session_capabilities::SessionCapabilities;
+use crate::system::process::liveness::{Liveness, liveness};
 use crate::system::registry::listed_window::ListedWindow;
-use crate::system::registry::read_registry;
-use crate::system::window::listed_twins::listed_client;
-use crate::system::window::window_ops::windows_of;
-use crate::system::x11::map::{ClientMatch, match_client};
-use crate::system::x11::stacking::stacking_source::StackingSource;
-use crate::system::x11::{DisplayReader, FrameFacts, X11State};
+use crate::system::window::native_correlation::NativeCorrelation;
+use crate::system::window::surface_read::read_surface;
+use crate::system::window::surface_state::{Owner, SurfaceState};
+use crate::system::x11::X11Read;
+use crate::system::{SharedBus, shell};
+use crate::tree::AtspiElement;
 
-/// What mapping a listed window to the X11 clients of its session found.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum XidOutcome {
-    One(u32),
-    Several(Vec<u32>),
-    NoClient,
-    NoManager,
-    Unavailable,
-}
-
-/// The outcome for one window's frame facts against what the display server
-/// and its window manager reported.
-pub(crate) fn outcome_of(state: X11State, frame: &FrameFacts) -> XidOutcome {
-    match state {
-        X11State::Unavailable => XidOutcome::Unavailable,
-        X11State::NoWindowManager => XidOutcome::NoManager,
-        X11State::Ready { clients, .. } => match match_client(frame, &clients) {
-            ClientMatch::One(id) => XidOutcome::One(id),
-            ClientMatch::Several(ids) => XidOutcome::Several(ids),
-            ClientMatch::NoClient => XidOutcome::NoClient,
-        },
-    }
-}
-
-fn settled(state: &X11State, listed: &[ListedWindow], window: &WindowInfo) -> XidOutcome {
-    let Some(index) = listed
-        .iter()
-        .position(|candidate| candidate.info.id == window.id)
-    else {
-        return XidOutcome::Unavailable;
-    };
-    let outcome = outcome_of(state.clone(), &listed[index].frame);
-    if !matches!(outcome, XidOutcome::Several(_)) {
-        return outcome;
-    }
-    match listed_client(listed, index, state) {
-        ClientMatch::One(id) => XidOutcome::One(id),
-        ClientMatch::Several(_) | ClientMatch::NoClient => outcome,
-    }
-}
-
-/// The X11 window id of a listed window, from its frame facts and the
-/// managed clients. Nothing is guessed: only one match is an id.
-pub(crate) fn window_xid(bus: &SharedBus, window: &WindowInfo, deadline: Deadline) -> XidOutcome {
-    let Ok(registry) = read_registry(bus, deadline) else {
-        return XidOutcome::Unavailable;
-    };
-    let Ok(listed) = windows_of(
-        bus,
-        &registry,
-        |app| app.root.pid() == u32::from(window.pid),
-        deadline,
-    ) else {
-        return XidOutcome::Unavailable;
-    };
-    settled(&DisplayReader.clients_within(deadline), &listed, window)
+fn not_found(detail: &str) -> AdapterError {
+    AdapterError::new(ErrorCode::WindowNotFound, detail)
+        .with_suggestion("Run 'list-windows' to see the windows that exist now")
 }
 
 fn refusal(code: ErrorCode, message: &str, suggestion: &str) -> AdapterError {
     AdapterError::new(code, message).with_suggestion(suggestion)
 }
 
+/// The window as the listing reports it now and what the displays say about
+/// it, or the error of a window that is no longer the one that was named.
+pub(crate) fn settle(
+    found: Option<(ListedWindow, SurfaceState)>,
+) -> Result<(WindowInfo, SurfaceState), AdapterError> {
+    let Some((window, state)) = found else {
+        return Err(not_found("The window is no longer open"));
+    };
+    match state.owner {
+        Owner::Same(_) => Ok((window.info, state)),
+        Owner::Replaced => Err(not_found(
+            "The window id now belongs to a different process",
+        )),
+        Owner::Gone | Owner::Unknown => Err(not_found("The window is no longer open")),
+    }
+}
+
+/// Reads the window and its state once: the strict resolution and the X11
+/// client of a capture come from the same reading.
+pub(crate) fn read_window(
+    bus: &SharedBus,
+    caps: &Arc<SessionCapabilities>,
+    window: &WindowInfo,
+    deadline: Deadline,
+) -> Result<(WindowInfo, SurfaceState), AdapterError> {
+    let (bus_name, path) = window_id::decode(&window.id)?;
+    if shell::is_shell_window(window) {
+        shell::hit::verify(bus, &window.id, deadline)?;
+        return Ok((window.clone(), SurfaceState::unread(X11Read::Unavailable)));
+    }
+    let Some(instance) = window
+        .process_instance
+        .as_deref()
+        .filter(|instance| !instance.is_empty())
+    else {
+        return Err(AdapterError::new(
+            ErrorCode::StaleRef,
+            "The stored window has no process-instance token to verify",
+        ));
+    };
+    let pid = window.pid.get();
+    if liveness(pid, instance) == Liveness::Stopped {
+        return Err(AdapterError::app_unresponsive(&window.app));
+    }
+    let frame = AtspiElement::new(bus_name, path, pid);
+    let stored = ProcessIdentity::new(window.pid, instance);
+    settle(read_surface(bus, caps, &frame, Some(&stored), deadline)?)
+}
+
 /// The id a capture may use, or the named error for every other outcome.
-pub(crate) fn xid_or_error(outcome: XidOutcome) -> Result<u32, AdapterError> {
-    match outcome {
-        XidOutcome::One(id) => Ok(id),
-        XidOutcome::Several(ids) => Err(refusal(
+pub(crate) fn xid_or_error(correlation: X11Read<NativeCorrelation>) -> Result<u32, AdapterError> {
+    match correlation {
+        X11Read::Ready(NativeCorrelation::UniqueBijection(id)) => Ok(id),
+        X11Read::Ready(NativeCorrelation::Ambiguous(ids)) => Err(refusal(
             ErrorCode::AmbiguousTarget,
             "More than one X11 window matches this window",
             "Close the duplicate windows or give them distinct titles, then retry",
         )
         .with_details(serde_json::json!({ "candidates": ids.len() }))),
-        XidOutcome::NoClient => Err(refusal(
+        X11Read::Ready(NativeCorrelation::Incomplete) => Err(refusal(
             ErrorCode::ActionFailed,
             "No X11 window of the window manager matches this window",
             "Run 'list-windows' to refresh the window, then retry",
         )),
-        XidOutcome::NoManager => Err(refusal(
+        X11Read::NoManager => Err(refusal(
             ErrorCode::PlatformNotSupported,
             "A window cannot be captured without a running window manager",
             "Start a window manager in this X11 session, or capture the screen instead",
         )),
-        XidOutcome::Unavailable => Err(refusal(
+        X11Read::Unavailable | X11Read::NotX11 => Err(refusal(
             ErrorCode::PlatformNotSupported,
             "The X11 display could not be read to find the window",
             "Run inside an X11 session whose display answers",

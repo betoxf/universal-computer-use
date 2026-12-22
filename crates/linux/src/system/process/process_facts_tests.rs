@@ -3,16 +3,16 @@ use super::{Lookup, lookup_for_error, process_instance, read};
 #[test]
 fn different_start_times_give_different_tokens() {
     assert_ne!(
-        process_instance("0123456789abcdef", 10),
-        process_instance("0123456789abcdef", 11)
+        process_instance("0123456789abcdef0123456789abcdef", 10),
+        process_instance("0123456789abcdef0123456789abcdef", 11)
     );
 }
 
 #[test]
 fn a_different_boot_gives_a_different_token_for_the_same_start_time() {
     assert_ne!(
-        process_instance("aaaaaaaa-1111", 10),
-        process_instance("bbbbbbbb-1111", 10)
+        process_instance("aaaaaaaa-1111-4111-8111-111111111111", 10),
+        process_instance("bbbbbbbb-1111-4111-8111-111111111111", 10)
     );
 }
 

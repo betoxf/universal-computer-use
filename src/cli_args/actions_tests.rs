@@ -188,3 +188,69 @@ fn type_args_with_an_interval_budget_the_spread_plus_each_keystroke() {
 
     assert!(TypeArgs::try_parse_from(["type", "@e1", "abc", "--interval-ms", "0"]).is_err());
 }
+
+#[test]
+fn mouse_click_args_window_form_parses() {
+    let args = MouseClickArgs::try_parse_from([
+        "mouse-click",
+        "--window-id",
+        "w-4",
+        "--window-xy",
+        "12,30",
+    ])
+    .unwrap();
+    assert_eq!(args.window_id.as_deref(), Some("w-4"));
+    assert_eq!(args.window_xy.as_deref(), Some("12,30"));
+    assert!(args.xy.is_none());
+}
+
+#[test]
+fn mouse_click_args_window_form_conflicts_with_absolute_xy() {
+    assert!(
+        MouseClickArgs::try_parse_from([
+            "mouse-click",
+            "--xy",
+            "10,20",
+            "--window-id",
+            "w-4",
+            "--window-xy",
+            "1,2",
+        ])
+        .is_err()
+    );
+}
+
+#[test]
+fn mouse_click_args_window_flags_require_each_other_and_a_point() {
+    assert!(MouseClickArgs::try_parse_from(["mouse-click", "--window-id", "w-4"]).is_err());
+    assert!(MouseClickArgs::try_parse_from(["mouse-click", "--window-xy", "1,2"]).is_err());
+    assert!(MouseClickArgs::try_parse_from(["mouse-click"]).is_err());
+}
+
+#[test]
+fn mouse_click_args_app_form_takes_an_absolute_point_and_may_name_a_window() {
+    let args = MouseClickArgs::try_parse_from([
+        "mouse-click",
+        "--app",
+        "Notes",
+        "--xy",
+        "10,20",
+        "--window-id",
+        "w-4",
+    ])
+    .unwrap();
+    assert_eq!(args.app.as_deref(), Some("Notes"));
+    assert_eq!(args.window_id.as_deref(), Some("w-4"));
+    assert!(MouseClickArgs::try_parse_from(["mouse-click", "--app", "Notes"]).is_err());
+}
+
+#[test]
+fn mouse_click_args_batch_json_window_form_deserializes() {
+    let args: MouseClickArgs = serde_json::from_value(
+        serde_json::json!({ "window_id": "w-4", "window_xy": "12,30", "count": 2 }),
+    )
+    .unwrap();
+    assert_eq!(args.window_id.as_deref(), Some("w-4"));
+    assert_eq!(args.window_xy.as_deref(), Some("12,30"));
+    assert_eq!(args.count, 2);
+}

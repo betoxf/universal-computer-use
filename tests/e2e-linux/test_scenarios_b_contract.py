@@ -27,6 +27,10 @@ class VerdictTests(unittest.TestCase):
             toolkit_qt.click_delta(before, ["started", "menu-open"])
 
     def test_menu_log_uses_the_last_transition(self):
+        self.assertTrue(toolkit_qt.survivor_got_one_click(["started"], ["started", "hidden-b", "click-a"]))
+        self.assertFalse(toolkit_qt.survivor_got_one_click(["started"], ["started", "click-b"]))
+        self.assertFalse(toolkit_qt.survivor_got_one_click(["started"], ["started", "click-a", "click-a"]))
+        self.assertFalse(toolkit_qt.survivor_got_one_click(["started"], ["started", "click-a", "click-b"]))
         self.assertFalse(toolkit_qt.menu_state(["started"]))
         self.assertTrue(toolkit_qt.menu_state(["menu-open", "menu-activation"]))
         self.assertFalse(toolkit_qt.menu_state(["menu-open", "menu-closed", "click"]))

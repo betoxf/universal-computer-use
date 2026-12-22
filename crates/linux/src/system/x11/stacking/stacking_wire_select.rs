@@ -1,6 +1,6 @@
-use crate::system::x11::stacking::overlays::Overlays;
-use crate::system::x11::stacking::root_stack_evidence::RootStackEvidence;
-use crate::system::x11::stacking::stack_selection::StackSelection;
+use crate::system::x11::stacking::types::Overlays;
+use crate::system::x11::stacking::types::RootStackEvidence;
+use crate::system::x11::stacking::types::StackSelection;
 use x11rb::protocol::xproto::{ConnectionExt, MapState, Window};
 use x11rb::rust_connection::RustConnection;
 
@@ -15,13 +15,17 @@ fn unique_position(windows: &[Window], target: Window) -> Option<usize> {
     positions.next().is_none().then_some(position)
 }
 
-pub(super) fn frame_of(connection: &RustConnection, root: Window, client: Window) -> Got<Window> {
-    let parent = super::answer(connection.query_tree(client).ok())?.parent;
-    Ok(if parent == root || parent == 0 {
+fn frame_from(parent: Window, root: Window, client: Window) -> Window {
+    if parent == root || parent == 0 {
         client
     } else {
         parent
-    })
+    }
+}
+
+pub(super) fn frame_of(connection: &RustConnection, root: Window, client: Window) -> Got<Window> {
+    let parent = super::answer(connection.query_tree(client).ok())?.parent;
+    Ok(frame_from(parent, root, client))
 }
 
 /// Selects a viewable override-redirect target from root sibling evidence,
@@ -83,14 +87,7 @@ pub(super) fn read_override_selection(
         .into_iter()
         .map(|(client, read)| {
             let parent = super::answer(read)?.parent;
-            Ok((
-                client,
-                if parent == root || parent == 0 {
-                    client
-                } else {
-                    parent
-                },
-            ))
+            Ok((client, frame_from(parent, root, client)))
         })
         .collect::<Got<Vec<_>>>()?;
     let overlays = super::overlays_from_siblings(connection, &siblings, target)?;

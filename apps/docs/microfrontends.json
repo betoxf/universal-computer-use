@@ -7,7 +7,7 @@
     },
     "agent-desktop": {
       "development": { "local": 3001 },
-      "routing": [{ "paths": ["/desktop/:path*", "/docs/desktop/:path*"] }]
+      "routing": [{ "paths": ["/desktop/:path*", "/desktop.md", "/desktop.mdx", "/docs/desktop/:path*"] }]
     }
   }
 }

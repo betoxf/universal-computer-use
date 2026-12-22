@@ -1,6 +1,6 @@
 use super::top_level::is_dialog_role;
 use crate::tree::vocabulary::role_numbers::is_web_document;
-use crate::tree::vocabulary::state_bits::{SHOWING, StateBits};
+use crate::tree::vocabulary::states::SHOWING;
 use crate::tree::{AtspiElement, ObservedRead, WalkedNode};
 
 pub(crate) type Node = WalkedNode<ObservedRead>;
@@ -16,20 +16,17 @@ fn role(node: &Node) -> Option<u32> {
     node.payload.node.traits.role.present().copied()
 }
 
-fn has_state(node: &Node, bit: u32) -> bool {
-    node.payload
-        .node
-        .traits
-        .states
-        .present()
-        .is_some_and(|words| StateBits::new(words).has(bit))
-}
-
 /// A showing node with a dialog role. libadwaita draws its save prompt as an
 /// alert inside the window and sets no `MODAL` on it, so the state decides
 /// nothing here.
 fn is_prompt(node: &Node) -> bool {
-    has_state(node, SHOWING) && is_dialog_role(node.payload.node.traits.role.present())
+    node.payload
+        .node
+        .traits
+        .states
+        .state_bits()
+        .is_some_and(|bits| bits.has(SHOWING))
+        && is_dialog_role(node.payload.node.traits.role.present())
 }
 
 fn collect<'a>(
@@ -79,12 +76,22 @@ pub(crate) fn find_surface(
 }
 
 /// Whether the walk left any subtree unread, so a dialog may sit where it did
-/// not reach.
+/// not reach. A table that presents the cells in view of its grid is not cut
+/// short: it holds only cells, and a dialog is never one of them.
 pub(crate) fn is_cut_short(node: &Node) -> bool {
+    let grid_view = node
+        .payload
+        .node
+        .properties
+        .grid
+        .slots
+        .as_ref()
+        .is_some_and(|slots| slots.grid_view);
     node.truncated
-        || node
-            .child_count
-            .is_some_and(|count| count as usize > node.children.len())
+        || (!grid_view
+            && node
+                .child_count
+                .is_some_and(|count| count as usize > node.children.len()))
         || node.children.iter().any(is_cut_short)
 }
 

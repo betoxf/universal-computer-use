@@ -14,19 +14,19 @@
 //! already being read while the last one is still finishing on screen.
 
 #[cfg(target_os = "windows")]
-use super::presentation::{Presentation, RestState};
+use super::presentation::Presentation;
 #[cfg(target_os = "windows")]
 use crate::system::cursor_overlay::{
-    animation, caret_mark::CaretMark, fade, label, monitors, render, reveal::Reveal, schedule,
+    animation, caret_mark::CaretMark, fade, geometry, monitors, render, reveal::Reveal, schedule,
     session_state, text, topology::DisplayTopology, window::OverlayWindow,
 };
 #[cfg(target_os = "windows")]
 use agent_desktop_core::{
-    CURSOR_HIGHLIGHT_HOLD_MS, CURSOR_IDLE_REST_MS, CURSOR_REST_FADE_MS, CursorMotion,
-    CursorOverlayControl, CursorPhase, LABEL_FONT_POINTS, Point, Rect,
+    CURSOR_IDLE_REST_MS, CURSOR_REST_FADE_MS, CursorMotion, CursorOverlayControl, CursorPhase,
+    LABEL_FONT_POINTS, Point, Rect, RestState,
 };
 #[cfg(target_os = "windows")]
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Thirteen hops, matching the reference, which is enough that the fade
 /// reads as continuous without costing a frame per pixel row.
@@ -54,17 +54,15 @@ impl SurfaceHost {
             caret: CaretMark::create()?,
             session_id,
             presentation: Presentation::resting_at(pose),
-            rest: RestState {
-                resting: false,
-                quiet_since: Instant::now(),
-            },
+            rest: RestState::new(),
             watch: session_state::EndWatch::default(),
             topology,
         })
     }
 
     pub(crate) fn idle_tick(&self) -> Duration {
-        Duration::from_millis(CURSOR_IDLE_REST_MS / 4)
+        self.rest
+            .wait(Duration::from_millis(CURSOR_IDLE_REST_MS / 4))
     }
 
     /// Everything that must be true before the control's sender is
@@ -72,11 +70,10 @@ impl SurfaceHost {
     /// dispatches the moment its acknowledgement arrives, so the cursor
     /// has to already be where the click will land.
     pub(crate) fn apply(&mut self, control: &CursorOverlayControl) {
-        if self.rest.resting && control.is_caret_follow() {
+        if self.rest.is_off_screen() && control.is_caret_follow() {
             return;
         }
-        self.rest.resting = false;
-        self.rest.quiet_since = Instant::now();
+        self.rest.observe(control);
         if let Some(style) = control.style() {
             self.presentation.style = style.clone();
         }
@@ -121,6 +118,9 @@ impl SurfaceHost {
     /// Honouring it keeps a flourish from spending its hold on an action
     /// that has already been superseded, and keeps the sender of that
     /// newer control from spending its arrival budget on a busy pipe.
+    ///
+    /// A `Hide` or a `Disable` settles nothing and starts no quiet period:
+    /// its overlay is off screen, and timing it would only bring it back.
     pub(crate) fn settle(&mut self, control: &CursorOverlayControl, interrupt: &dyn Fn() -> bool) {
         match control {
             CursorOverlayControl::Enable { .. } | CursorOverlayControl::Show { .. } => {
@@ -141,8 +141,9 @@ impl SurfaceHost {
                     CursorPhase::Caret | CursorPhase::CaretFollow => {}
                 }
             }
-            CursorOverlayControl::Hide { .. } | CursorOverlayControl::Disable { .. } => {}
+            CursorOverlayControl::Hide { .. } | CursorOverlayControl::Disable { .. } => return,
         }
+        self.rest.restart();
     }
 
     /// Travels to where a drag begins and stays there.
@@ -202,13 +203,14 @@ impl SurfaceHost {
         let motion = CursorMotion::new(destination.clone(), destination)
             .with_impact(click)
             .with_ripple(self.presentation.style.ripple());
+        let hold = schedule::effect_hold_ms(target.is_some(), self.presentation.style.highlight());
         let frames = animation::Frames::at(self.topology.refresh_hz());
         loop {
             let elapsed = frames.elapsed_ms();
             let pose = motion.pose(elapsed);
-            let opacity = schedule::highlight_progress(elapsed, CURSOR_HIGHLIGHT_HOLD_MS);
+            let opacity = schedule::highlight_progress(elapsed, hold);
             self.draw(pose.ripple, target.as_ref(), opacity);
-            if elapsed >= motion.total_ms().max(CURSOR_HIGHLIGHT_HOLD_MS) {
+            if elapsed >= motion.total_ms().max(hold) {
                 self.draw(0.0, None, 0.0);
                 return;
             }
@@ -273,7 +275,7 @@ impl SurfaceHost {
                 &text_rect,
                 label,
                 [1.0, 1.0, 1.0],
-                LABEL_FONT_POINTS * self.presentation.style.size(),
+                LABEL_FONT_POINTS * geometry::LABEL_SCALE,
             );
         }
         if let Some(card) = composed.card_rect {
@@ -311,10 +313,7 @@ impl SurfaceHost {
     pub(crate) fn rest(&mut self) {
         self.window.pump();
         self.topology.reprobe();
-        if self.rest.resting {
-            return;
-        }
-        if self.rest.quiet_since.elapsed() < Duration::from_millis(CURSOR_IDLE_REST_MS) {
+        if !self.rest.is_due() {
             return;
         }
         self.fade_away();
@@ -324,9 +323,9 @@ impl SurfaceHost {
     ///
     /// Blocking for the length of the fade matches the reference, and the
     /// span is short enough that a control arriving inside it waits out
-    /// the remainder rather than being lost - the next `apply` clears the
-    /// resting flag and draws at full strength, so nothing has to unwind
-    /// a half-finished fade.
+    /// the remainder rather than being lost - the next `apply` marks the
+    /// overlay visible again and draws at full strength, so nothing has to
+    /// unwind a half-finished fade.
     fn fade_away(&mut self) {
         let steps = REST_FADE_STEPS;
         let interval = Duration::from_millis(CURSOR_REST_FADE_MS / u64::from(steps));
@@ -335,7 +334,7 @@ impl SurfaceHost {
             std::thread::sleep(interval);
         }
         self.clear();
-        self.rest.resting = true;
+        self.rest.rest();
     }
 
     /// Adopts the label the control carries, and only from a control that
@@ -358,7 +357,8 @@ impl SurfaceHost {
         ) {
             return;
         }
-        let next = self.presentation.label_from(control).and_then(label::clamp);
+        let sent = self.presentation.label_from(control);
+        let next = sent.and_then(agent_desktop_core::clamp_cursor_label);
         if next != self.presentation.label {
             self.presentation.reveal = Reveal::for_label(next.as_deref());
         }

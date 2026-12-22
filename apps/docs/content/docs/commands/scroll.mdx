@@ -26,11 +26,11 @@ agent-desktop scroll <REF> [--direction up|down|left|right] [--amount N] [--time
   </tbody>
 </table>
 
-macOS and Windows scroll through native accessibility paths headless. On Linux, `scroll` is a physical wheel event, so headless it refuses before sending anything:
+macOS and Windows scroll through a native accessibility path headless. On Linux `scroll` is a physical wheel event, so headless it refuses before sending anything:
 
 ```json
 {
-  "version": "2.6",
+  "version": "2.7",
   "ok": false,
   "command": "scroll",
   "error": {
@@ -46,7 +46,7 @@ macOS and Windows scroll through native accessibility paths headless. On Linux, 
 }
 ```
 
-A delivered scroll is usually `delivered_unverified`. Take a fresh snapshot before you act on elements that were offscreen, because scrolling changes positions and a repeated scroll moves the view again. For a canvas or custom surface with no scroll action, use [`mouse-wheel`](/desktop/commands/mouse#mouse-wheel).
+A delivered scroll is usually `delivered_unverified`. On macOS, a headless scroll that moves the scroll bar by setting its value is `delivered_verified` only when the scrolled content moved too. If the bar takes the new value but the content stays put, for example because the content already fits the view, `scroll` fails with `ACTION_FAILED`, `details.kind: "scroll_content_unmoved"` and `delivered_unverified`. Take a fresh snapshot before you act on elements that were offscreen, because scrolling changes positions and a repeated scroll moves the view again. For a canvas or custom surface with no scroll action, use [`mouse-wheel`](/desktop/commands/mouse#mouse-wheel).
 
 Platform limits: Linux needs `--headed` and X11. See [macOS](/desktop/platforms/macos), [Windows](/desktop/platforms/windows), and [Linux](/desktop/platforms/linux).
 
@@ -58,4 +58,4 @@ Brings an element into the visible area. Success means a re-read found the eleme
 agent-desktop scroll-to <REF> [--timeout-ms MS]
 ```
 
-Most ref actions already scroll their target into view first, so you need `scroll-to` mainly to reveal an element before you read it or act on a neighbor. An element without a ref cannot be targeted: scroll its container with `scroll`. When the element's bounds cannot be read, the visibility check never passes and the command ends with `TIMEOUT` (`details.kind: "actionability_timeout"`, a `stable` check reading `live bounds unavailable`). On Windows, an element with no scrollable ancestor fails with `ACTION_FAILED` and `details.kind: "scroll_into_view_unsupported"`.
+Most ref actions already scroll their target into view first, so you need `scroll-to` mainly to reveal an element before you read it or act on a neighbor. An element without a ref cannot be targeted: scroll its container with `scroll`. When the element's bounds cannot be read, the visibility check never passes and the command ends with `TIMEOUT` (`details.kind: "actionability_timeout"`, a `stable` check reading `live bounds unavailable`). On Windows, an element with no scrollable ancestor fails with `ACTION_FAILED` and `details.kind: "scroll_into_view_unsupported"`. On Linux, GTK3 gives no position for a widget scrolled out of view; with no placed sibling to aim by, `scroll-to` fails with `ACTION_FAILED` and `details.cause: "target_position_unknown"` and scrolls nothing. Move the scroll bar with `set-value`, then take a fresh snapshot.

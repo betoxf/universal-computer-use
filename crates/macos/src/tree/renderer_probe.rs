@@ -1,4 +1,5 @@
-use agent_desktop_core::{AdapterError, DeliverySemantics, ErrorCode};
+use super::renderer_evidence::RendererEvidence;
+use agent_desktop_core::{AdapterError, Deadline, DeliverySemantics, ErrorCode};
 
 pub(crate) const MANUAL: &str = "AXManualAccessibility";
 pub(crate) const ENHANCED: &str = "AXEnhancedUserInterface";
@@ -6,9 +7,8 @@ pub(crate) const ENHANCED: &str = "AXEnhancedUserInterface";
 pub(crate) fn activation_required(
     pid: i32,
     process_instance: &str,
-    web_surface: bool,
-    absence_proven: bool,
-    deadline: std::time::Instant,
+    evidence: super::renderer_evidence::RendererEvidence,
+    deadline: Deadline,
 ) -> Result<bool, AdapterError> {
     if !crate::system::process::process_identity::matches_instance(pid, process_instance)? {
         return Err(AdapterError::new(
@@ -20,19 +20,22 @@ pub(crate) fn activation_required(
     }
     let application = super::element_for_pid(pid);
     activation_needed(
-        web_surface,
-        absence_proven,
+        evidence,
         |attribute| attribute_supported(&application, attribute, deadline),
         |attribute| super::surface_read::boolean(&application, attribute, deadline),
     )
 }
 
 fn activation_needed(
-    web_surface: bool,
-    absence_proven: bool,
+    evidence: RendererEvidence,
     supported: impl FnMut(&str) -> Result<bool, AdapterError>,
     mut enabled: impl FnMut(&str) -> Result<Option<bool>, AdapterError>,
 ) -> Result<bool, AdapterError> {
+    let RendererEvidence {
+        web_surface,
+        absence_proven,
+        native_content,
+    } = evidence;
     let Some(attribute) = choose_attribute(supported)? else {
         return Ok(false);
     };
@@ -41,14 +44,14 @@ fn activation_needed(
     }
     let enabled = enabled(attribute)?;
     if !web_surface {
-        return Ok(enabled == Some(false));
+        return Ok(enabled == Some(false) && absence_proven && !native_content);
     }
     Ok(enabled.map_or(attribute == ENHANCED, |enabled| !enabled))
 }
 
 pub(crate) fn activation_attribute(
     application: &super::AXElement,
-    deadline: std::time::Instant,
+    deadline: Deadline,
 ) -> Result<Option<&'static str>, AdapterError> {
     choose_attribute(|attribute| attribute_supported(application, attribute, deadline))
 }
@@ -67,9 +70,9 @@ fn choose_attribute(
 fn attribute_supported(
     application: &super::AXElement,
     attribute: &str,
-    deadline: std::time::Instant,
+    deadline: Deadline,
 ) -> Result<bool, AdapterError> {
-    super::locator_deadline::prepare(application, deadline)?;
+    super::properties::ax_ipc::prepare(application, deadline)?;
     let read = super::properties::capabilities::is_attr_settable_with_status(
         application,
         attribute,
@@ -122,18 +125,54 @@ fn is_unsupported(error: i32) -> bool {
 mod tests {
     use super::*;
 
+    fn ev(web_surface: bool, absence_proven: bool) -> RendererEvidence {
+        RendererEvidence {
+            web_surface,
+            absence_proven,
+            native_content: false,
+        }
+    }
+
+    #[test]
+    fn a_complete_native_tree_with_content_never_activates() {
+        let evidence = RendererEvidence {
+            web_surface: false,
+            absence_proven: true,
+            native_content: true,
+        };
+        assert!(
+            !activation_needed(
+                evidence,
+                |attribute| Ok(attribute == ENHANCED),
+                |_| Ok(Some(false)),
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn a_complete_tree_without_content_still_activates_a_disabled_renderer() {
+        assert!(
+            activation_needed(
+                ev(false, true),
+                |attribute| Ok(attribute == ENHANCED),
+                |_| Ok(Some(false)),
+            )
+            .unwrap()
+        );
+    }
+
     #[test]
     fn shallow_observation_requires_explicit_mode_evidence_not_renderer_absence() {
         for (mode, enabled, expected) in [
             (MANUAL, Some(false), false),
-            (ENHANCED, Some(false), true),
+            (ENHANCED, Some(false), false),
             (ENHANCED, Some(true), false),
             (ENHANCED, None, false),
         ] {
             assert_eq!(
                 activation_needed(
-                    false,
-                    false,
+                    ev(false, false),
                     |attribute| Ok(attribute == mode),
                     |_| {
                         assert_ne!(mode, MANUAL);
@@ -150,8 +189,7 @@ mod tests {
     fn readable_web_tree_still_requires_enhanced_mode_when_disabled() {
         for (enabled, expected) in [(Some(false), true), (Some(true), false), (None, true)] {
             let required = activation_needed(
-                true,
-                true,
+                ev(true, true),
                 |attribute| Ok(attribute == ENHANCED),
                 |attribute| {
                     assert_eq!(attribute, ENHANCED);
@@ -168,8 +206,7 @@ mod tests {
         for (enabled, expected) in [(Some(false), true), (Some(true), false), (None, false)] {
             assert_eq!(
                 activation_needed(
-                    false,
-                    true,
+                    ev(false, true),
                     |attribute| Ok(attribute == ENHANCED),
                     |_| Ok(enabled),
                 )
@@ -183,8 +220,7 @@ mod tests {
     fn legacy_renderer_without_a_web_surface_keeps_activation_retry() {
         assert!(
             activation_needed(
-                false,
-                true,
+                ev(false, true),
                 |attribute| Ok(attribute == MANUAL),
                 |_| panic!("a missing renderer must continue waiting for its tree"),
             )
@@ -196,8 +232,7 @@ mod tests {
     fn readable_legacy_renderer_does_not_require_a_readable_manual_flag() {
         assert!(
             !activation_needed(
-                true,
-                true,
+                ev(true, true),
                 |attribute| Ok(attribute == MANUAL),
                 |_| Ok(None),
             )
@@ -210,8 +245,7 @@ mod tests {
         for absence_proven in [false, true] {
             assert!(
                 !activation_needed(
-                    true,
-                    absence_proven,
+                    ev(true, absence_proven),
                     |attribute| Ok(attribute == MANUAL),
                     |_| Ok(Some(false)),
                 )
@@ -224,8 +258,7 @@ mod tests {
     fn unsupported_renderer_does_not_read_an_activation_value() {
         assert!(
             !activation_needed(
-                true,
-                true,
+                ev(true, true),
                 |_| Ok(false),
                 |_| panic!("unsupported attributes must not be read"),
             )
@@ -241,8 +274,7 @@ mod tests {
             ErrorCode::StaleRef,
         ] {
             let error = activation_needed(
-                true,
-                true,
+                ev(true, true),
                 |attribute| Ok(attribute == ENHANCED),
                 |_| Err(AdapterError::new(code.clone(), "read failed")),
             )

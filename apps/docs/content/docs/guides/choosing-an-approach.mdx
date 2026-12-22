@@ -1,0 +1,77 @@
+---
+title: Choosing an approach
+navTitle: Choosing an approach
+description: How agent-desktop compares with screenshot computer-use, PyAutoGUI and nut.js, platform automation libraries, and sandboxed desktops, and when one of them is the better tool.
+---
+
+"Make an agent drive a desktop app" has at least five answers, and they fail in different ways. This page is the honest comparison: what each approach can guarantee, and when something else is the better choice.
+
+The question to ask first is what the agent can verify. A tool that returns "clicked" has proved nothing. A tool that returns the element it acted on, and lets the next read show whether the UI changed, gives the agent a loop it can close.
+
+<table>
+  <thead>
+    <tr><th>Approach</th><th>What the agent acts on</th><th>Pick it when</th><th>Limits</th></tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>agent-desktop</strong></td>
+      <td>A ref from the OS accessibility tree (AX API, UI Automation, AT-SPI)</td>
+      <td>The app publishes an accessibility tree, the session is interactive, and you want one loop that works on macOS, Windows, and Linux</td>
+      <td>No tree, no control. Canvas and custom-drawn UIs expose little. Needs the signed-in desktop session.</td>
+    </tr>
+    <tr>
+      <td><strong>Screenshot computer use</strong> (Anthropic, OpenAI, Gemini computer-use tools)</td>
+      <td>Pixels and coordinates, decided by a model</td>
+      <td>The apps are unknown up front, the UI has no usable tree, or a model must decide what to do at each step</td>
+      <td>Every step pays for an image and a model call. Coordinates break on a resize, a scroll, or a Retina scale mismatch.</td>
+    </tr>
+    <tr>
+      <td><strong>Coordinate input libraries</strong> (PyAutoGUI, nut.js, AutoHotkey, xdotool)</td>
+      <td>Screen coordinates and key presses</td>
+      <td>A fixed layout, a one-off script, or a game and canvas app where nothing exposes identity</td>
+      <td>No element identity, no read-back, no idea whether the click landed. Wayland support varies; nut.js prebuilt packages need a subscription token.</td>
+    </tr>
+    <tr>
+      <td><strong>Platform automation libraries</strong> (pywinauto, FlaUI, AXUIElement, AT-SPI bindings)</td>
+      <td>Elements from the same accessibility trees</td>
+      <td>You want it inside one platform's own codebase, with no separate process and no cross-platform need</td>
+      <td>One OS each, three APIs to learn, and the JSON loop, refs, and verification are yours to build.</td>
+    </tr>
+    <tr>
+      <td><strong>Sandboxed desktop platforms</strong> (Cua, E2B Desktop, Bytebot)</td>
+      <td>A whole disposable machine, plus a driver</td>
+      <td>You need isolation, parallel machines, training data, or a desktop you can hand to someone else</td>
+      <td>The desktop is the product; the reliability of each action inside it is still whatever the driver gives you.</td>
+    </tr>
+    <tr>
+      <td><strong>Browser automation</strong> (<a href="https://agent-browser.dev">agent-browser</a>, Playwright)</td>
+      <td>The DOM and the browser's accessibility tree</td>
+      <td>The work is web pages, even when they are inside an Electron app you launch with <code>--cdp</code></td>
+      <td>Nothing outside the browser window: native menus, file dialogs, and other apps are out of reach.</td>
+    </tr>
+  </tbody>
+</table>
+
+## Why refs instead of pixels
+
+A screenshot loop asks the model to look at an image and guess a point. The guess is the fragile part: a window that moved, a dialog that appeared, a display scaling change, or a font rendering difference all move the point without moving the button. When the click lands wrong, nothing in the response says so, and the next step builds on a screen that never changed.
+
+agent-desktop removes the guess. [`snapshot`](/desktop/commands/observation) returns the tree with a ref for each element it can act on, an action takes that ref, and the ref resolves against the element's own identity: role plus its stable fields, counted over one complete observation of the window. A UI that changed under the agent gives `STALE_REF` or `AMBIGUOUS_TARGET` instead of a click on whatever now occupies those coordinates. [Snapshots and refs](/desktop/snapshots-and-refs) defines the contract, and [the observe, act, verify loop](/desktop/guides/observe-act-verify) shows the read that ends each step.
+
+Two consequences worth knowing before you start:
+
+- **Headless by default.** Ref actions use the accessibility API without moving the pointer or taking focus, so an agent can work while a person uses the machine. Physical input is opt-in with `--headed`.
+- **Trees are data, not pictures.** A dense app is cheap to map with `snapshot --skeleton` and cheap to drill into with `--root`, because you are reading structure rather than paying for images.
+
+## When agent-desktop is the wrong tool
+
+Say so and reach for something else in these cases:
+
+- **The UI publishes no accessibility tree.** Canvas, WebGL, games, and some custom widgets expose almost nothing. A screenshot model with grounding is the fallback, and `screenshot` is a separate command if you want to pair them.
+- **There is no interactive desktop session.** Session 0 services, an SSH login, Server Core, a locked desktop, and another user's session cannot be driven on Windows; the same constraint applies on macOS and Linux. See the [Windows](/desktop/platforms/windows) and [Linux](/desktop/platforms/linux) pages.
+- **The task is entirely web.** Use agent-browser. Driving a browser as a human would is slower and less reliable than the DOM.
+- **You only need one OS and you already own the code.** A direct pywinauto or FlaUI call in the app you maintain is less machinery than a subprocess and a JSON contract.
+
+## Mixing them
+
+Nothing here is exclusive. A common shape: agent-desktop for the app's native chrome, `launch --cdp` for the web contents of an Electron app you start fresh, and `screenshot` only for the one region that has no tree. [Chromium and Electron apps](/desktop/guides/chromium-and-electron) covers the second case, including why `--cdp` only works on a fresh launch.

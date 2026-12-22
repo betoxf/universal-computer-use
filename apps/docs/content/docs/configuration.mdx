@@ -33,7 +33,7 @@ Global flags work before or after the command name, so `agent-desktop --headed c
 
 `--wait-for`, `--wait-for-gone`, and `--wait-timeout` make a command wait for the UI to show its effect. The command runs first; then the flag polls the accessibility tree until the selector is satisfied or the timeout ends. [Waiting without sleeps](/desktop/guides/waiting) compares them with the [`wait`](/desktop/commands/wait) command.
 
-**Selector.** `role:text`, split at the first `:`. `button` matches by role, `:Saved` by text, and `button:Save` by both. Text is a case-insensitive substring of an element's name, value, or description. An empty selector returns `INVALID_ARGS` before the command runs.
+**Selector.** `role:text`, split at the first `:`. `button` matches by role, `:Saved` by text, and `button:Save` by both. Text is a substring of an element's name, value, or description, compared without case, accents or soft hyphens. An empty selector returns `INVALID_ARGS` before the command runs.
 
 **Commands that accept them.** `snapshot`, `press`, `hover`, `drag`, and every ref action (`click`, `double-click`, `triple-click`, `right-click`, `type`, `set-value`, `clear`, `focus`, `select`, `toggle`, `check`, `uncheck`, `expand`, `collapse`, `scroll`, `scroll-to`). Every other command returns `INVALID_ARGS`. `snapshot --root` cannot combine with them, and a `batch` entry never inherits them.
 
@@ -61,6 +61,7 @@ agent-desktop snapshot --app gnome-calculator -w "button:7"
   </thead>
   <tbody>
     <tr><td><code>AGENT_DESKTOP_HOME</code></td><td>Relocates the <a href="#state-root">state root</a>. Must be an absolute path.</td></tr>
+    <tr><td><code>AGENT_DESKTOP_SNAPSHOT_TTL_SECS</code></td><td>Age limit in whole seconds for saved snapshots, measured from the snapshot directory creation time, or its mtime where the filesystem reports none. An older snapshot is <code>SNAPSHOT_NOT_FOUND</code> with <code>details.reason</code> <code>expired</code>, and the next save removes it. Unset, empty, <code>0</code> or non-numeric means no age limit, and the newest 128 per namespace are kept.</td></tr>
     <tr><td><code>AGENT_DESKTOP_SESSION</code></td><td>Session id used when <code>--session</code> is not passed. <code>session start</code> prints the line that sets it. An empty value is <code>INVALID_ARGS</code>.</td></tr>
     <tr><td><code>AGENT_DESKTOP_AGENT_ID</code></td><td>Subagent id used when <code>--agent-id</code> is not passed.</td></tr>
     <tr><td><code>AGENT_DESKTOP_MACOS_HELPER_PATH</code></td><td>macOS only. Absolute path to the packaged <code>agent-desktop-macos-helper</code>. The npm launcher sets it.</td></tr>
@@ -68,7 +69,7 @@ agent-desktop snapshot --app gnome-calculator -w "button:7"
   </tbody>
 </table>
 
-An invalid value returns `INVALID_ARGS` with `not_delivered`, and nothing runs. In PowerShell, set a variable with `$env:AGENT_DESKTOP_HOME = "$env:TEMP\ad-scratch"`. On Linux the adapter also reads the desktop session's `DISPLAY`, `WAYLAND_DISPLAY`, `XDG_RUNTIME_DIR`, and `DBUS_SESSION_BUS_ADDRESS`; see [Linux](/desktop/platforms/linux).
+An invalid value returns `INVALID_ARGS` with `not_delivered`, and nothing runs. A directory that exists must belong to the current user, and on Windows the platform reads its owner; when it cannot read the owner the value is refused, never accepted. In PowerShell, set a variable with `$env:AGENT_DESKTOP_HOME = "$env:TEMP\ad-scratch"`. On Linux the adapter also reads the desktop session's `DISPLAY`, `WAYLAND_DISPLAY`, `XDG_RUNTIME_DIR`, and `DBUS_SESSION_BUS_ADDRESS`; see [Linux](/desktop/platforms/linux).
 
 ## State root
 
@@ -77,7 +78,7 @@ agent-desktop keeps its state under one directory: `.agent-desktop` in your home
 - It must be an absolute path. If it exists, it must be a directory you own and not a symlink.
 - It does not need to exist yet; it is created on first use with mode `0700` on macOS and Linux.
 
-On macOS and Linux the state root must stay private. A root that is group-writable or readable by other users makes commands that write there fail with `INTERNAL`, "private file parent is accessible by group or other users". Run `chmod 700` on it, or let agent-desktop create it. A fresh root per run isolates refs:
+On macOS and Linux the state root must stay private. A root that is group-writable or readable by other users makes commands that write there fail with `PERM_DENIED`, "private file parent is accessible by group or other users". Run `chmod 700` on it, or let agent-desktop create it. A fresh root per run isolates refs:
 
 ```bash
 export AGENT_DESKTOP_HOME="$(mktemp -d)"   # absolute and private
@@ -105,4 +106,4 @@ agent-desktop status                       # data.state_root shows this path
 - **Sessions.** `session start` creates `sessions/<id>/` with its own `snapshots/`, so one session's refs are invisible to another. `session gc` deletes ended sessions with their traces. See [Sessions](/desktop/sessions).
 - **Traces.** A tracing session writes one JSONL segment per process under `trace/`, plus `screens/` and `refmaps/` with `--screenshots`. See [Traces](/desktop/guides/traces).
 
-Interaction locks live outside the state root (under `/tmp` on macOS and Linux), so every agent of one user shares them whatever their `AGENT_DESKTOP_HOME`. An action aimed at one application takes that application's lock. An action with no application, and any action that moves the real pointer, types through the shared keyboard, or steals focus, takes the machine-wide lock and waits until application locks are free. Files you name yourself, such as a `--trace` path or a screenshot path, are also outside the state root.
+The cross-process interaction lock is resolved independently of `AGENT_DESKTOP_HOME` and `HOME`. On macOS it is in Darwin's per-user cache directory, at that path's shared `/C` parent. On Linux it prefers `/run/user/<uid>` when that directory exists and is private to the user, and inside a sandbox guest it uses the private `XDG_RUNTIME_DIR` the sandbox hands it. A logind host whose user has no runtime directory refuses mutations instead of taking a second lock. On a host with no logind marker, such as a container or a host that runs no logind, the lock is `<passwd home>/.agent-desktop/agent-desktop-<uid>/interaction.lock`, built from the home directory the OS passwd database reports for your user ID; when `HOME` matches that entry, `.agent-desktop` is also the default state root. The fallback validates each ancestor's ownership and permissions by opening the path from `/` one directory at a time, and it keeps the verified `.agent-desktop` directory open while the lease takes its lock. The passwd home, every ancestor above it, and `.agent-desktop` must pass those checks: an ancestor must be root-owned without group or other write access (sticky directories allowed) or owned by you and private, the home must be a real directory you own that others cannot write, and `.agent-desktop` is created with mode `0700` when absent. Only root-owned symlinks above the home are followed, one hop at a time and re-validated from `/`. A host that fails these checks refuses mutations instead of taking a lock somewhere else. The lock coordinates processes that share the selected directory; a process that hides it in a private mount namespace is outside it. Every agent of one user shares the lock whatever their `AGENT_DESKTOP_HOME`. An action aimed at one application holds it shared, together with that application's own locks beside it, so actions on different applications run together. An action with no application, and one that moves the real pointer, types through the shared keyboard, or takes focus, holds it alone. Files you name yourself, such as a `--trace` path or a screenshot path, are also outside it.

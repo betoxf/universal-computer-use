@@ -2,16 +2,16 @@ use std::collections::{HashMap, HashSet};
 
 use agent_desktop_core::{AdapterError, Deadline, ErrorCode};
 use futures_util::future::join;
-use futures_util::stream::{self, StreamExt};
 use zbus::Connection;
 
 use crate::system::{process_id, within};
 use crate::tree::capabilities::value_read::read_value;
 use crate::tree::element::ancestry;
-use crate::tree::element::bounded::collect_bounded;
-use crate::tree::properties::liveness::Liveness;
-use crate::tree::properties::node_read::read_node_for;
-use crate::tree::properties::read_purpose::ReadPurpose;
+use crate::tree::element::child_list::collect_bounded;
+use crate::tree::interfaces::SELECTION_INTERFACE;
+use crate::tree::properties::absence::Liveness;
+use crate::tree::properties::field::ReadPurpose;
+use crate::tree::properties::node_read::read_node_limited;
 use crate::tree::vocabulary::label_read::read_label_if_needed;
 use crate::tree::{AtspiElement, Expansion, ObservedRead, RawNode, WalkLimits};
 
@@ -22,7 +22,8 @@ const PID_LOOKUPS_IN_FLIGHT: usize = 64;
 /// id 0 is never an application, so a child carrying it is recorded as
 /// unreadable instead of being read.
 pub(in crate::tree) const UNKNOWN_PID: u32 = 0;
-const UNIDENTIFIED: &str = "The owning process of the bus name could not be identified";
+pub(in crate::tree) const UNIDENTIFIED: &str =
+    "The owning process of the bus name could not be identified";
 
 pub(in crate::tree) async fn learn_pids<'a>(
     connection: &Connection,
@@ -66,7 +67,9 @@ pub(in crate::tree) fn child_elements(
     node: &RawNode,
     pids: &HashMap<String, u32>,
 ) -> Vec<AtspiElement> {
-    let ancestry = ancestry::child(&node.element, node.traits.role.present().copied());
+    let selecting = node.traits.interfaces.lists(SELECTION_INTERFACE);
+    let ancestry = ancestry::child(&node.element, node.traits.role.present().copied())
+        .with_selecting_parent(selecting);
     node.children
         .present()
         .into_iter()
@@ -86,6 +89,7 @@ pub(in crate::tree) struct LevelReader<'a> {
     connection: &'a Connection,
     pids: HashMap<String, u32>,
     max_field_bytes: usize,
+    max_children: usize,
     deadline: Deadline,
     at_root: bool,
     purpose: ReadPurpose,
@@ -102,6 +106,7 @@ impl<'a> LevelReader<'a> {
             connection,
             pids: HashMap::from([(root.bus_name().to_owned(), root.pid())]),
             max_field_bytes: limits.max_field_bytes,
+            max_children: limits.max_children,
             deadline,
             at_root: true,
             purpose: ReadPurpose::Snapshot,
@@ -123,22 +128,23 @@ impl<'a> LevelReader<'a> {
     ) -> Result<Vec<Expansion<ObservedRead, AtspiElement>>, AdapterError> {
         let at_root = std::mem::replace(&mut self.at_root, false);
         let (connection, max_bytes) = (self.connection, self.max_field_bytes);
+        let child_limit = self.max_children;
         let pids = &mut self.pids;
         let purpose = self.purpose;
         within(self.deadline, async {
-            let reads: Vec<Result<ObservedRead, AdapterError>> =
-                stream::iter(level.iter().map(|element| async move {
+            let reads: Vec<Result<ObservedRead, AdapterError>> = collect_bounded(
+                NODES_IN_FLIGHT,
+                level.iter().map(|element| async move {
                     if !at_root && element.pid() == UNKNOWN_PID {
                         Err(AdapterError::new(ErrorCode::ElementNotFound, UNIDENTIFIED))
                     } else {
-                        read_observed(connection, element, max_bytes, purpose)
+                        read_observed(connection, element, max_bytes, purpose, child_limit)
                             .await
                             .map(|(read, _)| read)
                     }
-                }))
-                .buffered(NODES_IN_FLIGHT)
-                .collect()
-                .await;
+                }),
+            )
+            .await;
             let mut nodes = Vec::with_capacity(reads.len());
             for (element, read) in level.iter().zip(reads) {
                 match read {
@@ -164,7 +170,8 @@ impl<'a> LevelReader<'a> {
                 .map(|(read, gone)| {
                     let children = child_elements(&read.node, pids);
                     Expansion {
-                        children_unread: read.node.children.is_failed(),
+                        children_unread: read.node.children.is_unread(),
+                        slots: read.node.properties.grid.slots.clone(),
                         payload: read,
                         children,
                         gone,
@@ -181,8 +188,9 @@ pub(in crate::tree) async fn read_observed(
     element: &AtspiElement,
     max_field_bytes: usize,
     purpose: ReadPurpose,
+    child_limit: usize,
 ) -> Result<(ObservedRead, Liveness), AdapterError> {
-    let (node, liveness) = read_node_for(connection, element, purpose).await?;
+    let (node, liveness) = read_node_limited(connection, element, purpose, child_limit).await?;
     let (label, value) = join(
         async {
             if purpose.identity() {
@@ -195,19 +203,23 @@ pub(in crate::tree) async fn read_observed(
             if purpose.value() {
                 read_value(connection, &node, max_field_bytes).await
             } else {
-                Ok(crate::tree::capabilities::value_read::ValueRead {
-                    value: crate::tree::Field::Failed("field not requested".to_owned()),
-                    truncated: false,
-                })
+                Ok(crate::tree::capabilities::value_read::ValueRead::not_requested())
             }
         },
     )
     .await;
+    let label = label?;
+    let content = if purpose.identity() {
+        crate::tree::vocabulary::label_read::read_content_text(connection, &node, &label).await?
+    } else {
+        None
+    };
     Ok((
         ObservedRead {
             node,
-            label: label?,
+            label,
             value: value?,
+            content,
             evidence_bounds: None,
         },
         liveness,

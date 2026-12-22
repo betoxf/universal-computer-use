@@ -15,44 +15,50 @@
 //! branch falls back to the `MoveFileExW`-backed `std::fs::rename`.
 //!
 //! Temp files live in a write-scoped lease directory inside the
-//! destination's parent, which inherits the same profile ACL. Each atomic
-//! write creates its own lease directory — named with the pid plus a
-//! per-write nonce, so concurrent same-parent writes in one process never
-//! collide — and holds its handle for the duration of the write with a share
-//! mode that deliberately omits `FILE_SHARE_DELETE`. That held handle is the
-//! live-writer guard: a sweep before each write probes lease directories
-//! with `DELETE` access and reclaims only those no live writer holds. The
-//! lease handle is dropped and the directory removed on every exit path, so
-//! a long-lived process retains no directory handle that would defeat
-//! same-process snapshot pruning. The narrowed share mode applies
-//! exclusively to this internal lease handle — artifact opens keep Rust's
-//! default wide `FILE_SHARE_READ|WRITE|DELETE` mask, because any hardened
-//! open that narrows it re-introduces the measured sharing-failure cluster.
-//! Temp names reuse core's hashed-nonce scheme so they stay unpredictable to
-//! a same-privilege racer.
+//! destination's parent. Each atomic write creates its own lease directory —
+//! named with the pid plus a per-write nonce, so concurrent same-parent writes
+//! in one process never collide — together with the temporary file inside it,
+//! and both are created with the private DACL already applied, so neither
+//! inherits an ACE from the destination's parent. The lease directory's handle
+//! is held for the duration of the write with a share mode that deliberately
+//! omits `FILE_SHARE_DELETE`. That held handle is the live-writer guard: a
+//! sweep before each write probes lease directories with `DELETE` access and
+//! reclaims only those no live writer holds. The lease handle is dropped and
+//! the directory removed on every exit path, so a long-lived process retains
+//! no directory handle that would defeat same-process snapshot pruning. The
+//! narrowed share mode applies exclusively to this internal lease handle —
+//! artifact opens keep Rust's default wide `FILE_SHARE_READ|WRITE|DELETE` mask,
+//! because any hardened open that narrows it re-introduces the measured
+//! sharing-failure cluster. Temp names reuse core's hashed-nonce scheme so they
+//! stay unpredictable to a same-privilege racer.
 
 use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::hash::{BuildHasher, RandomState};
 use std::io::ErrorKind;
-use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_SHARING_VIOLATION,
+    ERROR_UNABLE_TO_REMOVE_REPLACED, GENERIC_WRITE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, ReplaceFileW,
+    CREATE_NEW, DELETE, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    ReplaceFileW,
 };
 
-use super::{invalid_input, locality, owner, path};
+use super::{SHARED_OPEN, dacl, locality, owner, path};
+use crate::system::private_directory;
 
 const TEMP_LEASE_PREFIX: &str = ".agent-desktop-tmp-p";
 const LEASE_CREATE_ATTEMPTS: usize = 32;
 const TEMP_CREATE_ATTEMPTS: usize = 32;
 const MEASURED_REPLACE_FLAGS: u32 = 0;
+const REPLACE_ATTEMPTS: usize = 5;
+const REPLACE_RETRY_DELAY: Duration = Duration::from_millis(10);
 
 pub(super) struct TempDirLease {
     directory: PathBuf,
@@ -74,12 +80,11 @@ impl Drop for TempDirLease {
 
 pub(super) fn acquire_write_lease(parent: &Path) -> std::io::Result<TempDirLease> {
     sweep_stale_lease_directories(parent);
+    let acl = dacl::directory_protected_acl()?;
     for _ in 0..LEASE_CREATE_ATTEMPTS {
         let directory = parent.join(fresh_lease_name());
-        match std::fs::create_dir(&directory) {
-            Ok(()) => {}
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
+        if !private_directory::create_protected(&directory, &acl)? {
+            continue;
         }
         match open_verified_liveness_handle(&directory) {
             Ok(handle) => {
@@ -171,17 +176,21 @@ pub(super) fn create_private_temp_file(
     lease: &TempDirLease,
     destination_name: &str,
 ) -> std::io::Result<(PathBuf, File)> {
+    let acl = dacl::file_protected_acl()?;
     for _ in 0..TEMP_CREATE_ATTEMPTS {
         let temporary = lease
             .directory()
             .join(agent_desktop_core::temporary_file_name(OsStr::new(
                 destination_name,
             )));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)
-        {
+        match private_directory::create_protected_file(
+            &temporary,
+            GENERIC_WRITE,
+            SHARED_OPEN,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
+            &acl,
+        ) {
             Ok(file) => return Ok((temporary, file)),
             Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error),
@@ -193,11 +202,23 @@ pub(super) fn create_private_temp_file(
     ))
 }
 
+/// Puts the temporary under the destination's name.
+///
+/// `ReplaceFileW` preserves the replaced file's DACLs, so it is used only when
+/// that DACL is already the protected private one; substituting by rename keeps
+/// the DACL the temporary was created with.
 pub(super) fn promote_temp_to_destination(
     destination: &Path,
     temporary: &Path,
+    merge_destination_dacl: bool,
 ) -> std::io::Result<()> {
-    match replace_file_call(destination, temporary) {
+    if !merge_destination_dacl {
+        return std::fs::rename(temporary, destination).map_err(annotate_replace_failure);
+    }
+    match replace_file_with_retry(
+        || replace_file_call(destination, temporary),
+        std::thread::sleep,
+    ) {
         Ok(()) => Ok(()),
         Err(error) if error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) => {
             std::fs::rename(temporary, destination)
@@ -206,9 +227,28 @@ pub(super) fn promote_temp_to_destination(
     }
 }
 
+fn replace_file_with_retry(
+    mut operation: impl FnMut() -> std::io::Result<()>,
+    mut pause: impl FnMut(Duration),
+) -> std::io::Result<()> {
+    let mut attempts = 1;
+    loop {
+        match operation() {
+            Err(error)
+                if error.raw_os_error() == Some(ERROR_UNABLE_TO_REMOVE_REPLACED as i32)
+                    && attempts < REPLACE_ATTEMPTS =>
+            {
+                attempts += 1;
+                pause(REPLACE_RETRY_DELAY);
+            }
+            result => return result,
+        }
+    }
+}
+
 pub(super) fn replace_file_call(destination: &Path, temporary: &Path) -> std::io::Result<()> {
-    let destination_wide = to_wide_null(destination)?;
-    let temporary_wide = to_wide_null(temporary)?;
+    let destination_wide = private_directory::wide_null(destination)?;
+    let temporary_wide = private_directory::wide_null(temporary)?;
     let succeeded = unsafe {
         ReplaceFileW(
             destination_wide.as_ptr(),
@@ -252,11 +292,6 @@ pub(super) fn replace_style_failure_detail(code: u32) -> &'static str {
     }
 }
 
-pub(super) fn to_wide_null(path: &Path) -> std::io::Result<Vec<u16>> {
-    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
-    if wide.contains(&0) {
-        return Err(invalid_input("private file path contains an interior NUL"));
-    }
-    wide.push(0);
-    Ok(wide)
-}
+#[cfg(test)]
+#[path = "replace_retry_tests.rs"]
+mod tests;

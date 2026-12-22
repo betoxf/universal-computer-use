@@ -47,7 +47,7 @@ fn shipped_sources() -> Vec<(String, String)> {
 fn no_action_file_reaches_a_read_path_mapper_or_a_banned_call() {
     let sources = shipped_sources();
     assert!(sources.len() > 10, "the scan must see the action files");
-    for required in ["select_row.rs", "scroll_plan.rs", "text_write.rs"] {
+    for required in ["select_index.rs", "scroll_plan.rs", "text_write.rs"] {
         assert!(
             sources
                 .iter()

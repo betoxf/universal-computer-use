@@ -11,6 +11,20 @@ fn combo(modifiers: Vec<Modifier>, key: &str) -> KeyCombo {
 #[test]
 fn dangerous_shortcuts_are_blocked() {
     assert!(is_blocked(&combo(vec![Modifier::Meta], "q")));
+    assert!(is_blocked(&combo(vec![Modifier::LeftMeta], "q")));
+    assert!(is_blocked(&combo(vec![Modifier::RightMeta], "q")));
+    assert!(is_blocked(&combo(
+        vec![Modifier::LeftMeta, Modifier::RightShift],
+        "q"
+    )));
+    assert!(is_blocked(&combo(
+        vec![Modifier::RightCtrl, Modifier::LeftMeta],
+        "q"
+    )));
+    assert!(is_blocked(&combo(
+        vec![Modifier::RightMeta, Modifier::LeftAlt],
+        "esc"
+    )));
     assert!(is_blocked(&combo(
         vec![Modifier::Meta, Modifier::Shift],
         "q"

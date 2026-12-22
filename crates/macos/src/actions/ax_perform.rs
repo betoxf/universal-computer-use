@@ -1,10 +1,16 @@
-use agent_desktop_core::AdapterError;
+use agent_desktop_core::{AdapterError, Deadline};
+
+pub(crate) const MENU_OPEN_LADDER: [&str; 3] = ["AXPress", "AXShowMenu", "AXOpen"];
 
 #[cfg(target_os = "macos")]
 mod imp {
     use super::*;
-    use crate::actions::ax_mutation;
-    use crate::tree::AXElement;
+    use crate::actions::activation_sheet::ActivationState;
+    use crate::actions::{activation_effect, ax_mutation};
+    use crate::tree::properties::ax_ipc;
+    use crate::tree::{AXElement, shell_surface};
+    use agent_desktop_core::{DeliveryObservation, DeliveryOutcome, DeliverySemantics};
+    use ax_mutation::PerformSignal;
     use core_foundation::{base::TCFType, string::CFString};
 
     /// Decides delivery from what the application did, not what it claimed.
@@ -16,31 +22,27 @@ mod imp {
     pub(crate) fn perform_observed_action(
         el: &AXElement,
         name: &str,
-        deadline: agent_desktop_core::Deadline,
-    ) -> Result<crate::actions::chain::chain_delivery::DeliveryOutcome, AdapterError> {
-        use crate::actions::activation_effect;
-        use crate::actions::chain::chain_delivery::DeliveryOutcome;
-        use ax_mutation::PerformSignal;
-
+        deadline: Deadline,
+    ) -> Result<DeliveryOutcome, AdapterError> {
         if advertises_action(el, name, deadline) == Some(false) {
             return Ok(DeliveryOutcome::NotDelivered);
         }
-        let before = activation_effect::focus_state(el, deadline);
+        let before = ActivationState::capture(el, name, deadline);
+        let status_item = name == "AXPress"
+            && shell_surface::is_status_item_role(before.role())
+            && shell_surface::is_status_item(el, deadline);
+        let before_ids = status_item
+            .then(|| shell_surface::status_item_surface_ids(el, deadline))
+            .flatten();
         let action = CFString::new(name);
-        let error = crate::tree::properties::ax_ipc::perform_action(
-            el,
-            action.as_concrete_TypeRef(),
-            deadline,
-        )?;
+        let error = ax_ipc::perform_action(el, action.as_concrete_TypeRef(), deadline)?;
         let signal = match ax_mutation::classify_perform(name, error) {
             Ok(signal) => signal,
-            Err(failure)
-                if failure.disposition == agent_desktop_core::DeliverySemantics::uncertain() =>
-            {
+            Err(failure) if failure.disposition == DeliverySemantics::uncertain() => {
                 return ax_mutation::settle_uninformative_perform(
                     name,
                     error,
-                    activation_effect::settled_change(&before, el, deadline),
+                    before.settled_change(el, deadline),
                 )
                 .map_err(|_| failure);
             }
@@ -48,28 +50,59 @@ mod imp {
         };
         match signal {
             PerformSignal::ReportedUnsupported => Ok(DeliveryOutcome::NotDelivered),
-            PerformSignal::ReportedDelivered => Ok(DeliveryOutcome::from_delivery(
-                true,
-                activation_effect::changed_now(&before, el, deadline),
+            PerformSignal::ReportedDelivered => {
+                let settled = match before.changed_now(el, deadline) {
+                    None if status_item => before_ids.as_deref().map_or_else(
+                        || before.settled_change(el, deadline),
+                        |ids| settle_status_item(el, Some(ids), deadline),
+                    ),
+                    observed => observed,
+                };
+                Ok(DeliveryOutcome::Delivered(
+                    settled.unwrap_or(DeliveryObservation::Unverified),
+                ))
+            }
+            PerformSignal::Uninformative => Ok(ax_mutation::unwitnessed_perform_outcome(
+                before.settled_change(el, deadline),
             )),
-            PerformSignal::Uninformative => ax_mutation::settle_uninformative_perform(
-                name,
-                error,
-                activation_effect::settled_change(&before, el, deadline),
-            ),
         }
+    }
+
+    /// Verified when the element presents a surface id its baseline did not.
+    fn settle_status_item(
+        el: &AXElement,
+        before: Option<&[String]>,
+        deadline: Deadline,
+    ) -> Option<DeliveryObservation> {
+        activation_effect::settled_within(before.is_some(), deadline, |slice| {
+            let after = shell_surface::status_item_surface_ids(el, slice)?;
+            shell_surface::has_new_surface_id(before?, &after)
+                .then_some(DeliveryObservation::Verified)
+        })
+    }
+
+    /// Clicks a status item and waits for its panel, verifying a new surface id.
+    pub(crate) fn click_status_item(
+        el: &AXElement,
+        deadline: Deadline,
+        click: impl FnOnce() -> Result<(), AdapterError>,
+    ) -> Result<DeliveryOutcome, AdapterError> {
+        let before = shell_surface::status_item_surface_ids(el, deadline);
+        click()?;
+        Ok(DeliveryOutcome::Delivered(
+            settle_status_item(el, before.as_deref(), deadline)
+                .unwrap_or(DeliveryObservation::Unverified),
+        ))
     }
 
     pub(crate) fn advertises_action(
         el: &AXElement,
         name: &str,
-        deadline: agent_desktop_core::Deadline,
+        deadline: Deadline,
     ) -> Option<bool> {
         let mut usage = crate::tree::observation_usage::ObservationUsage::with_defaults();
         let read = crate::tree::properties::capabilities::copy_action_names_with_status(
-            el,
-            std::time::Instant::now() + deadline.remaining(),
-            &mut usage,
+            el, deadline, &mut usage,
         );
         let absent = crate::tree::properties::ax_absence::is_absent_action_error;
         read.value
@@ -78,26 +111,4 @@ mod imp {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
-mod imp {
-    use super::*;
-    use crate::tree::AXElement;
-
-    pub fn advertises_action(
-        _el: &AXElement,
-        _name: &str,
-        _deadline: agent_desktop_core::Deadline,
-    ) -> Option<bool> {
-        None
-    }
-
-    pub fn perform_observed_action(
-        _el: &AXElement,
-        _name: &str,
-        _deadline: agent_desktop_core::Deadline,
-    ) -> Result<crate::actions::chain::chain_delivery::DeliveryOutcome, AdapterError> {
-        Ok(crate::actions::chain::chain_delivery::DeliveryOutcome::NotDelivered)
-    }
-}
-
-pub(crate) use imp::{advertises_action, perform_observed_action};
+pub(crate) use imp::{advertises_action, click_status_item, perform_observed_action};

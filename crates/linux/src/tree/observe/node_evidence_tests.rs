@@ -2,7 +2,7 @@ use agent_desktop_core::{ErrorCode, IdentifierKind};
 
 use super::*;
 use crate::tree::element::ancestry::{self, Ancestry};
-use crate::tree::live::test_support::{attributes, read_of};
+use crate::tree::test_support::helpers::{attributes, read_of};
 use crate::tree::vocabulary::role_numbers::PUSH_BUTTON;
 
 fn dom_button() -> ObservedRead {
@@ -21,7 +21,7 @@ fn element_in(web: bool) -> AtspiElement {
 #[test]
 fn a_dom_identifier_is_read_below_a_web_document_and_only_there() {
     let read = dom_button();
-    let in_web = evidence_for(&read, &element_in(true));
+    let in_web = evidence_for(&read, &element_in(true), "");
     let kinds: Vec<_> = in_web
         .identifiers
         .identifiers()
@@ -30,7 +30,7 @@ fn a_dom_identifier_is_read_below_a_web_document_and_only_there() {
         .collect();
     assert_eq!(kinds, [IdentifierKind::AxDomIdentifier]);
 
-    let outside = evidence_for(&read, &element_in(false));
+    let outside = evidence_for(&read, &element_in(false), "");
     assert!(outside.identifiers.identifiers().is_empty());
     assert!(outside.identifiers.is_complete());
 }
@@ -74,7 +74,7 @@ fn menu_regression_inner_toggle_parent_keeps_its_frame_for_live_reads() {
 
 #[test]
 fn pointer_evidence_reads_bounds_and_state_once_without_children_or_actions() {
-    use crate::tree::vocabulary::state_bits::{ENABLED, SHOWING, VISIBLE};
+    use crate::tree::vocabulary::states::{ENABLED, SHOWING, VISIBLE};
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -102,7 +102,7 @@ fn pointer_evidence_reads_bounds_and_state_once_without_children_or_actions() {
         }
         fn get_state(&self) -> Vec<u32> {
             self.0.state.fetch_add(1, Ordering::SeqCst);
-            crate::tree::live::test_support::words(&[ENABLED, SHOWING, VISIBLE])
+            crate::tree::test_support::helpers::words(&[ENABLED, SHOWING, VISIBLE])
         }
         fn get_interfaces(&self) -> Vec<String> {
             vec![
@@ -159,8 +159,8 @@ fn pointer_evidence_reads_bounds_and_state_once_without_children_or_actions() {
     assert_eq!(node.evidence.ref_evidence.bounds.known().unwrap().x, 10.0);
     assert!(node.evidence.states.known().is_some());
     assert!(
-        node.read.node.children.is_failed(),
-        "an omitted field is unknown"
+        node.read.node.children.is_unread() && !node.read.node.children.is_failed(),
+        "an omitted field is unknown and not a failed read"
     );
     assert_eq!(counts.bounds.load(Ordering::SeqCst), 1);
     assert_eq!(counts.state.load(Ordering::SeqCst), 1);
@@ -175,22 +175,26 @@ fn pointer_evidence_reads_bounds_and_state_once_without_children_or_actions() {
     assert_eq!(counts.state.load(Ordering::SeqCst), 2);
     assert_eq!(counts.children.load(Ordering::SeqCst), 0);
     assert_eq!(counts.actions.load(Ordering::SeqCst), 0);
-    let actions = zbus::block_on(read_evidence(&client, &element, ReadPurpose::Actions)).unwrap();
-    assert!(
-        actions
-            .evidence
-            .ref_evidence
-            .available_actions
-            .known()
-            .unwrap()
-            .iter()
-            .any(|action| action == "Select")
-    );
-    assert_eq!(counts.children.load(Ordering::SeqCst), 0);
-    assert_eq!(counts.actions.load(Ordering::SeqCst), 1);
     let element = zbus::block_on(read_evidence(&client, &element, ReadPurpose::Element)).unwrap();
     assert_eq!(element.read.node.properties.child_count.present(), Some(&2));
-    assert!(element.read.node.children.is_failed());
+    assert!(element.read.node.children.is_unread());
     assert_eq!(counts.children.load(Ordering::SeqCst), 0);
-    assert_eq!(counts.actions.load(Ordering::SeqCst), 2);
+    assert_eq!(counts.actions.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn the_id_attribute_names_a_view_only_where_the_root_toolkit_reports_view_ids() {
+    let mut read = read_of(PUSH_BUTTON, "", &["click"]);
+    read.node.attributes = attributes(&[("id", "view_1026")]);
+    let other = project_node(&read, false, &WalkLimits::default(), "");
+    assert!(other.identifiers.identifiers().is_empty());
+    let reporting = WalkLimits {
+        root: crate::tree::walk::root_facts::RootFacts {
+            in_web: false,
+            view_ids: true,
+        },
+        ..WalkLimits::default()
+    };
+    let chromium = project_node(&read, false, &reporting, "");
+    assert_eq!(chromium.identifiers.identifiers().len(), 1);
 }

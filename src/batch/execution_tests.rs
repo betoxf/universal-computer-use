@@ -39,6 +39,7 @@ impl agent_desktop_core::SystemOps for CountingAdapter {
 fn args(commands: Value, timeout_ms: u64) -> BatchArgs {
     BatchArgs {
         commands_json: commands.to_string(),
+        from_stdin: false,
         stop_on_error: false,
         timeout_ms,
     }
@@ -67,7 +68,7 @@ fn validates_every_entry_before_the_first_side_effect() {
             args(commands, 60_000),
             &adapter,
             &PermissionReport::default(),
-            &CommandContext::default(),
+            &CommandContext::default().with_headed(true),
         )
         .expect_err("a malformed or policy-invalid later entry rejects the whole batch");
         assert_eq!(error.code(), "INVALID_ARGS");
@@ -89,7 +90,7 @@ fn validates_every_entry_before_the_first_side_effect() {
         ),
         &adapter,
         &denied,
-        &CommandContext::default(),
+        &CommandContext::default().with_headed(true),
     )
     .expect_err("a later permission failure rejects the whole batch");
     assert_eq!(error.code(), "PERM_DENIED");
@@ -103,7 +104,7 @@ fn dispatches_each_entry_at_most_once() {
         args(json!([{"command": "clipboard-clear", "args": {}}]), 60_000),
         &adapter,
         &PermissionReport::default(),
-        &CommandContext::default(),
+        &CommandContext::default().with_headed(true),
     )
     .expect("valid batch executes");
 
@@ -116,13 +117,108 @@ fn dispatches_each_entry_at_most_once() {
 }
 
 #[test]
+fn a_multi_step_batch_dispatches_every_entry_in_order() {
+    let adapter = adapter();
+    let output = execute(
+        args(
+            json!([
+                {"command": "clipboard-clear", "args": {}},
+                {"command": "version", "args": {}},
+                {"command": "clipboard-clear", "args": {}}
+            ]),
+            60_000,
+        ),
+        &adapter,
+        &PermissionReport::default(),
+        &CommandContext::default().with_headed(true),
+    )
+    .expect("a valid multi-step batch executes");
+
+    assert_eq!(adapter.clears.load(Ordering::SeqCst), 2);
+    let results = output["results"].as_array().expect("results");
+    let ran = results
+        .iter()
+        .map(|entry| entry["command"].as_str().unwrap_or_default())
+        .collect::<Vec<_>>();
+    assert_eq!(ran, ["clipboard-clear", "version", "clipboard-clear"]);
+    assert!(
+        results
+            .iter()
+            .all(|entry| entry["execution"] == "completed")
+    );
+    assert_eq!(output["completed_entries"], 3);
+    assert_eq!(output["not_started_entries"], 0);
+    assert!(output.get("stopped").is_none());
+}
+
+#[test]
+fn a_session_keeps_every_entry_of_a_multi_step_batch_running() {
+    let adapter = adapter();
+    let session = agent_desktop_core::session::new_session_id();
+    let context = CommandContext::new(Some(session), None, false)
+        .expect("a session context")
+        .with_headed(true);
+    let output = execute(
+        args(
+            json!([
+                {"command": "clipboard-clear", "args": {}},
+                {"command": "version", "args": {}},
+                {"command": "clipboard-clear", "args": {}}
+            ]),
+            60_000,
+        ),
+        &adapter,
+        &PermissionReport::default(),
+        &context,
+    )
+    .expect("the batch runs");
+
+    assert_eq!(adapter.clears.load(Ordering::SeqCst), 2);
+    assert_eq!(output["results"][2]["execution"], "completed");
+    assert_eq!(output["completed_entries"], 3);
+    assert_eq!(output["not_started_entries"], 0);
+    assert!(output.get("stopped").is_none());
+}
+
+#[test]
+fn a_session_entry_leaves_the_entries_after_it_running() {
+    let adapter = adapter();
+    let session = agent_desktop_core::session::new_session_id();
+    let context = CommandContext::new(Some(session.clone()), None, false)
+        .expect("a session context")
+        .with_headed(true);
+    let output = execute(
+        args(
+            json!([
+                {"command": "session", "args": {"action": "end", "id": session}},
+                {"command": "clipboard-clear", "args": {}},
+                {"command": "version", "args": {}}
+            ]),
+            60_000,
+        ),
+        &adapter,
+        &PermissionReport::default(),
+        &context,
+    )
+    .expect("the batch runs");
+
+    assert_eq!(output["results"][0]["command"], "session");
+    assert_eq!(output["results"][0]["error"]["code"], "INVALID_ARGS");
+    assert_eq!(output["results"][1]["execution"], "completed");
+    assert_eq!(output["results"][2]["execution"], "completed");
+    assert_eq!(adapter.clears.load(Ordering::SeqCst), 1);
+    assert_eq!(output["not_started_entries"], 0);
+    assert!(output.get("stopped").is_none());
+}
+
+#[test]
 fn expired_batch_never_starts_the_entry() {
     let adapter = adapter();
     let output = execute(
         args(json!([{"command": "clipboard-clear", "args": {}}]), 0),
         &adapter,
         &PermissionReport::default(),
-        &CommandContext::default(),
+        &CommandContext::default().with_headed(true),
     )
     .expect("deadline is reported in the batch result");
 
@@ -155,7 +251,7 @@ fn baseline_failure_prevents_the_producer_action() {
         ),
         &adapter,
         &PermissionReport::default(),
-        &CommandContext::default(),
+        &CommandContext::default().with_headed(true),
     )
     .expect("runtime baseline failure remains a structured batch result");
 
@@ -178,6 +274,7 @@ fn entry_count_and_output_are_bounded() {
     let input_error = execute(
         BatchArgs {
             commands_json: " ".repeat(MAX_BATCH_JSON_BYTES + 1),
+            from_stdin: false,
             stop_on_error: false,
             timeout_ms: 60_000,
         },

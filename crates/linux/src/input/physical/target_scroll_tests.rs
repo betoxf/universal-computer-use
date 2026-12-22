@@ -1,11 +1,16 @@
 use agent_desktop_core::{Direction, ErrorCode, InteractionPolicy};
 
-use super::{scroll_steps, wheel_deltas};
-use crate::actions::physical_target::tests::fake::{FakeWorld, check_of, deadline, element};
+use super::{aim_from, scroll_step, wheel_deltas};
+use crate::input::deliver::ensure_headed_click_policy;
+use crate::input::keyboard::keymap::Keymap;
+use crate::input::mouse::gesture::Gesture;
+use crate::input::mouse::wheel_plan::plan_wheel;
+use crate::input::physical::burst_gate::{BurstGate, split_at_move};
+use crate::input::physical::xorg_world_tests::Xorg;
+use crate::input::x11::seam_log_tests::{Recorded, deadline};
 
 #[test]
 fn every_wheel_burst_revalidates_and_a_late_refusal_preserves_sent_clicks() {
-    use crate::input::x11::fake_sink::{FakeSink, Recorded};
     use agent_desktop_core::{AdapterError, DeliverySemantics};
     use serde_json::json;
 
@@ -13,105 +18,89 @@ fn every_wheel_burst_revalidates_and_a_late_refusal_preserves_sent_clicks() {
         json!({"check": "receives_events", "interceptor": {"role": "button", "name": "Cover", "bounds": null}}),
         json!({"kind": "pointer_hit_unproven", "hit_test": "unknown"}),
     ] {
-        for allowed in 0..=6 {
-            let mut world = FakeWorld::x11();
-            let sink = FakeSink::new();
-            world.sink = Some(sink.clone());
-            world
-                .pointer_reads
-                .borrow_mut()
-                .extend((0..allowed).map(|_| Ok(())));
-            world
-                .pointer_reads
-                .borrow_mut()
-                .push_back(Err(AdapterError::new(
-                    ErrorCode::ActionFailed,
-                    "receiver changed",
-                )
-                .with_details(details.clone())
-                .with_disposition(DeliverySemantics::not_delivered())));
-            let result = scroll_steps(
-                &world,
-                &element(),
-                (0.0, -21.0),
-                InteractionPolicy::headed(),
-                deadline(),
-            );
-            let sent = sink
-                .recorded()
+        let at = agent_desktop_core::Point { x: 120.0, y: 210.0 };
+        let plans = split_at_move(
+            Gesture::unbounded(plan_wheel(&Keymap::default(), at, 0.0, -21.0, &[]).unwrap()).plans,
+        );
+        let bursts = plans.len();
+        let wheel_presses = |upto: usize| -> u32 {
+            plans[..upto]
                 .iter()
-                .filter(|event| matches!(event, Recorded::Button(5, true)))
-                .count();
-            let expected = (allowed / 2 * 10).min(21);
-            assert_eq!(sent, expected, "allowed bursts: {allowed}");
-            if allowed == 6 {
-                result.expect("all three receivers were proven");
-            } else {
-                let error = result.expect_err("a receiver refusal stops the wheel");
-                assert_eq!(
-                    error.disposition,
-                    if allowed == 0 {
-                        DeliverySemantics::not_delivered()
+                .flat_map(|plan| &plan.steps)
+                .filter(|step| matches!(step, crate::input::step::Step::Button { down: true, .. }))
+                .count() as u32
+        };
+        for allowed in 0..=bursts {
+            let mut gate = BurstGate::new(&plans, None);
+            let mut proofs = 0;
+            let mut outcome = Ok(());
+            for _ in 0..bursts {
+                outcome = gate.admit(deadline(30_000), |_, _| {
+                    proofs += 1;
+                    if proofs > allowed {
+                        Err(
+                            AdapterError::new(ErrorCode::ActionFailed, "receiver changed")
+                                .with_details(details.clone())
+                                .with_disposition(DeliverySemantics::not_delivered()),
+                        )
                     } else {
-                        DeliverySemantics::delivered_unverified()
+                        Ok(())
                     }
-                );
-                let observed = error.details.expect("refusal evidence");
-                for (key, value) in details.as_object().unwrap() {
-                    assert_eq!(&observed[key], value);
+                });
+                if outcome.is_err() {
+                    break;
                 }
-                if allowed > 0 {
-                    assert_eq!(observed["delivered_clicks"], expected);
-                    assert_eq!(observed["physical_delivery_started"], true);
-                }
+            }
+            if allowed == bursts {
+                outcome.expect("every receiver was proven");
+                continue;
+            }
+            let error = outcome.expect_err("a receiver refusal stops the wheel");
+            let observed = error.details.expect("refusal evidence");
+            assert_eq!(observed["delivered_clicks"], wheel_presses(allowed));
+            for (key, value) in details.as_object().unwrap() {
+                assert_eq!(&observed[key], value);
             }
         }
     }
 }
 
 #[test]
-fn the_wheel_is_aimed_at_the_centre_of_the_targets_own_bounds() {
-    let mut world = FakeWorld::x11();
-    let sink = crate::input::x11::fake_sink::FakeSink::new();
-    world.sink = Some(sink.clone());
-    scroll_steps(
-        &world,
-        &element(),
-        (0.0, -4.0),
-        InteractionPolicy::headed(),
-        deadline(),
-    )
-    .unwrap();
-    assert!(
-        sink.recorded()
-            .contains(&crate::input::x11::fake_sink::Recorded::Move(120, 210))
-    );
+fn the_wheel_is_aimed_at_the_centre_of_the_targets_own_bounds_and_scrolls_the_x_button() {
+    let rect = agent_desktop_core::Rect {
+        x: 100.0,
+        y: 200.0,
+        width: 40.0,
+        height: 20.0,
+    };
+    let at = aim_from(None, Some(rect)).unwrap();
+    assert_eq!((at.x, at.y), (120.0, 210.0));
+    let plans = plan_wheel(&Keymap::default(), at, 0.0, -4.0, &[]).unwrap();
+    let xorg = Xorg::start();
+    xorg.logged
+        .run(
+            split_at_move(plans),
+            &mut || Ok(()),
+            deadline(10_000),
+            None,
+            None,
+        )
+        .unwrap();
+    let events = xorg.logged.events();
+    assert!(events.contains(&Recorded::Move(120, 210)));
     assert_eq!(
-        sink.recorded()
+        events
             .iter()
-            .filter(|event| matches!(
-                event,
-                crate::input::x11::fake_sink::Recorded::Button(5, true)
-            ))
+            .filter(|event| matches!(event, Recorded::Button(5, true)))
             .count(),
         4
     );
-    assert_eq!(world.count("keymap"), 0, "wheel input needs no keymap");
 }
 
 #[test]
 fn bounds_that_cannot_be_established_refuse_with_no_event() {
-    let world = FakeWorld::x11().with_bounds(None);
-    let error = scroll_steps(
-        &world,
-        &element(),
-        (0.0, -1.0),
-        InteractionPolicy::headed(),
-        deadline(),
-    )
-    .unwrap_err();
-    assert_eq!(check_of(&error).as_deref(), Some("geometry"));
-    assert!(world.sent_nothing());
+    let error = aim_from(None, None).unwrap_err();
+    assert_eq!(error.details.as_ref().unwrap()["check"], "geometry");
 }
 
 #[test]
@@ -120,28 +109,16 @@ fn the_wheel_needs_the_cursor_and_focus_policy() {
         InteractionPolicy::headless(),
         InteractionPolicy::focus_fallback(),
     ] {
-        let world = FakeWorld::x11();
-        let error = scroll_steps(&world, &element(), (0.0, -1.0), policy, deadline()).unwrap_err();
+        let error = ensure_headed_click_policy(policy).unwrap_err();
         assert_eq!(error.code, ErrorCode::PolicyDenied);
-        assert!(world.sent_nothing());
     }
 }
 
 #[test]
-fn on_wayland_the_wheel_is_refused_before_anything_is_computed() {
-    let world = FakeWorld::wayland();
-    let error = scroll_steps(
-        &world,
-        &element(),
-        (0.0, -1.0),
-        InteractionPolicy::headed(),
-        deadline(),
-    )
-    .unwrap_err();
-    assert_eq!(error.code, ErrorCode::ActionNotSupported);
-    assert_eq!(error.message, "pointer_refusal scroll");
-    assert_eq!(world.count("bounds"), 0);
-    assert!(world.sent_nothing());
+fn the_step_is_a_physical_unverified_scroll() {
+    let step = scroll_step();
+    assert_eq!(step.label(), "XTEST.scroll");
+    assert_eq!(step.verified(), Some(false));
 }
 
 #[test]

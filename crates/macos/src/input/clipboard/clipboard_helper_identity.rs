@@ -1,7 +1,9 @@
 use agent_desktop_core::{AdapterError, ErrorCode};
-use std::ffi::{CString, c_int, c_void};
+use std::ffi::CString;
+use std::os::fd::FromRawFd;
 use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
 
+use super::clipboard_helper_acl::acl_has_mutating_allow;
 use super::clipboard_helper_protocol as protocol;
 use super::directory_identity::DirectoryIdentity;
 
@@ -27,17 +29,15 @@ impl HelperIdentity {
         }
         let mut candidates = Vec::new();
         if let Ok(executable) = std::env::current_exe()
-            && let Some(parent) = executable.parent()
+            && let Some(candidate) = colocated_helper(&executable)
         {
-            candidates.push(parent.join(protocol::HELPER_BASENAME));
+            candidates.push(candidate);
         }
         if let Some(image) = super::clipboard_helper_dl::containing_image()
-            && let Some(parent) = image.parent()
+            && let Some(candidate) = colocated_helper(&image)
+            && !candidates.contains(&candidate)
         {
-            let candidate = parent.join(protocol::HELPER_BASENAME);
-            if !candidates.contains(&candidate) {
-                candidates.push(candidate);
-            }
+            candidates.push(candidate);
         }
         for candidate in candidates {
             match Self::read(candidate) {
@@ -58,7 +58,64 @@ impl HelperIdentity {
         }
     }
 
-    fn read(path: std::path::PathBuf) -> Result<Self, AdapterError> {
+    /// Opens the helper without following a symlink and proves the open file
+    /// descriptor still matches the verified identity, so a replacement in a
+    /// shared directory cannot redirect the bytes that get staged. The open is
+    /// non-blocking so a FIFO substituted for the helper returns immediately
+    /// instead of waiting for a writer before the regular-file check rejects
+    /// it; regular-file reads ignore `O_NONBLOCK`.
+    pub(crate) fn open_verified(&self) -> Result<std::fs::File, AdapterError> {
+        let path = CString::new(self.path.as_os_str().as_bytes())
+            .map_err(|_| invalid("Helper path contains an interior NUL byte"))?;
+        let fd = unsafe {
+            libc::open(
+                path.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+            )
+        };
+        if fd < 0 {
+            return Err(invalid_with_kind(
+                format!(
+                    "{}: {}",
+                    self.path.display(),
+                    std::io::Error::last_os_error()
+                ),
+                "clipboard_helper_invalid",
+            ));
+        }
+        let file = unsafe { std::fs::File::from_raw_fd(fd) };
+        let metadata = file.metadata().map_err(|error| {
+            invalid(format!(
+                "Could not inspect helper {}: {error}",
+                self.path.display()
+            ))
+        })?;
+        let mode = metadata.mode();
+        let euid = unsafe { libc::geteuid() };
+        if !metadata.file_type().is_file()
+            || metadata.dev() != self.device
+            || metadata.ino() != self.inode
+            || metadata.uid() != self.owner
+            || (metadata.uid() != euid && metadata.uid() != 0)
+            || mode != self.mode
+            || mode & 0o022 != 0
+            || mode & 0o111 == 0
+            || metadata.nlink() != self.links
+        {
+            return Err(invalid("Helper filesystem identity changed during launch"));
+        }
+        Ok(file)
+    }
+
+    /// True when any directory on the helper path is group-writable, so the
+    /// verified bytes are staged instead of executing the shared entry.
+    pub(crate) fn requires_staging(&self) -> bool {
+        self.ancestors
+            .iter()
+            .any(|directory| directory.mode & GROUP_WRITE != 0)
+    }
+
+    pub(crate) fn read(path: std::path::PathBuf) -> Result<Self, AdapterError> {
         if path.file_name().and_then(|name| name.to_str()) != Some(protocol::HELPER_BASENAME) {
             return Err(invalid("Helper path has the wrong packaged basename"));
         }
@@ -81,6 +138,11 @@ impl HelperIdentity {
                 "clipboard_helper_invalid",
             )
         })?;
+        if path.file_name().and_then(|name| name.to_str()) != Some(protocol::HELPER_BASENAME) {
+            return Err(invalid(
+                "Helper path resolves to the wrong packaged basename",
+            ));
+        }
         let metadata = std::fs::symlink_metadata(&path).map_err(|error| {
             invalid_with_kind(
                 format!("{}: {error}", path.display()),
@@ -88,14 +150,15 @@ impl HelperIdentity {
             )
         })?;
         let mode = metadata.mode();
+        let owner = metadata.uid();
         if !metadata.file_type().is_file()
-            || metadata.uid() != unsafe { libc::geteuid() }
+            || (owner != unsafe { libc::geteuid() } && owner != 0)
             || mode & 0o022 != 0
             || mode & 0o111 == 0
             || metadata.nlink() != 1
         {
             return Err(invalid(
-                "Helper must be an owner-matched, executable, single-link regular file with no group/world writes",
+                "Helper must be owned by the calling user or root, executable, single-link and without group/world writes",
             ));
         }
         if acl_has_mutating_allow(&path)
@@ -115,11 +178,10 @@ impl HelperIdentity {
                 ))
             })?;
             let owner = metadata.uid();
+            let group = metadata.gid();
             let mode = metadata.mode();
-            let sticky = mode & 0o1000 != 0;
             if !metadata.file_type().is_dir()
-                || (owner != 0 && owner != unsafe { libc::geteuid() })
-                || (mode & 0o022 != 0 && !sticky)
+                || !is_trusted_directory(owner, group, mode, unsafe { libc::geteuid() })
                 || acl_has_mutating_allow(directory).map_err(|error| {
                     invalid(format!("Could not verify helper directory ACL: {error}"))
                 })?
@@ -134,6 +196,7 @@ impl HelperIdentity {
                 device: metadata.dev(),
                 inode: metadata.ino(),
                 owner,
+                group,
                 mode,
             });
         }
@@ -141,7 +204,7 @@ impl HelperIdentity {
             path,
             device: metadata.dev(),
             inode: metadata.ino(),
-            owner: metadata.uid(),
+            owner,
             mode,
             links: metadata.nlink(),
             ancestors,
@@ -149,111 +212,27 @@ impl HelperIdentity {
     }
 }
 
-type Acl = *mut c_void;
-type AclEntry = *mut c_void;
-type AclPermset = *mut c_void;
+const ADMIN_GROUP: u32 = 80;
+const STICKY: u32 = 0o1000;
+const GROUP_WRITE: u32 = 0o020;
+const WORLD_WRITE: u32 = 0o002;
 
-const ACL_TYPE_EXTENDED: c_int = 0x100;
-const ACL_FIRST_ENTRY: c_int = 0;
-const ACL_NEXT_ENTRY: c_int = -1;
-const ACL_EXTENDED_ALLOW: c_int = 1;
-const ACL_WRITE_DATA: c_int = 1 << 2;
-const ACL_DELETE: c_int = 1 << 4;
-const ACL_APPEND_DATA: c_int = 1 << 5;
-const ACL_DELETE_CHILD: c_int = 1 << 6;
-const ACL_WRITE_ATTRIBUTES: c_int = 1 << 8;
-const ACL_WRITE_EXTATTRIBUTES: c_int = 1 << 10;
-const ACL_WRITE_SECURITY: c_int = 1 << 12;
-const ACL_CHANGE_OWNER: c_int = 1 << 13;
-
-#[link(name = "System")]
-unsafe extern "C" {
-    fn acl_get_file(path: *const std::ffi::c_char, kind: c_int) -> Acl;
-    fn acl_get_entry(acl: Acl, entry_id: c_int, entry: *mut AclEntry) -> c_int;
-    fn acl_get_tag_type(entry: AclEntry, tag: *mut c_int) -> c_int;
-    fn acl_get_permset(entry: AclEntry, permset: *mut AclPermset) -> c_int;
-    fn acl_get_perm_np(permset: AclPermset, perm: c_int) -> c_int;
-    fn acl_get_qualifier(entry: AclEntry) -> *mut c_void;
-    fn mbr_uid_to_uuid(uid: u32, uuid: *mut u8) -> c_int;
-    fn acl_free(object: *mut c_void) -> c_int;
+/// A directory on a helper path is trusted when only root, the calling user or
+/// the macOS `admin` group, whose members can already become root, can change
+/// what it contains. A sticky directory keeps other users from replacing
+/// entries they do not own. World write without the sticky bit is never trusted.
+pub(crate) fn is_trusted_directory(owner: u32, group: u32, mode: u32, euid: u32) -> bool {
+    let sticky = mode & STICKY != 0;
+    (owner == 0 || owner == euid)
+        && (mode & WORLD_WRITE == 0 || sticky)
+        && (mode & GROUP_WRITE == 0 || sticky || group == ADMIN_GROUP)
 }
 
-fn acl_has_mutating_allow(path: &std::path::Path) -> std::io::Result<bool> {
-    let path_text = CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains NUL"))?;
-    let acl = unsafe { acl_get_file(path_text.as_ptr(), ACL_TYPE_EXTENDED) };
-    if acl.is_null() {
-        let error = std::io::Error::last_os_error();
-        if error.raw_os_error() == Some(libc::ENOENT) && std::fs::symlink_metadata(path).is_ok() {
-            return Ok(false);
-        }
-        return Err(error);
-    }
-    let result = unsafe {
-        let mut entry_id = ACL_FIRST_ENTRY;
-        'entries: loop {
-            let mut entry = std::ptr::null_mut();
-            match acl_get_entry(acl, entry_id, &mut entry) {
-                0 => entry_id = ACL_NEXT_ENTRY,
-                -1 if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL) => {
-                    break Ok(false);
-                }
-                -1 => break Err(std::io::Error::last_os_error()),
-                _ => {
-                    break Err(std::io::Error::other(
-                        "acl_get_entry returned an invalid status",
-                    ));
-                }
-            }
-            let mut tag = 0;
-            if acl_get_tag_type(entry, &mut tag) != 0 {
-                break Err(std::io::Error::last_os_error());
-            }
-            if tag != ACL_EXTENDED_ALLOW {
-                continue;
-            }
-            let mut permset = std::ptr::null_mut();
-            if acl_get_permset(entry, &mut permset) != 0 {
-                break Err(std::io::Error::last_os_error());
-            }
-            let mut mutating = false;
-            for permission in [
-                ACL_WRITE_DATA,
-                ACL_DELETE,
-                ACL_APPEND_DATA,
-                ACL_DELETE_CHILD,
-                ACL_WRITE_ATTRIBUTES,
-                ACL_WRITE_EXTATTRIBUTES,
-                ACL_WRITE_SECURITY,
-                ACL_CHANGE_OWNER,
-            ] {
-                match acl_get_perm_np(permset, permission) {
-                    0 => {}
-                    1 => mutating = true,
-                    _ => break 'entries Err(std::io::Error::last_os_error()),
-                }
-            }
-            if mutating {
-                let qualifier = acl_get_qualifier(entry);
-                if qualifier.is_null() {
-                    break Err(std::io::Error::last_os_error());
-                }
-                let mut current_user = [0_u8; 16];
-                let status = mbr_uid_to_uuid(libc::geteuid(), current_user.as_mut_ptr());
-                let owned = status == 0
-                    && std::slice::from_raw_parts(qualifier.cast::<u8>(), 16) == current_user;
-                acl_free(qualifier);
-                if status != 0 {
-                    break Err(std::io::Error::from_raw_os_error(status));
-                }
-                if !owned {
-                    break Ok(true);
-                }
-            }
-        }
-    };
-    unsafe { acl_free(acl) };
-    result
+fn colocated_helper(binary: &std::path::Path) -> Option<std::path::PathBuf> {
+    let resolved = binary
+        .canonicalize()
+        .unwrap_or_else(|_| binary.to_path_buf());
+    Some(resolved.parent()?.join(protocol::HELPER_BASENAME))
 }
 
 fn invalid(detail: impl Into<String>) -> AdapterError {

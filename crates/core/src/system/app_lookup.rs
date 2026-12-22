@@ -99,7 +99,7 @@ fn select_unique_app(mut candidates: Vec<AppInfo>, label: &str) -> Result<AppInf
             ErrorCode::AppNotFound,
             format!("Application '{label}' was not found with exact process identity"),
         )
-        .with_suggestion("Application name as reported by list-apps")
+        .with_suggestion("Run list-apps to see the running applications, then pass the name it reports. The application may have quit or restarted: a restarted application needs a fresh snapshot")
         .unsent()
         .into()),
         1 => Ok(candidates.swap_remove(0)),
@@ -178,6 +178,7 @@ pub(crate) fn live_process_owner(
 ) -> Result<WindowInfo, AppError> {
     let stale = |reason| AppError::Adapter(AdapterError::stale_ref_because(reason));
     let expected = AppInfo {
+        aliases: Vec::new(),
         name: entry
             .source
             .source_app
@@ -243,7 +244,7 @@ pub(crate) fn revalidate_app_for_mutation(
     }
 }
 
-fn exact_apps(
+pub(crate) fn exact_apps(
     adapter: &dyn PlatformAdapter,
     name: &str,
     bundle_id: Option<&str>,
@@ -254,12 +255,7 @@ fn exact_apps(
         deadline,
     )?;
     if !inventory.skipped.is_empty() {
-        return Err(AdapterError::app_unresponsive(name)
-            .with_details(
-                json!({ "kind": "app_inventory_incomplete", "skipped": inventory.skipped }),
-            )
-            .unsent()
-            .into());
+        return Err(inventory.incomplete_error(name).into());
     }
     Ok(inventory.apps)
 }

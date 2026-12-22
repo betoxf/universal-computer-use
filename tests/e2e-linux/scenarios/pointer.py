@@ -164,7 +164,7 @@ def _delivery_leg(ctx: LegContext, verb: str) -> None:
             ctx.after("atspi.effect", effect_after)
             ctx.before("atspi.refused_effect", effect_after)
             refused = ctx.product(_refused_argv(verb))
-            assert_error(refused, {"INVALID_ARGS"})
+            assert_error(refused, {"ACTION_FAILED"})
             if error_delivery(refused)["delivery"] != "not_delivered":
                 raise AssertionError("an out-of-screen point was not reported as not delivered")
             ctx.after("atspi.refused_effect", read())
@@ -189,3 +189,43 @@ def mouse_wheel_delivery_report(ctx: LegContext) -> None:
 @implementation("pointer.mouse_click_delivery_report")
 def mouse_click_delivery_report(ctx: LegContext) -> None:
     _delivery_leg(ctx, "mouse-click")
+
+
+def scaled_click(ctx: LegContext, app_name: str, env: dict, role: str, name: str, scale: float) -> None:
+    from oracle.proc import members
+    from runner.helper import command, managed, one, ref, remove, root
+
+    qt = app_name == "Qt"
+    log = ctx.tier.runtime_dir / ("qt-window.log" if qt else "zoo-gtk3.log")
+    remove(log)
+    baseline = {"members": members(ctx.tier.runtime_dir), "log": None}
+    ctx.before("applog", baseline)
+    try:
+        with managed(ctx, app_name, env=env) as app:
+            logical = one(root(ctx, app), role=23).extents()
+            drawn = x11.geometry(ctx.tier, app.windows[0])
+            require(abs(drawn[2] / logical[2] - scale) < 0.15,
+                    f"the window is not drawn at scale {scale}: X {drawn}, toolkit {logical}")
+            target = ref(ctx, app, role=role, name=name)
+            before = log.read_text() if log.exists() else ""
+            command(ctx, ["click", target], app, headed=True)
+            require(atspi_raw.poll(lambda: (log.read_text() if log.exists() else "") != before, 3, floor_s=0.3),
+                    "the click never reached the application")
+            landed = (log.read_text() if log.exists() else "")[len(before):]
+            key = '"click"' if qt else '"activate"'
+            require(landed.count(key) == 1,
+                    f"the click landed {landed.count(key)} times at scale {scale}: {landed!r}")
+            ctx.after("applog", {"landed": landed.count(key)})
+    finally:
+        remove(log)
+        ctx.restored("applog", {"members": members(ctx.tier.runtime_dir), "log": None})
+
+
+@implementation("pointer.scaled_gtk3_click_lands")
+def scaled_gtk3_click_lands(ctx: LegContext) -> None:
+    scaled_click(ctx, "Zoo GTK3", {"GDK_SCALE": "2"}, "button", "zoo-button", 2.0)
+
+
+@implementation("pointer.scaled_qt_click_lands")
+def scaled_qt_click_lands(ctx: LegContext) -> None:
+    scaled_click(ctx, "Qt", {"QT_SCALE_FACTOR": "1.5"}, "button", "Press me", 1.5)

@@ -1,14 +1,13 @@
 use std::process::Command;
-use std::sync::{Arc, Mutex, mpsc::channel};
+use std::sync::{Arc, Mutex, MutexGuard, mpsc::channel};
 use std::time::Duration;
 
 use agent_desktop_core::{
     ErrorCode, InteractionLeaseScope, ProcessId, acquire_unix_interaction_lease,
-    acquire_unix_interaction_lease_for,
 };
 
 use super::{CallEnv, run_journaled};
-use crate::input::x11::fake_sink::{FakeSink, deadline};
+use crate::input::x11::seam_log_tests::{Logged, deadline, scratch_root};
 
 #[test]
 fn session_lease_contender() {
@@ -16,9 +15,10 @@ fn session_lease_contender() {
         return;
     };
     if expected == "blocked" {
-        let path = format!("/tmp/agent-desktop-{}/interaction.lock", unsafe {
-            libc::geteuid()
-        });
+        let path = crate::system::interaction::interaction_lease::lock_root()
+            .expect("the interaction lock root resolves")
+            .join(format!("agent-desktop-{}", unsafe { libc::geteuid() }))
+            .join("interaction.lock");
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -29,11 +29,16 @@ fn session_lease_contender() {
             Err(std::fs::TryLockError::WouldBlock)
         ));
     } else {
-        acquire_unix_interaction_lease(deadline(30_000)).expect("cleanup freed the lease");
+        acquire_unix_interaction_lease(
+            deadline(30_000),
+            &crate::system::interaction::interaction_lease::lock_root()
+                .expect("the interaction lock root resolves"),
+        )
+        .expect("cleanup freed the lease");
     }
 }
 
-fn lease_test_lock() -> std::sync::MutexGuard<'static, ()> {
+fn lease_test_lock() -> MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::new(());
     LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -53,7 +58,14 @@ fn contender(expected: &str) -> bool {
 #[test]
 fn a_timed_out_input_worker_keeps_other_processes_out_until_exit() {
     let _guard = lease_test_lock();
-    let lease = acquire_unix_interaction_lease(deadline(30_000)).unwrap();
+    let lease = acquire_unix_interaction_lease(
+        deadline(30_000),
+        &crate::system::interaction::interaction_lease::lock_root()
+            .expect("the interaction lock root resolves"),
+    )
+    .unwrap();
+    let logged = Logged::start();
+    let sink = logged.sink();
     let slot = Arc::default();
     let (started, ready) = channel();
     let (finish, wait) = channel();
@@ -61,13 +73,13 @@ fn a_timed_out_input_worker_keeps_other_processes_out_until_exit() {
         move || {
             started.send(()).unwrap();
             wait.recv().unwrap();
-            Ok(FakeSink::new())
+            Ok(sink)
         },
         Vec::new(),
         &mut || Ok(()),
         CallEnv {
             deadline: deadline(0),
-            journal: None,
+            journal_root: None,
             slot: Arc::clone(&slot),
             release_on_signal: false,
             lease: Some(&lease),
@@ -89,14 +101,17 @@ fn a_headless_app_lease_reaches_the_input_worker() {
     let _guard = lease_test_lock();
     let scope = InteractionLeaseScope::app(Some("com.example.notes"), Some(ProcessId::new(4242)));
     let lease =
-        acquire_unix_interaction_lease_for(&scope, deadline(5_000)).expect("an application lease");
+        crate::system::interaction::interaction_lease::acquire_for(&scope, deadline(30_000))
+            .expect("an application lease");
+    let logged = Logged::start();
+    let sink = logged.sink();
     let delivery = run_journaled(
-        || Ok(FakeSink::new()),
+        move || Ok(sink),
         Vec::new(),
         &mut || Ok(()),
         CallEnv {
-            deadline: deadline(5_000),
-            journal: None,
+            deadline: deadline(30_000),
+            journal_root: Some(scratch_root()),
             slot: Arc::default(),
             release_on_signal: false,
             lease: Some(&lease),

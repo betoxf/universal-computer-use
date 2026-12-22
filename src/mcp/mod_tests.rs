@@ -3,7 +3,10 @@ use super::*;
 fn server() -> Server {
     Server {
         tools: catalog::tools(),
+        read_only: false,
+        compact: false,
         globals: Vec::new(),
+        session: bound_session::BoundSession::new(false),
         calls: calls::Calls::default(),
     }
 }
@@ -112,4 +115,37 @@ fn oversized_messages_are_refused_and_the_next_message_still_reads() {
     };
     assert_eq!(next, b"{\"id\":1}\n");
     assert!(read_message(&mut reader).is_none());
+}
+
+#[test]
+fn a_read_only_server_refuses_a_mutating_call_and_hides_a_mutating_tool() {
+    let server = Server {
+        tools: catalog::admitted(catalog::Admission {
+            read_only: true,
+            ..Default::default()
+        }),
+        read_only: true,
+        ..server()
+    };
+    let refused = server
+        .handle(
+            &Value::Null,
+            "tools/call",
+            &json!({ "name": "desktop_screenshot", "arguments": { "output_path": "/tmp/x.png" } }),
+        )
+        .unwrap_or_else(|_| panic!("a refusal is a tool result"));
+    assert_eq!(refused["isError"], true);
+    assert!(
+        refused["content"][0]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("read-only"))
+    );
+    let Err(error) = server.handle(
+        &Value::Null,
+        "tools/call",
+        &json!({ "name": "desktop_click", "arguments": { "ref_id": "@s8f3k2p9:e1" } }),
+    ) else {
+        panic!("a hidden tool must not be callable");
+    };
+    assert_eq!(error.message, "Unknown tool: desktop_click");
 }

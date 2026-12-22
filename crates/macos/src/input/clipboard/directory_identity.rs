@@ -4,5 +4,6 @@ pub(crate) struct DirectoryIdentity {
     pub(crate) device: u64,
     pub(crate) inode: u64,
     pub(crate) owner: u32,
+    pub(crate) group: u32,
     pub(crate) mode: u32,
 }

@@ -23,7 +23,7 @@ agent-desktop session gc --ended                  # delete ended sessions nothin
 
 ```json
 {
-  "version": "2.6",
+  "version": "2.7",
   "ok": true,
   "command": "session",
   "data": {
@@ -47,13 +47,13 @@ Ending a session seals the manifest and stops its trace. After that, every other
 
 ```json
 {
-  "version": "2.6",
+  "version": "2.7",
   "ok": false,
   "command": "snapshot",
   "error": {
     "code": "INVALID_ARGS",
     "message": "Session 'run-1793352720537-17009-0' has ended",
-    "suggestion": "Unset AGENT_DESKTOP_SESSION and omit --session, then run the command or start a new session",
+    "suggestion": "Start a new session with 'session start' and pass its id, then take a fresh snapshot in it. Refs from an ended session are not found outside that session",
     "details": { "kind": "session_ended", "session_id": "run-1793352720537-17009-0" },
     "disposition": { "delivery": "not_delivered", "retry": "safe" }
   }

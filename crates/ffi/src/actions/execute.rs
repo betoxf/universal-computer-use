@@ -38,11 +38,10 @@ pub unsafe extern "C" fn ad_execute_action(
 
 /// Low-level native-handle action with explicit interaction policy. Dispatches
 /// directly to the platform adapter without strict ref re-identification or
-/// actionability preflight. The `policy` discriminant is applied verbatim — no
-/// base-policy elevation is performed. This is a raw escape hatch for callers
-/// that already hold a live native handle. Callers wanting CLI-semantics parity
-/// (RefStore load → strict resolution → preflight → dispatch with base-policy
-/// join) should use `ad_execute_by_ref` instead.
+/// actionability preflight. The `policy` discriminant is applied verbatim.
+/// This is a raw escape hatch for callers that already hold a live native
+/// handle. Callers wanting CLI-semantics parity (RefStore load → strict
+/// resolution → preflight → dispatch) should use `ad_execute_by_ref` instead.
 ///
 /// # Safety
 ///
@@ -93,11 +92,7 @@ pub unsafe extern "C" fn ad_execute_action_with_policy(
             };
         let pid = process.pid;
         let request = action_request(policy, core_action).with_expected_process(process);
-        let scope = agent_desktop_core::InteractionLeaseScope::for_input(
-            request.policy.allow_focus_steal || request.policy.allow_cursor_move,
-            None,
-            Some(pid),
-        );
+        let scope = request.lease_scope(adapter.inner.as_ref(), pid);
         let lease = match crate::operation::lease_for(adapter.inner.as_ref(), scope) {
             Ok(lease) => lease,
             Err(error) => {
@@ -108,6 +103,15 @@ pub unsafe extern "C" fn ad_execute_action_with_policy(
         if let Action::Drag(params) = &request.action
             && let Err(error) = params.validate(lease.deadline())
         {
+            error::set_last_error(&error);
+            return error::last_error_code();
+        }
+        if let Err(error) = agent_desktop_core::ensure_foreground_allowed(
+            adapter.inner.as_ref(),
+            native_handle.as_ref(),
+            &request,
+            lease.deadline(),
+        ) {
             error::set_last_error(&error);
             return error::last_error_code();
         }
