@@ -173,7 +173,8 @@ ACCOUNT_DECLINED = ("The notch asked the user which of the accounts {} has saved
 ISLAND_THAT_ASKS = 4  # the notch app's version from which a secret goes nowhere new unasked, and Allow is for once
 OLD_ISLAND = ("The ucu-island that is running is from before it asked about every new place for a secret, so nothing was "
               "done with the vault. An update replaces it, unless it holds a secret the user chose not to save. Tell the "
-              "user that `pkill -x ucu-island` quits it: the next call starts the new one.")
+              "user that `pkill -x ucu-island` quits it and the next call starts the new one, and that `ucu install` "
+              "builds that one if the old one comes back.")
 CHOICE_ROWS = 6       # accounts the notch asks about at once: with more, the agent hears their names instead
 CHOICE_NOTE = "{} fills it at your touch. The agent never sees the password."
 ACCOUNT_MISTAKEN = ("Each time an account's row was pressed, {} filled nothing or asked for the touch for something "
@@ -993,20 +994,18 @@ class IslandClient:
                 time.sleep(0.05)
         return False
 
-    def version(self):
-        """The number of the notch app that runs, which is started if none does: 0 when it says none, and None when
-        there is no notch app."""
-        reply = self.try_call({"op": "ping"}, 2.0, True)
-        said = str((reply or {}).get("version") or "").rsplit(" ", 1)[-1]
-        return None if reply is None else int(said) if said.isdigit() else 0
+    def version(self, start):
+        """The number of the notch app that runs, and 0 when it doesn't say. One that doesn't answer fails the call that
+        wanted to know: it could be an old one that is slow."""
+        said = str(self.ask({"op": "ping"}, 10, start).get("version") or "").rsplit(" ", 1)[-1]
+        return int(said) if said.isdigit() else 0
 
     def call(self, request, timeout=ISLAND_TIMEOUT, start=True):
         op = request.get("op")
-        version = self.version() if op in PROMPTS or op == "vault_store" else None
-        if version is not None and version < ISLAND_THAT_ASKS:
-            # One from before an update goes on until it is replaced, and it would release a secret to a file unasked
-            # and keep one Allow for good, under any name an agent picks.
-            if op.startswith("vault_") and op != "vault_delete":
+        if (op in PROMPTS or op in ("vault_store", "auth_plan")) and self.version(start) < ISLAND_THAT_ASKS:
+            # One from before an update goes on until it is replaced. It would release a secret to a file unasked, keep
+            # one Allow for good under any name an agent picks, and sign in by what was kept that way.
+            if op not in ("approve", "choose", "vault_delete"):
                 raise ToolError(OLD_ISLAND)
             request = {key: value for key, value in request.items() if key not in ("remember_key", "global_key")}
         if op not in PROMPTS:

@@ -874,6 +874,11 @@ class VaultAutofillAndSecretRelayTest(unittest.TestCase):
         proxy.seed_vault("openai", kind="api_key", secret="sk-test-12345678")
         target = Path(proxy.home.name) / ".env"
         paste = {"op": "paste", "id": "openai", "to": "env_file", "path": str(target), "key": "OPENAI_API_KEY"}
+        proxy.auth_prefs["a.test"] = {"method": "oauth", "provider": "google"}  # of one Allow, perhaps
+        proxy.island_version = "fake-island 3"
+        proxy.chrome(op="open", url="https://a.test/login?oauth=1")
+        self.assertIn("pkill -x ucu-island", proxy.text(proxy.vault(op="fill", browser="chrome")))
+        self.assertEqual(proxy.chrome_calls("click_auth_option"), [])
         for version, call in (("fake-island 3", paste), ("fake-island", paste),  # the second doesn't say
                               ("fake-island 3", {"op": "request", "kind": "api_key", "label": "Stripe"})):
             proxy.island_version = version
@@ -895,6 +900,19 @@ class VaultAutofillAndSecretRelayTest(unittest.TestCase):
                 patch.object(client, "ensure_started", return_value=True):
             self.assertIs(client.asking(hold=10), True)
         self.assertEqual([call.args[0]["hold"] for call in sent.call_args_list], [10, 10])
+
+    def test_a_notch_app_that_does_not_answer_in_time_is_given_no_secret(self):
+        module = load_proxy()
+        client = module.IslandClient(lambda: "test client", lambda: "#0A84FF")
+        sent = []
+
+        def slow(payload, timeout):
+            sent.append(payload["op"])
+            raise socket.timeout("timed out")
+        with patch.object(client, "_connect_and_send", slow), patch.object(client, "ensure_started", lambda: True):
+            with self.assertRaises(module.ToolError):
+                client.call({"op": "vault_resolve", "id": "openai", "target_file": "/tmp/.env"})
+        self.assertEqual(set(sent), {"ping"})
 
     def test_a_notch_app_that_cannot_say_whether_it_asks_gets_no_real_pointer_near_it(self):
         proxy = FakeIslandProxy(self)
