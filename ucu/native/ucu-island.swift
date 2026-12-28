@@ -1228,27 +1228,17 @@ final class PaddedSecureFieldCell: NSSecureTextFieldCell {
     }
 }
 
-final class ClickableTextField: NSTextField {
-    var onFocusRequest: (() -> Void)?
+final class PaddedTextField: NSTextField {
     override class var cellClass: AnyClass? {
         get { PaddedTextFieldCell.self }
         set {}
     }
-    override func mouseDown(with event: NSEvent) {
-        onFocusRequest?()
-        super.mouseDown(with: event)
-    }
 }
 
-final class ClickableSecureField: NSSecureTextField {
-    var onFocusRequest: (() -> Void)?
+final class PaddedSecureField: NSSecureTextField {
     override class var cellClass: AnyClass? {
         get { PaddedSecureFieldCell.self }
         set {}
-    }
-    override func mouseDown(with event: NSEvent) {
-        onFocusRequest?()
-        super.mouseDown(with: event)
     }
 }
 
@@ -1638,6 +1628,29 @@ final class ProviderLogoView: NSView {
 final class SiteLogoView: NSView {
     let domain: String
 
+    static func appIcon(named name: String?) -> NSImage? {
+        guard let name = name?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !name.isEmpty, !name.contains("/") else { return nil }
+        let workspace = NSWorkspace.shared
+        if let url = workspace.urlForApplication(withBundleIdentifier: name) {
+            return workspace.icon(forFile: url.path)
+        }
+        if let icon = workspace.runningApplications.first(where: {
+            $0.localizedName?.caseInsensitiveCompare(name) == .orderedSame
+        })?.icon { return icon }
+
+        let file = name.lowercased().hasSuffix(".app") ? name : name + ".app"
+        let folders = FileManager.default.urls(for: .applicationDirectory,
+                                               in: [.userDomainMask, .localDomainMask, .systemDomainMask])
+        for folder in folders {
+            let url = folder.appendingPathComponent(file)
+            if (try? url.resourceValues(forKeys: [.isApplicationKey]).isApplication) == true {
+                return workspace.icon(forFile: url.path)
+            }
+        }
+        return nil
+    }
+
     init(domain: String, size: CGFloat) {
         self.domain = domain.lowercased()
         super.init(frame: NSRect(x: 0, y: 0, width: size, height: size))
@@ -1778,7 +1791,7 @@ final class InteractiveRequest {
                      requireTouchID: Bool, icon: String)
         case credential(kind: String, title: String, subtitle: String, badge: String, usernameHint: String,
                         canShow: Bool, defaultRemember: Bool, rememberLabel: String,
-                        availableOAuth: [String], hasPasskey: Bool)
+                        availableOAuth: [String], hasPasskey: Bool, appIcon: NSImage? = nil)
         case choose(title: String, badge: String, note: String, options: [ChoiceOption])
     }
     let id = UUID()
@@ -2175,7 +2188,7 @@ final class ClickablePreviewBox: NSView {
 
 // MARK: - Notch Island UI Controller (Main Thread Only)
 
-final class NotchIslandController: NSObject, NSTextFieldDelegate {
+final class NotchIslandController: NSObject, NSTextFieldDelegate, NSWindowDelegate {
     private var panel: NotchPanel?
     private var backdrop: IslandBackdropView?
     private var contentHost: NSView?
@@ -2196,8 +2209,8 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
     private var previousApp: NSRunningApplication?
 
     // Active form controls
-    private var usernameField: ClickableTextField?
-    private var secretField: ClickableSecureField?
+    private var usernameField: PaddedTextField?
+    private var secretField: PaddedSecureField?
     private var rememberCheck: NSButton?
     private var globalRememberCheck: NSButton?
     private var approvalAlwaysOn = true
@@ -2285,6 +2298,8 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
         panel.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.statusWindow)) + 2)
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         panel.hidesOnDeactivate = false
+        panel.delegate = self
+        panel.becomesKeyOnlyIfNeeded = true
 
         let backdrop = IslandBackdropView(frame: NSRect(x: 0, y: 0, width: 248, height: 62))
         backdrop.autoresizingMask = [.width, .height]
@@ -2945,6 +2960,7 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
     private func finishActive(_ decision: IslandDecision) {
         let current = active
         active = nil
+        if panel?.allowKeyFocus == true { panel?.makeFirstResponder(nil) }
         if case .show = decision {
             // Do NOT reactivate the previous app when bringing the browser tab/window to the very front!
             panel?.allowKeyFocus = false
@@ -2965,24 +2981,15 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
 
     // MARK: Focus Helpers
 
-    private func requestTextInputFocus() {
-        guard let panel else { return }
+    func windowDidBecomeKey(_ notification: Notification) {
+        guard isActiveCredential else { return }
         credentialPinned = true
         credentialHoverExitTimer?.invalidate()
         credentialHoverExitTimer = nil
-        if previousApp == nil {
-            let front = NSWorkspace.shared.frontmostApplication
-            if front?.processIdentifier != ProcessInfo.processInfo.processIdentifier {
-                previousApp = front
-            }
-        }
-        panel.allowKeyFocus = true
-        NSApplication.shared.activate(ignoringOtherApps: true)
-        panel.makeKeyAndOrderFront(nil)
+        previousApp = userApp
     }
 
-    // This app has the front only while a field on the island takes the keyboard, which `requestTextInputFocus`
-    // asks for. Whenever it gets the front otherwise, the app the user was in has it back.
+    // Return stray activations unless the user is editing a credential or authenticating.
     private var userApp: NSRunningApplication?
     func giveStrayFrontBack() {
         let own = ProcessInfo.processInfo.processIdentifier
@@ -2997,7 +3004,7 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
                 return
             }
             // Nor while the user is asked for their finger by this app itself, which macOS may bring forward for it.
-            guard self.panel?.allowKeyFocus != true, !self.authenticatingTouchID, let back = self.userApp,
+            guard self.panel?.isKeyWindow != true, !self.authenticatingTouchID, let back = self.userApp,
                   !back.isTerminated else { return }
             back.activate(options: [])
         }
@@ -3005,7 +3012,7 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
 
     private func restorePreviousAppIfNeeded() {
         panel?.allowKeyFocus = false
-        if let prev = previousApp, !prev.isTerminated {
+        if let prev = previousApp, !prev.isTerminated, NSApp.isActive {
             prev.activate(options: [])
         }
         previousApp = nil
@@ -4124,7 +4131,7 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
             presentAsymmetric(leftExtra: 52, rightExtra: 118, height: size.height, geometry: geo,
                               glowColor: request.identity.color)
         } else {
-            present(width: size.width, height: size.height, geometry: geo, allowKey: false,
+            present(width: size.width, height: size.height, geometry: geo, allowKey: expanded,
                     glowColor: expanded ? nil : request.identity.color)
         }
     }
@@ -4133,10 +4140,23 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
     func populateCredential(in host: NSView, request: InteractiveRequest, queueExtra: Int,
                             geo: NotchGeometry, expanded: Bool = true) -> CGSize {
         guard case let .credential(kind, title, subtitle, badge, usernameHint, canShow, defaultRemember,
-                                   rememberLabel, availableOAuth, hasPasskey) = request.kind else {
+                                   rememberLabel, availableOAuth, hasPasskey, appIcon) = request.kind else {
             return .zero
         }
         host.subviews.forEach { $0.removeFromSuperview() }
+
+        func addLogo(in rect: NSRect) {
+            if let appIcon {
+                let view = NSImageView(image: appIcon)
+                view.imageScaling = .scaleProportionallyUpOrDown
+                view.frame = rect.insetBy(dx: -rect.width / 8, dy: -rect.height / 8)
+                host.addSubview(view)
+            } else {
+                let view = SiteLogoView(domain: badge, size: rect.width)
+                view.frame = rect
+                host.addSubview(view)
+            }
+        }
 
         let ear: CGFloat = geo.hasNotch ? 12 : 0
         let topH = max(geo.notchHeight, 36) + 4
@@ -4162,9 +4182,7 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
             host.addSubview(hLogo)
 
             let rightStart = geo.hasNotch ? (ear + leftExtra + geo.notchWidth + 8) : (totalW / 2.0)
-            let sLogo = SiteLogoView(domain: badge, size: 19)
-            sLogo.frame = NSRect(x: rightStart, y: round((topH - 19) / 2), width: 19, height: 19)
-            host.addSubview(sLogo)
+            addLogo(in: NSRect(x: rightStart, y: round((topH - 19) / 2), width: 19, height: 19))
 
             let actionWord = isLogin ? "Sign in" : (kind == "otp" ? "Code" : "Secret")
             let lbl = makeLabel(actionWord, size: 12.5, weight: .semibold, color: .white)
@@ -4206,9 +4224,7 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
         addDivider(to: host, x: ear + 18, y: totalH - expTopH - 2, width: innerW - 36)
 
         let headerTopY = totalH - expTopH - 14
-        let sLogo = SiteLogoView(domain: badge, size: 32)
-        sLogo.frame = NSRect(x: ear + 18, y: headerTopY - 33, width: 32, height: 32)
-        host.addSubview(sLogo)
+        addLogo(in: NSRect(x: ear + 18, y: headerTopY - 33, width: 32, height: 32))
 
         let textX = ear + 62
         let textW = innerW - 80
@@ -4242,7 +4258,6 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
             uField.contentType = .username
             uField.frame = NSRect(x: ear + 18, y: y, width: innerW - 36, height: 30)
             uField.delegate = self
-            uField.onFocusRequest = { [weak self] in self?.requestTextInputFocus() }
             host.addSubview(uField)
             usernameField = uField
             y -= 10
@@ -4259,7 +4274,6 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
         }
         sField.frame = NSRect(x: ear + 18, y: y, width: innerW - 36, height: 30)
         sField.delegate = self
-        sField.onFocusRequest = { [weak self] in self?.requestTextInputFocus() }
         host.addSubview(sField)
         secretField = sField
 
@@ -4323,7 +4337,7 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
 
     // Top wings flanking the hardware notch:
     //   Left wing:  [Harness Logo] Harness Name
-    //   Right wing: [● agent cursor dot] agent/session name  (+N queue pill if waiting)
+    //   Right wing: [● agent cursor dot] UCU  (+N queue pill if waiting)
     private func addIdentityWings(to host: NSView, totalW: CGFloat, topH: CGFloat, totalH: CGFloat,
                                   ear: CGFloat, geo: NotchGeometry, identity: AgentIdentity, queueExtra: Int) {
         let topBandY = totalH - topH
@@ -4337,7 +4351,6 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
         left.frame = NSRect(x: ear + 40, y: topBandY + (topH - 16) / 2, width: leftAvail, height: 16)
         host.addSubview(left)
 
-        let rightStart = geo.hasNotch ? (totalW / 2.0 + geo.notchWidth / 2.0 + 10) : (totalW / 2.0)
         var rightLimit = totalW - ear - 16
 
         if queueExtra > 0 {
@@ -4354,16 +4367,12 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
             rightLimit -= 6
         }
 
-        let agentMaxW = max(60, rightLimit - rightStart - 12)
-        let measured = ceil((identity.agent as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 11.5, weight: .medium)]).width) + 8
-        let agentW = min(agentMaxW, measured)
-        let agentLabel = makeLabel(identity.agent, size: 11.5, weight: .medium, color: NSColor(white: 1.0, alpha: 0.78))
-        agentLabel.alignment = .right
-        agentLabel.lineBreakMode = .byTruncatingTail
-        agentLabel.frame = NSRect(x: rightLimit - agentW, y: topBandY + (topH - 15) / 2, width: agentW, height: 15)
-        host.addSubview(agentLabel)
+        let brand = makeLabel("UCU", size: 11.5, weight: .semibold, color: NSColor(white: 1.0, alpha: 0.78))
+        let width = ceil(brand.intrinsicContentSize.width)
+        brand.frame = NSRect(x: rightLimit - width, y: topBandY + (topH - 15) / 2, width: width, height: 15)
+        host.addSubview(brand)
 
-        let dot = NSView(frame: NSRect(x: rightLimit - agentW - 10, y: topBandY + (topH - 7) / 2, width: 7, height: 7))
+        let dot = NSView(frame: NSRect(x: brand.frame.minX - 12, y: topBandY + (topH - 7) / 2, width: 7, height: 7))
         dot.wantsLayer = true
         dot.layer?.cornerRadius = 3.5
         dot.layer?.backgroundColor = identity.color.cgColor
@@ -4391,7 +4400,8 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
     private func styleDarkInput(_ field: NSTextField, placeholder: String) {
         field.isBordered = false
         field.drawsBackground = false
-        field.focusRingType = .none
+        field.appearance = NSAppearance(named: .darkAqua)
+        field.focusRingType = .exterior
         field.textColor = .white
         field.font = .systemFont(ofSize: 12.5)
         field.wantsLayer = true
@@ -4409,14 +4419,14 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
         }
     }
 
-    private func makeDarkTextField(placeholder: String, value: String) -> ClickableTextField {
-        let field = ClickableTextField(string: value)
+    private func makeDarkTextField(placeholder: String, value: String) -> PaddedTextField {
+        let field = PaddedTextField(string: value)
         styleDarkInput(field, placeholder: placeholder)
         return field
     }
 
-    private func makeDarkSecureField(placeholder: String) -> ClickableSecureField {
-        let field = ClickableSecureField(string: "")
+    private func makeDarkSecureField(placeholder: String) -> PaddedSecureField {
+        let field = PaddedSecureField(string: "")
         styleDarkInput(field, placeholder: placeholder)
         return field
     }
@@ -4461,7 +4471,7 @@ final class NotchIslandController: NSObject, NSTextFieldDelegate {
 
     @objc private func onPasswordsAutoFillClicked() {
         guard let targetField: NSView = secretField ?? usernameField else { return }
-        requestTextInputFocus()
+        panel?.makeKeyAndOrderFront(nil)
         panel?.makeFirstResponder(targetField)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
             guard let self, let field: NSView = self.secretField ?? self.usernameField else { return }
@@ -5040,7 +5050,8 @@ final class IslandDaemon {
                             defaultRemember: defaultRemember,
                             rememberLabel: rememberLabel,
                             availableOAuth: availOAuth,
-                            hasPasskey: hasPasskey
+                            hasPasskey: hasPasskey,
+                            appIcon: domain == nil ? SiteLogoView.appIcon(named: app) : nil
                         ),
                         completion: done
                     )
@@ -5510,7 +5521,44 @@ func runDemo(_ kind: String) -> Never {
     exit(0)
 }
 
-// Render a 2x Retina storyboard PNG of the real Swift AppKit Notch Island views across all 4 states & harnesses.
+private extension NotchIslandController {
+    func checkCredentialInput(_ identity: AgentIdentity, check: (String, Bool, String) -> Void) {
+        let icon = NSImage(size: NSSize(width: 32, height: 32))
+        let request = InteractiveRequest(identity: identity, kind: .credential(
+            kind: "api_key", title: "Enter a test key", subtitle: "", badge: "Example", usernameHint: "",
+            canShow: false, defaultRemember: true, rememberLabel: "Remember for Example",
+            availableOAuth: [], hasPasskey: false, appIcon: icon)) { _ in }
+        enqueue(request)
+        guard let panel, let host = contentHost else { return check("credential panel", false, "missing") }
+        defer {
+            cancel(id: request.id)
+            check("closing the credential prompt releases the editor",
+                  !panel.canBecomeKey && !credentialPinned && !(panel.firstResponder is NSTextView),
+                  "can become key \(panel.canBecomeKey), pinned \(credentialPinned)")
+        }
+        func hasIcon() -> Bool { host.subviews.contains { ($0 as? NSImageView)?.image === icon } }
+        check("the compact prompt shows the app icon and leaves the keyboard alone",
+              hasIcon() && !panel.canBecomeKey, "icon \(hasIcon()), can become key \(panel.canBecomeKey)")
+        renderCredential(request, expanded: true)
+        let labels = host.subviews.compactMap { ($0 as? NSTextField)?.stringValue }
+        check("the expanded prompt shows the app icon and UCU without the session",
+              hasIcon() && labels.contains("UCU") && !labels.contains(identity.agent),
+              labels.filter { !$0.isEmpty }.joined(separator: ", "))
+        guard let field = secretField, let remember = rememberCheck, panel.makeFirstResponder(field),
+              let editor = field.currentEditor() as? NSTextView else {
+            return check("secure field editor", false, "missing")
+        }
+        check("only the field and its editor can take the keyboard on click",
+              panel.canBecomeKey && panel.becomesKeyOnlyIfNeeded && field.needsPanelToBecomeKey
+                && editor.needsPanelToBecomeKey && !remember.needsPanelToBecomeKey && !credentialPinned,
+              "can become key \(panel.canBecomeKey), only if needed \(panel.becomesKeyOnlyIfNeeded)")
+        NotificationCenter.default.post(name: NSWindow.didBecomeKeyNotification, object: panel)
+        editor.insertText("abc", replacementRange: NSRange(location: NSNotFound, length: 0))
+        check("editing pins the prompt even when the editor already owns the click",
+              credentialPinned && field.stringValue.count == 3, "pinned \(credentialPinned), length \(field.stringValue.count)")
+    }
+}
+
 /// Checks, with nothing put on a screen, what a picture can't show: how the island answers a run of events. It
 /// prints one line for each check and exits with 1 when one fails.
 func selfTest() -> Never {
@@ -5672,6 +5720,8 @@ func selfTest() -> Never {
     let uses = stand.subviews.compactMap { $0 as? PillButton }.filter { $0.toolTip == nil }.map(\.tag).sorted()
     check("each account has its own button", uses == [0, 1, 2, 3] && drawn4.height > 200,
           "\(uses), \(Int(drawn4.height)) high")
+
+    controller.checkCredentialInput(who, check: check)
 
     func card(_ recording: String) -> PermissionCard {
         PermissionCard(sessionId: "s", identity: who, host: "Terminal", rows: [
