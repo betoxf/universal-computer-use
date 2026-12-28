@@ -25,6 +25,18 @@ fn a_non_dangerous_combo_is_never_blocked() {
     )));
 }
 
+#[test]
+fn side_specific_modifiers_block_the_same_shortcuts_as_their_generic_names() {
+    assert!(is_blocked(&combo("f4", vec![Modifier::LeftAlt])), "lalt+f4");
+    assert!(is_blocked(&combo("l", vec![Modifier::LeftMeta])), "lcmd+l");
+    assert!(is_blocked(&combo("l", vec![Modifier::RightMeta])), "rcmd+l");
+    assert!(is_blocked(&combo(
+        "esc",
+        vec![Modifier::LeftCtrl, Modifier::RightShift]
+    )));
+    assert!(!is_blocked(&combo("c", vec![Modifier::LeftCtrl])));
+}
+
 /// The Secure Attention Sequence is not presented as guarded: `SendInput`
 /// cannot synthesize it, so claiming to block it would be dishonest.
 #[test]

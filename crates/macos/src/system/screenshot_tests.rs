@@ -1,6 +1,6 @@
 use super::imp::{
-    display_args, map_screencapture_error, run_screencapture, validate_pixel_count,
-    validate_png_size, verify_display_identity, window_args,
+    display_args, explain_off_space, map_screencapture_error, run_screencapture,
+    validate_pixel_count, validate_png_size, verify_display_identity, window_args,
 };
 use agent_desktop_core::{Deadline, DisplayInfo, ErrorCode, Rect};
 use std::ffi::OsString;
@@ -110,4 +110,19 @@ fn display(id: &str, scale: f64) -> DisplayInfo {
         is_primary: id == "100",
         scale,
     }
+}
+
+#[test]
+fn only_an_internal_failure_of_an_off_space_window_is_explained() {
+    let internal = || agent_desktop_core::AdapterError::internal("screencapture exited with error");
+
+    let explained = explain_off_space(internal(), true);
+    assert_eq!(explained.code, ErrorCode::ActionFailed);
+    assert!(explained.message.contains("another Space"));
+    assert_eq!(
+        explain_off_space(internal(), false).code,
+        ErrorCode::Internal
+    );
+    let denied = agent_desktop_core::AdapterError::new(ErrorCode::PermDenied, "denied");
+    assert_eq!(explain_off_space(denied, true).code, ErrorCode::PermDenied);
 }

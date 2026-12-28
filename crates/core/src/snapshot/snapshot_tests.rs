@@ -16,13 +16,13 @@ fn node(role: &str) -> AccessibilityNode {
 fn run_config(compact: bool, interactive_only: bool) -> RefAllocConfig<'static> {
     RefAllocConfig {
         capture: None,
-        options: crate::refs::ref_alloc_options::RefAllocOptions {
+        options: crate::refs::ref_alloc_config::RefAllocOptions {
             include_bounds: false,
             interactive_only,
             compact,
             force_renderer_accessibility: false,
         },
-        source: crate::refs::ref_alloc_source::RefAllocSource {
+        source: crate::refs::ref_alloc_config::RefAllocSource {
             pid: crate::ProcessId::new(1),
             app: Some("Test"),
             window_id: None,
@@ -31,7 +31,7 @@ fn run_config(compact: bool, interactive_only: bool) -> RefAllocConfig<'static> 
             process_instance: Some("test-instance"),
             surface: crate::adapter::SnapshotSurface::Window,
         },
-        scope: crate::refs::ref_alloc_scope::RefAllocScope {
+        scope: crate::refs::ref_alloc_config::RefAllocScope {
             root_ref_id: None,
             path_prefix: &[],
         },
@@ -236,7 +236,7 @@ fn test_skeleton_named_container_gets_ref() {
     let entry = refmap
         .get(result.children[0].ref_id.as_deref().unwrap())
         .unwrap();
-    assert!(entry.identity.unique_at_capture);
+    assert!(entry.identity.proof.is_unique());
     assert!(entry.capabilities.available_actions.is_empty());
 }
 
@@ -265,13 +265,13 @@ fn test_skeleton_anchor_suppressed_in_drilldown() {
     let mut refmap = RefMap::new();
     let config = RefAllocConfig {
         capture: None,
-        options: crate::refs::ref_alloc_options::RefAllocOptions {
+        options: crate::refs::ref_alloc_config::RefAllocOptions {
             include_bounds: false,
             interactive_only: false,
             compact: false,
             force_renderer_accessibility: false,
         },
-        source: crate::refs::ref_alloc_source::RefAllocSource {
+        source: crate::refs::ref_alloc_config::RefAllocSource {
             pid: crate::ProcessId::new(1),
             app: Some("Test"),
             window_id: None,
@@ -280,7 +280,7 @@ fn test_skeleton_anchor_suppressed_in_drilldown() {
             process_instance: Some("test-instance"),
             surface: crate::adapter::SnapshotSurface::Window,
         },
-        scope: crate::refs::ref_alloc_scope::RefAllocScope {
+        scope: crate::refs::ref_alloc_config::RefAllocScope {
             root_ref_id: Some("@e3"),
             path_prefix: &[],
         },
@@ -350,13 +350,13 @@ fn test_skeleton_fixture_matches_golden() {
 
     let config = RefAllocConfig {
         capture: None,
-        options: crate::refs::ref_alloc_options::RefAllocOptions {
+        options: crate::refs::ref_alloc_config::RefAllocOptions {
             include_bounds: false,
             interactive_only: false,
             compact: false,
             force_renderer_accessibility: false,
         },
-        source: crate::refs::ref_alloc_source::RefAllocSource {
+        source: crate::refs::ref_alloc_config::RefAllocSource {
             pid: crate::ProcessId::new(42),
             app: Some("Fixture"),
             window_id: None,
@@ -365,7 +365,7 @@ fn test_skeleton_fixture_matches_golden() {
             process_instance: Some("test-instance"),
             surface: crate::adapter::SnapshotSurface::Window,
         },
-        scope: crate::refs::ref_alloc_scope::RefAllocScope {
+        scope: crate::refs::ref_alloc_config::RefAllocScope {
             root_ref_id: None,
             path_prefix: &[],
         },

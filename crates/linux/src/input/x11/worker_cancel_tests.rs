@@ -2,8 +2,8 @@ use super::{check_alive, run_step};
 use crate::input::keyboard::keymap_edit::KeymapEdit;
 use crate::input::release_guard::ReleaseGuard;
 use crate::input::step::Step;
-use crate::input::x11::fake_sink::{FakeSink, deadline, events};
 use crate::input::x11::progress::Progress;
+use crate::input::x11::seam_log_tests::{Logged, deadline};
 
 #[test]
 fn cancellation_after_the_alive_check_prevents_every_kind_of_first_send() {
@@ -22,10 +22,11 @@ fn cancellation_after_the_alive_check_prevents_every_kind_of_first_send() {
             keysyms: vec![0x1234; 2],
         }),
     ] {
-        let mut fake = FakeSink::new();
+        let logged = Logged::start();
+        let mut sink = logged.sink();
         let progress = Progress::default();
         let deadline = deadline(30_000);
-        let mut guard = ReleaseGuard::new(&mut fake);
+        let mut guard = ReleaseGuard::new(&mut sink);
         check_alive(deadline, &progress, 0).unwrap();
         progress.cancel();
 
@@ -35,6 +36,9 @@ fn cancellation_after_the_alive_check_prevents_every_kind_of_first_send() {
 
         assert_eq!(error.code, agent_desktop_core::ErrorCode::Timeout);
         assert!(!progress.has_started());
-        assert!(events(&fake).is_empty(), "sent {step:?} after cancellation");
+        assert!(
+            logged.events().is_empty(),
+            "sent {step:?} after cancellation"
+        );
     }
 }

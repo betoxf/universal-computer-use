@@ -1,18 +1,15 @@
-use crate::AppError;
 pub(crate) use crate::RefEntry;
+use crate::{AppError, refs::ref_map_wire::RefMapWire};
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 use std::cell::RefCell;
-use std::collections::HashMap;
-use std::collections::HashSet;
-use std::collections::hash_map::RandomState;
+use std::collections::{HashMap, HashSet, hash_map::RandomState};
 use std::hash::BuildHasher;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub type RefPath = SmallVec<[usize; 8]>;
-
 pub(crate) const MAX_REFMAP_BYTES: u64 = 1_048_576;
 static SNAPSHOT_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -38,6 +35,7 @@ pub fn validate_ref_id(ref_id: &str) -> Result<(), AppError> {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(into = "RefMapWire", try_from = "RefMapWire")]
 pub struct RefMap {
     inner: HashMap<String, RefEntry>,
     counter: u32,
@@ -59,15 +57,15 @@ impl RefMap {
     pub(crate) fn try_allocate_observed(
         &mut self,
         entry: RefEntry,
-    ) -> Result<crate::refs::ref_allocation::RefAllocation, AppError> {
+    ) -> Result<crate::refs::ref_alloc_config::RefAllocation, AppError> {
         if !crate::Role::is_canonical(&entry.identity.role) || entry.identity.role == "unknown" {
-            return Ok(crate::refs::ref_allocation::RefAllocation::SkippedInvalidRole);
+            return Ok(crate::refs::ref_alloc_config::RefAllocation::SkippedInvalidRole);
         }
         if crate::refs::refs_validate::validate_ref_entry(&entry).is_err() {
-            return Ok(crate::refs::ref_allocation::RefAllocation::SkippedInvalidEntry);
+            return Ok(crate::refs::ref_alloc_config::RefAllocation::SkippedInvalidEntry);
         }
         self.allocate_validated(entry)
-            .map(crate::refs::ref_allocation::RefAllocation::Allocated)
+            .map(crate::refs::ref_alloc_config::RefAllocation::Allocated)
     }
 
     fn allocate_validated(&mut self, entry: RefEntry) -> Result<String, AppError> {
@@ -165,12 +163,9 @@ impl RefMap {
     pub(crate) fn serialize_with_size_check(&self) -> Result<String, AppError> {
         self.validate()?;
         let json = serde_json::to_string(self)?;
-        if json.len() as u64 > MAX_REFMAP_BYTES {
-            return Err(crate::AdapterError::internal("RefMap exceeds 1MB size limit on write")
-                .with_suggestion(
-                    "Narrow the observation: snapshot with --skeleton, --max-depth, or --root @ref, or use find with a tighter query or --limit",
-                )
-                .into());
+        let serialized_bytes = json.len() as u64;
+        if serialized_bytes > MAX_REFMAP_BYTES {
+            return Err(refmap_cap::tree_too_large(self, serialized_bytes).into());
         }
         Ok(json)
     }
@@ -249,7 +244,6 @@ fn base36(mut value: u64) -> String {
         let pad = MIN_LEN - digits;
         i -= pad;
     }
-
     String::from_utf8_lossy(&buf[i..]).into_owned()
 }
 
@@ -345,7 +339,7 @@ fn validate_home_dir(home: &Path) -> bool {
     if !meta.is_dir() {
         return false;
     }
-    crate::storage::state_root::is_owned_by_current_user(&meta)
+    crate::storage::state_root::portable_directory_owner_matches(home, &meta).unwrap_or(true)
 }
 
 #[cfg(test)]
@@ -357,12 +351,9 @@ pub(crate) fn home_override_active() -> bool {
     HOME_OVERRIDE.with(|cell| cell.borrow().is_some())
 }
 
+pub(crate) mod identity_proof;
 pub mod ref_alloc;
 pub(crate) mod ref_alloc_config;
-pub(crate) mod ref_alloc_options;
-pub(crate) mod ref_alloc_scope;
-pub(crate) mod ref_alloc_source;
-pub(crate) mod ref_allocation;
 pub(crate) mod ref_capabilities;
 pub(crate) mod ref_capture_proof;
 pub(crate) mod ref_entry;
@@ -371,14 +362,18 @@ pub(crate) mod ref_full_predicate;
 pub(crate) mod ref_geometry;
 pub mod ref_identity;
 pub(crate) mod ref_identity_match;
+pub(crate) mod ref_landing;
 pub(crate) mod ref_live_predicate;
+pub(crate) mod ref_map_wire;
 pub(crate) mod ref_process;
 pub(crate) mod ref_resolve_deadline;
 pub(crate) mod ref_root_read;
 pub(crate) mod ref_scope;
+pub(crate) mod ref_scope_resolve;
 pub(crate) mod ref_skeleton_anchors;
 pub(crate) mod ref_source;
 pub(crate) mod ref_token;
+pub(crate) mod refmap_cap;
 pub(crate) mod refs_lock;
 pub mod refs_store;
 #[cfg(test)]
@@ -386,14 +381,15 @@ pub(crate) mod refs_test_support;
 pub(crate) mod refs_validate;
 pub(crate) mod resolve_attempt_outcome;
 pub mod resolve_errors;
+pub mod resolve_retry;
 pub mod resolve_saved_ref;
+pub(crate) mod scope_chain;
 #[cfg(test)]
 #[path = "refs_serde_tests.rs"]
 mod serde_tests;
 #[cfg(test)]
-#[path = "refs_tests.rs"]
-mod tests;
-
-#[cfg(test)]
 #[path = "refs_size_tests.rs"]
 mod size_tests;
+#[cfg(test)]
+#[path = "refs_tests.rs"]
+mod tests;

@@ -2,12 +2,14 @@ use agent_desktop_core::{AdapterError, DeliverySemantics, ErrorCode};
 use serde_json::json;
 
 use super::Request;
-use super::standing::Standing;
-use crate::system::x11::control::control_error::ControlError;
-use crate::system::x11::window::toplevel::Toplevel;
-use crate::system::x11::window::window_kind::WindowKind;
+use crate::system::menu::menu_surface::NestedDialogs;
+use crate::system::window::toplevel_hint::HintMatch;
+use crate::system::x11::control::ControlError;
+use crate::system::x11::protocol::Toplevel;
+use crate::system::x11::protocol::WindowKind;
 
-const RESIDENT: &str = "The app has no open window and may stay resident after its last window closes. Use --force to end the process.";
+const NO_WINDOW: &str = "The app has no open window and may stay resident after its last window closes. Use --force to end the process.";
+const EXITING: &str = "The close request was delivered and every window of the app closed, but the process was still exiting or stays resident when the wait ended. Do not use --force yet: run 'list-apps' to see whether it is gone, because 'wait --event app-terminated' cannot see an exit that already happened. Use --force only if the app is still listed after a second 'list-apps'.";
 const PROMPT: &str = "A prompt, such as one asking to save, may be open. Answer it in the app, or use --force, which discards unsaved work.";
 const FORCE: &str =
     "Retry with --force to end the process without a close request; it discards unsaved work.";
@@ -25,6 +27,17 @@ pub(super) fn protected(identifier: &str) -> AdapterError {
         "Target a regular application; processes the desktop session needs are never closed.",
     )
     .with_disposition(DeliverySemantics::not_delivered())
+}
+
+pub(super) fn unproven(request: &Request<'_>) -> AdapterError {
+    refused(
+        ErrorCode::ActionNotSupported,
+        "The session process ownership could not be proven",
+    )
+    .with_suggestion(
+        "Close only an application this tool launched or one that shows a window; otherwise end it from the session.",
+    )
+    .with_details(json!({ "app": request.name, "pid": request.pid }))
 }
 
 pub(super) fn missing_token(request: &Request<'_>) -> AdapterError {
@@ -55,17 +68,34 @@ pub(super) fn no_route(request: &Request<'_>) -> AdapterError {
     .with_details(json!({ "app": request.name, "pid": request.pid }))
 }
 
+fn wayland_details(request: &Request<'_>) -> serde_json::Value {
+    let mut details = HintMatch::None.refusal_details();
+    details.insert("cause".to_owned(), json!("wayland_session"));
+    details.insert("app".to_owned(), json!(request.name));
+    details.insert("pid".to_owned(), json!(request.pid));
+    serde_json::Value::Object(details)
+}
+
 pub(super) fn wayland_session(request: &Request<'_>) -> AdapterError {
     refused(
         ErrorCode::ActionNotSupported,
         "A Wayland compositor has no close request for another client's window",
     )
     .with_suggestion(FORCE)
-    .with_details(json!({
-        "cause": "wayland_session",
-        "app": request.name,
-        "pid": request.pid,
-    }))
+    .with_details(wayland_details(request))
+}
+
+pub(super) fn wayland_headless_graceful(request: &Request<'_>) -> AdapterError {
+    agent_desktop_core::foreground_denied(
+        "Closing an application gracefully on Wayland cannot monitor or return focus if a save prompt opens, which the interaction policy does not allow",
+        "wayland_focus_unmonitored",
+        "close-app",
+        request.policy,
+    )
+    .with_suggestion(format!(
+        "{} Or use --force to end the process without a close request.",
+        agent_desktop_core::headed_mode_suggestion("may raise a save prompt that takes focus")
+    ))
 }
 
 pub(super) fn windowless(request: &Request<'_>) -> AdapterError {
@@ -76,7 +106,7 @@ pub(super) fn windowless(request: &Request<'_>) -> AdapterError {
             request.pid
         ),
     )
-    .with_suggestion(RESIDENT)
+    .with_suggestion(NO_WINDOW)
     .with_details(json!({ "app": request.name, "pid": request.pid }))
 }
 
@@ -97,6 +127,70 @@ pub(super) fn unavailable(request: &Request<'_>) -> AdapterError {
     )
     .with_suggestion(FORCE)
     .with_details(json!({ "app": request.name, "pid": request.pid }))
+}
+
+/// The dialogs drawn inside the process's windows could not be read, so
+/// whether a prompt is open is unknown. No close request is sent on a guess:
+/// one can answer the prompt for the user.
+pub(super) fn dialogs_unknown(request: &Request<'_>) -> AdapterError {
+    refused(
+        ErrorCode::ActionFailed,
+        format!(
+            "Process {} could not be checked for open dialogs, so no close request was sent",
+            request.pid
+        ),
+    )
+    .with_suggestion(
+        "The app's windows could not be read in full in time, so a save prompt could not be ruled out. Close its windows through their own controls, or use --force only if losing unsaved work is acceptable",
+    )
+    .with_details(json!({
+        "cause": "dialogs_unknown",
+        "app": request.name,
+        "pid": request.pid,
+    }))
+}
+
+/// One read of what a process shows that a close request must not answer: its
+/// top-level windows, and the titles of the dialogs drawn inside them, which no
+/// list of top-level windows holds. `nested` is `None` when that read failed,
+/// so the presence of a dialog inside a window is unknown rather than absent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Standing {
+    pub(super) windows: Vec<Toplevel>,
+    pub(super) nested: Option<NestedDialogs>,
+}
+
+impl Standing {
+    /// A read whose deadline ran out is the command's own timeout, not an
+    /// unknown dialog state; every other failure leaves `nested` unknown.
+    pub(super) fn from_reads(
+        windows: Vec<Toplevel>,
+        nested: Result<NestedDialogs, AdapterError>,
+    ) -> Result<Self, AdapterError> {
+        let nested = match nested {
+            Ok(dialogs) => Some(dialogs),
+            Err(error) if error.code == ErrorCode::Timeout => return Err(error),
+            Err(_) => None,
+        };
+        Ok(Self { windows, nested })
+    }
+
+    pub(super) fn nested_titles(&self) -> &[String] {
+        self.nested
+            .as_ref()
+            .map(|nested| nested.titles.as_slice())
+            .unwrap_or(&[])
+    }
+
+    pub(super) fn has_dialog(&self) -> bool {
+        !self.nested_titles().is_empty() || self.windows.iter().any(is_dialog)
+    }
+
+    pub(super) fn dialogs_unknown(&self) -> bool {
+        self.nested
+            .as_ref()
+            .is_none_or(|nested| !nested.complete && nested.titles.is_empty())
+    }
 }
 
 pub(super) fn is_dialog(window: &Toplevel) -> bool {
@@ -121,7 +215,7 @@ pub(super) fn dialog_pending(
         .iter()
         .filter(|window| is_dialog(window))
         .map(|window| window.title.as_str())
-        .chain(standing.nested.iter().map(String::as_str))
+        .chain(standing.nested_titles().iter().map(String::as_str))
         .collect();
     let dialogs = titles.len();
     let delivery = if sent {
@@ -129,15 +223,7 @@ pub(super) fn dialog_pending(
     } else {
         DeliverySemantics::not_delivered()
     };
-    AdapterError::new(
-        ErrorCode::ActionFailed,
-        format!(
-            "Process {} has {dialogs} open dialog(s), so no close request was sent to them",
-            request.pid
-        ),
-    )
-    .with_suggestion(PROMPT)
-    .with_details(json!({
+    let details = json!({
         "cause": "dialog_pending",
         "app": request.name,
         "pid": request.pid,
@@ -145,8 +231,22 @@ pub(super) fn dialog_pending(
         "dialogs": dialogs,
         "dialog_titles": titles,
         "dialog": titles.first(),
-    }))
-    .with_disposition(delivery)
+    });
+    let message = if sent {
+        format!(
+            "Process {} answered the close request with {dialogs} open dialog(s), which were left open",
+            request.pid
+        )
+    } else {
+        format!(
+            "Process {} has {dialogs} open dialog(s), so no close request was sent to them",
+            request.pid
+        )
+    };
+    AdapterError::new(ErrorCode::ActionFailed, message)
+        .with_suggestion(PROMPT)
+        .with_details(details)
+        .with_disposition(delivery)
 }
 
 pub(super) fn waited_out(
@@ -164,7 +264,7 @@ pub(super) fn waited_out(
         let dialogs = dialogs_in(windows);
         details["windows_remaining"] = json!(windows.len() - dialogs);
         details["dialogs"] = json!(dialogs);
-        error = error.with_suggestion(if windows.is_empty() { RESIDENT } else { PROMPT });
+        error = error.with_suggestion(if windows.is_empty() { EXITING } else { PROMPT });
     }
     error
         .with_details(details)

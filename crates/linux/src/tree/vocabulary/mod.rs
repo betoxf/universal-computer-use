@@ -1,24 +1,18 @@
-pub(super) mod descriptor;
-pub(super) mod gtk_switch;
 pub(super) mod identity;
-pub(super) mod label_outcome;
 pub(super) mod label_read;
 pub(super) mod name_evidence;
-pub(super) mod placeholder;
 pub(crate) mod role_numbers;
-pub(super) mod role_table;
 pub(super) mod roles;
-pub(crate) mod state_bits;
-pub(super) mod states;
+pub(crate) mod states;
 
 use agent_desktop_core::{IdentifierEvidence, LocatorField, NodeDescriptor};
 
 use super::RawNode;
-use super::vocabulary::descriptor::descriptors;
-use super::vocabulary::identity::identifier_evidence;
-use super::vocabulary::label_outcome::LabelOutcome;
+use super::vocabulary::identity::{identifier_evidence, own_accessible_id, with_cell_position};
+use super::vocabulary::label_read::LabelOutcome;
+use super::vocabulary::name_evidence::descriptors;
 use super::vocabulary::name_evidence::name_fields;
-use super::vocabulary::placeholder::read_placeholder;
+use super::vocabulary::name_evidence::read_placeholder;
 use super::vocabulary::roles::resolve_role;
 use super::vocabulary::states::resolve_states;
 
@@ -39,26 +33,50 @@ pub(crate) fn resolve_vocabulary(
     node: &RawNode,
     label: &LabelOutcome,
     in_web_document: bool,
+    root_view_ids: bool,
 ) -> ResolvedVocabulary {
     let traits = &node.traits;
     let placeholder = read_placeholder(&node.properties, &traits.role, &node.attributes);
-    let (name, description) = name_fields(&node.properties, &traits.role, &placeholder, label);
+    let place = node.properties.grid.cell.as_ref();
+    let row_label = match (label, place) {
+        (LabelOutcome::Unlabelled, Some(place)) => Some(LabelOutcome::Text(place.row_text.clone())),
+        _ => None,
+    };
+    let (name, description, borrowed) = name_fields(
+        &node.properties,
+        &traits.role,
+        &placeholder,
+        row_label.as_ref().unwrap_or(label),
+    );
     ResolvedVocabulary {
         role: resolve_role(traits, &node.attributes),
         states: resolve_states(&traits.role, &traits.states),
         name,
         description,
-        identifiers: identifier_evidence(
-            &node.properties.accessible_id,
-            &node.attributes,
-            in_web_document,
-        ),
-        descriptor: descriptors(
-            &traits.role,
-            &traits.role_name,
-            &placeholder,
-            &node.attributes,
-            in_web_document,
-        ),
+        identifiers: with_cell_position(
+            identifier_evidence(
+                &own_accessible_id(&node.properties.accessible_id, place),
+                &node.attributes,
+                in_web_document,
+                root_view_ids,
+            ),
+            place,
+        )
+        .with_borrowed_name(borrowed),
+        descriptor: NodeDescriptor {
+            row_count: node.properties.grid.size.map(|(rows, _)| rows),
+            column_count: node.properties.grid.size.map(|(_, columns)| columns),
+            ..descriptors(
+                &traits.role,
+                &traits.role_name,
+                &placeholder,
+                &node.attributes,
+                in_web_document,
+            )
+        },
     }
 }
+
+#[cfg(test)]
+#[path = "grid_vocabulary_tests.rs"]
+mod grid_vocabulary_tests;

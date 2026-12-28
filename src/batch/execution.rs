@@ -1,6 +1,7 @@
 use agent_desktop_core::{
     AdapterError, AppError, Deadline, DeliverySemantics, ErrorCode, PermissionReport,
     PlatformAdapter, SignalBaseline, SignalFilter, context::CommandContext,
+    session::SessionManifestStamp,
 };
 use serde_json::{Value, json};
 
@@ -8,7 +9,7 @@ use crate::{cli::Commands, cli_args::batch::BatchArgs};
 
 use super::{
     bounded_json::serialized_size,
-    preparation::{MAX_BATCH_ENTRIES, MAX_BATCH_JSON_BYTES, PreparedCommand, prepare},
+    preparation::{MAX_BATCH_ENTRIES, MAX_BATCH_JSON_BYTES, ParsedBatch, PreparedCommand},
     result_entry::{MAX_BATCH_OUTPUT_BYTES, not_started_entry},
 };
 
@@ -18,10 +19,21 @@ pub(super) fn execute(
     permission_report: &PermissionReport,
     context: &CommandContext,
 ) -> Result<Value, AppError> {
+    let parsed = super::parse_and_validate(&args.commands_json)?;
+    execute_parsed(args, parsed, adapter, permission_report, context)
+}
+
+pub(super) fn execute_parsed(
+    args: BatchArgs,
+    parsed: ParsedBatch,
+    adapter: &dyn PlatformAdapter,
+    permission_report: &PermissionReport,
+    context: &CommandContext,
+) -> Result<Value, AppError> {
     let deadline = Deadline::after(args.timeout_ms)
         .map_err(|error| error.with_disposition(DeliverySemantics::not_delivered()))?;
     let batch_context = context.clone().with_inherited_deadline(deadline);
-    let mut commands = prepare(&args.commands_json, permission_report, &batch_context)?;
+    let mut commands = parsed.prepare(permission_report, &batch_context)?;
     let total = commands.len();
     let mut results = Vec::with_capacity(total);
     let mut results_bytes = 0;
@@ -29,6 +41,7 @@ pub(super) fn execute(
     let mut pending_baseline: Option<Result<SignalBaseline, AdapterError>> =
         context.event_baseline().cloned();
     let mut stopped = None;
+    let mut session_activity = SessionActivity::default();
 
     for index in 0..total {
         if deadline.is_expired() {
@@ -44,8 +57,10 @@ pub(super) fn execute(
 
         let current_baseline = pending_baseline.take();
 
-        if let Some(ended_session) = session_ended_for(&commands[index]) {
-            let error = batch_session_ended(index, &commands[index].name, &ended_session);
+        if let Some(session_id) = commands[index].context.session_id()
+            && session_activity.ended(session_id)
+        {
+            let error = batch_session_ended(index, &commands[index].name, session_id);
             push_small_entry(
                 &mut results,
                 &mut results_bytes,
@@ -100,10 +115,12 @@ pub(super) fn execute(
             .with_inherited_deadline(deadline)
             .with_event_baseline(current_baseline);
         let command = std::mem::replace(&mut commands[index].command, Commands::Version);
+        let redact = args.from_stdin && crate::cli_args::stdin::is_sensitive_text_command(&command);
+        let result = crate::dispatch::dispatch(command, adapter, permission_report, &item_context);
         let entry = super::result_entry::completed_entry(
             index,
             &commands[index].name,
-            crate::dispatch::dispatch(command, adapter, permission_report, &item_context),
+            crate::cli_args::stdin::redact_result(result, redact),
         );
         let failed = entry["ok"] != true;
         let (entry, oversized) = super::result_entry::bounded_completed_entry(
@@ -174,6 +191,42 @@ pub(super) fn execute(
     Ok(body)
 }
 
+/// Whether each session a batch has asked about has ended, with the manifest
+/// stamp that answer was read from. Another process can end a session in the
+/// middle of a batch, so an answer is reused only while the manifest file still
+/// carries the same stamp; a changed or unreadable stamp is read again.
+#[derive(Default)]
+struct SessionActivity {
+    ended: std::collections::HashMap<String, SessionAnswer>,
+}
+
+#[derive(Clone, Copy)]
+struct SessionAnswer {
+    stamp: Option<SessionManifestStamp>,
+    ended: bool,
+}
+
+impl SessionActivity {
+    fn ended(&mut self, session_id: &str) -> bool {
+        let stamp = SessionManifestStamp::read(session_id);
+        if stamp.is_some()
+            && let Some(answer) = self.ended.get(session_id)
+            && answer.stamp == stamp
+        {
+            return answer.ended;
+        }
+        let ended = manifest_says_ended(session_id);
+        self.ended
+            .insert(session_id.to_owned(), SessionAnswer { stamp, ended });
+        ended
+    }
+}
+
+fn manifest_says_ended(session_id: &str) -> bool {
+    agent_desktop_core::session::read_manifest(session_id)
+        .is_ok_and(|manifest| manifest.is_some_and(|manifest| manifest.ended_at.is_some()))
+}
+
 fn event_filter(command: &PreparedCommand) -> Option<SignalFilter> {
     match &command.command {
         Commands::Wait(args) if args.event.event.is_some() => Some(SignalFilter {
@@ -209,14 +262,6 @@ fn baseline_error(
     source.details = Some(details);
     source.disposition = DeliverySemantics::not_delivered();
     source.into()
-}
-
-fn session_ended_for(command: &PreparedCommand) -> Option<String> {
-    let session_id = command.context.session_id()?;
-    match agent_desktop_core::session::read_manifest(session_id) {
-        Ok(Some(manifest)) if manifest.ended_at.is_some() => Some(session_id.to_owned()),
-        _ => None,
-    }
 }
 
 fn batch_session_ended(index: usize, command: &str, session_id: &str) -> AppError {
@@ -257,3 +302,11 @@ fn push_small_entry(results: &mut Vec<Value>, used: &mut usize, entry: Value) {
 #[cfg(test)]
 #[path = "execution_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "session_activity_tests.rs"]
+mod session_activity_tests;
+
+#[cfg(test)]
+#[path = "stdin_redaction_tests.rs"]
+mod stdin_redaction_tests;

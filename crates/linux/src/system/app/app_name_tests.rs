@@ -6,7 +6,7 @@ fn facts(comm: &str, exe: Option<&str>) -> ProcessFacts {
         executable: None,
         comm: comm.to_owned(),
         exe_basename: exe.map(str::to_owned),
-        instance: "boot:1".to_owned(),
+        instance: "0123456789abcdef0123456789abcdef:1".to_owned(),
     }
 }
 
@@ -35,19 +35,36 @@ fn an_executable_deleted_while_it_runs_keeps_its_name() {
     assert_eq!(app_name(&facts("x", Some(" (deleted)"))), "x");
 }
 
-fn aliased(query: &str, process: &ProcessFacts, aliases: &[&str]) -> bool {
-    let aliases: Vec<String> = aliases.iter().map(|alias| (*alias).to_owned()).collect();
-    name_matches(query, &app_name(process), &aliases)
+#[test]
+fn a_foreign_peer_is_named_by_its_verified_bus_instance() {
+    let process = ProcessFacts {
+        executable: None,
+        comm: "gnome-calculator".to_owned(),
+        exe_basename: Some("gnome-calculator".to_owned()),
+        instance: "bus:guid::1.5".to_owned(),
+    };
+    assert_eq!(app_name(&process), "bus:guid::1.5");
 }
 
 #[test]
-fn an_alias_matches_exactly_ignoring_case_and_never_renames_the_app() {
-    let files = facts("nautilus", Some("nautilus"));
-    assert!(aliased("Files", &files, &["Files"]));
-    assert!(aliased("files", &files, &["Files"]));
-    assert!(aliased("nautilus", &files, &["Files"]));
-    assert!(!aliased("Files", &files, &[]));
-    assert!(!aliased("File", &files, &["Files"]));
-    assert!(!aliased("Files Helper", &files, &["Files"]));
-    assert_eq!(app_name(&files), "nautilus");
+fn aliases_of_identity_reads_the_desktop_names_an_executable_answers_to() {
+    let index = AliasIndex::build(
+        &[(
+            "owned".to_owned(),
+            "[Desktop Entry]\nType=Application\nName=Owned App\nExec=/bin/sleep owned.py\n"
+                .to_owned(),
+        )],
+        &[],
+    );
+    let sleep = std::fs::canonicalize("/bin/sleep").expect("sleep");
+    let identity = |script: &str| ExecutableIdentity {
+        executable: sleep.clone(),
+        argv: Some(vec!["/bin/sleep".into(), script.into()]),
+    };
+    assert_eq!(
+        aliases_of_identity(&index, Some(&identity("owned.py"))),
+        ["Owned App", "owned"]
+    );
+    assert!(aliases_of_identity(&index, Some(&identity("other.py"))).is_empty());
+    assert!(aliases_of_identity(&index, None).is_empty());
 }

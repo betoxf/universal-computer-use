@@ -1,19 +1,21 @@
-use std::time::Duration;
-
-use agent_desktop_core::{
-    AdapterError, Deadline, ErrorCode, InteractionLease, InteractionPolicy, MouseButton, Rect,
-    WindowInfo, WindowState,
-};
-use serde_json::json;
-
-use super::container::{Landmark, locate_anchor};
+use super::container::{Landmark, is_container_unproven, locate_anchor};
 use super::identity::{ShellRoot, find_root};
 use super::kinds::{ShellKind, title_of};
 use crate::input::deliver::ensure_headed_click_policy;
 use crate::input::physical::target_pointer::click_shell;
-use crate::system::shell::anchor::Anchor;
-use crate::system::shell::located::Located;
-use crate::system::{SharedBus, process::process_facts, window::window_id};
+use crate::system::SharedBus;
+use crate::system::bus::window_id;
+use crate::system::process::consent_surface::refuse_consent_surface;
+use crate::system::process::process_facts;
+use crate::system::shell::kinds::{Anchor, Located};
+use crate::tree::AtspiElement;
+use agent_desktop_core::{
+    Action, ActionRequest, ActionResult, ActionStep, AdapterError, Deadline, ErrorCode,
+    InteractionLease, InteractionPolicy, MouseButton, Point, Rect, StepMechanism, SurfaceOpening,
+    WindowInfo, WindowState,
+};
+use serde_json::json;
+use std::time::Duration;
 
 const POLL: Duration = Duration::from_millis(40);
 
@@ -23,12 +25,32 @@ pub(crate) enum Opened {
     Opened,
 }
 
+impl Opened {
+    pub(crate) fn opening(self, window: WindowInfo) -> SurfaceOpening {
+        match self {
+            Self::Adopted => SurfaceOpening::Present(window),
+            Self::Opened => SurfaceOpening::Raised(window),
+        }
+    }
+}
+
 fn opener_of(kind: ShellKind) -> Option<Anchor> {
     match kind {
         ShellKind::MessageList => Some(Anchor::Landmark(Landmark::DateMenu)),
         ShellKind::SystemMenu => Some(Anchor::SystemButton),
         ShellKind::Dock | ShellKind::Tray => None,
     }
+}
+
+pub(super) fn container_of(
+    bus: &SharedBus,
+    kind: ShellKind,
+    deadline: Deadline,
+) -> Result<(ShellRoot, Located), AdapterError> {
+    let root = find_root(bus, deadline)?;
+    let anchor = Anchor::Landmark(container_landmark(kind));
+    let located = locate_anchor(bus, &root, anchor, deadline)?;
+    Ok((root, located))
 }
 
 pub(super) fn container_landmark(kind: ShellKind) -> Landmark {
@@ -216,8 +238,7 @@ impl Surface for LiveSurface<'_> {
     }
 
     fn window(&self, kind: ShellKind, deadline: Deadline) -> Result<WindowInfo, AdapterError> {
-        let anchor = Anchor::Landmark(container_landmark(kind));
-        let (root, located) = self.located(anchor, deadline)?;
+        let (root, located) = container_of(self.bus, kind, deadline)?;
         window_info(kind, &root, &located)
     }
 
@@ -248,17 +269,15 @@ pub(crate) fn is_showing(
     kind: ShellKind,
     deadline: Deadline,
 ) -> Result<bool, AdapterError> {
-    let anchor = Anchor::Landmark(container_landmark(kind));
-    let root = find_root(bus, deadline)?;
-    let located = locate_anchor(bus, &root, anchor, deadline)?;
-    Ok(showing_of(kind, &located))
+    match container_of(bus, kind, deadline) {
+        Ok((_, located)) => Ok(showing_of(kind, &located)),
+        Err(error) if kind == ShellKind::MessageList && is_container_unproven(&error) => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 /// Visibility belongs to the structurally identified container.
-pub(super) fn showing_of(
-    kind: ShellKind,
-    located: &crate::system::shell::located::Located,
-) -> bool {
+pub(super) fn showing_of(kind: ShellKind, located: &crate::system::shell::kinds::Located) -> bool {
     match kind {
         ShellKind::MessageList => located.container.showing,
         ShellKind::SystemMenu => located.anchor.showing,
@@ -266,6 +285,47 @@ pub(super) fn showing_of(
     }
 }
 
+fn button_of(action: &Action) -> Option<MouseButton> {
+    match action {
+        Action::Click => Some(MouseButton::Left),
+        Action::RightClick => Some(MouseButton::Right),
+        _ => None,
+    }
+}
+
+/// Delivers a click on a shell control through the shell pointer path, which
+/// every display backend supports, so a shell ref never meets the generic
+/// pointer refusal of a backend that cannot aim at an ordinary window.
+pub(crate) fn deliver(
+    bus: &SharedBus,
+    element: &AtspiElement,
+    request: &ActionRequest,
+    lease: &InteractionLease,
+) -> Option<Result<ActionResult, AdapterError>> {
+    deliver_with(&request.action, |button| {
+        refuse_consent_surface(element.pid(), lease.deadline())?;
+        click_shell(bus, element, button, request.policy, lease)
+    })
+}
+
+pub(super) fn deliver_with(
+    action: &Action,
+    click: impl FnOnce(MouseButton) -> Result<Point, AdapterError>,
+) -> Option<Result<ActionResult, AdapterError>> {
+    let button = button_of(action)?;
+    Some(click(button).map(|_| {
+        let step =
+            ActionStep::succeeded("shell-pointer").with_mechanism(StepMechanism::PhysicalSynthetic);
+        crate::input::held_sweep::with_release_details(ActionResult::from_execution(
+            action,
+            vec![step],
+        ))
+    }))
+}
+
+#[cfg(test)]
+#[path = "deliver_tests.rs"]
+mod deliver_tests;
 #[cfg(test)]
 #[path = "open_tests.rs"]
 mod tests;

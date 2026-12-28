@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 fn map(token: &str) -> RefMap {
     let node = serde_json::from_str(r#"{"role":"button","name":"Target"}"#).unwrap();
-    let source = crate::refs::ref_alloc_source::RefAllocSource {
+    let source = crate::refs::ref_alloc_config::RefAllocSource {
         pid: crate::ProcessId::new(42),
         app: Some("App"),
         window_id: Some("w-42"),

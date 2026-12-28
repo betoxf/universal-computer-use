@@ -12,7 +12,6 @@ mod imp {
     use std::path::{Path, PathBuf};
     use std::process::{Command, Output};
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::Instant;
 
     const SCREENCAPTURE: &str = "/usr/sbin/screencapture";
     const MAX_PNG_BYTES: u64 = 64 * 1024 * 1024;
@@ -116,10 +115,8 @@ mod imp {
             )
             .with_suggestion("Refresh the target with 'list-windows', then retry"));
         }
-        let verified = crate::system::window::window_resolve::resolve_capture_window(
-            window,
-            deadline_instant(deadline)?,
-        )?;
+        let verified =
+            crate::system::window::window_resolve::resolve_capture_window(window, deadline)?;
         let window_id = parse_window_id(&verified.id)?;
         let scale = crate::system::display::scale_for_bounds(verified.bounds, deadline)?;
         deadline.ensure_remaining()?;
@@ -129,12 +126,29 @@ mod imp {
                 args.insert(0, OsString::from("-o"));
             }
             Ok(args)
+        })
+        .map_err(|error| {
+            let off_space =
+                !crate::system::window::window_spaces::on_another_space(&[i64::from(window_id)])
+                    .is_empty();
+            explain_off_space(error, off_space)
         })?;
-        crate::system::window::window_resolve::resolve_capture_window(
-            &verified,
-            deadline_instant(deadline)?,
-        )?;
+        crate::system::window::window_resolve::resolve_capture_window(&verified, deadline)?;
         Ok(captured)
+    }
+
+    pub(super) fn explain_off_space(error: AdapterError, on_another_space: bool) -> AdapterError {
+        if error.code != ErrorCode::Internal || !on_another_space {
+            return error;
+        }
+        AdapterError::new(
+            ErrorCode::ActionFailed,
+            "The window is on another Space, which macOS does not capture",
+        )
+        .with_suggestion(
+            "Switch to the window's Space, then retry. A snapshot reads the window without switching.",
+        )
+        .with_platform_detail(error.message)
     }
 
     struct TempPng {
@@ -184,18 +198,14 @@ mod imp {
         command: &mut Command,
         deadline: Deadline,
     ) -> Result<Output, AdapterError> {
-        crate::system::process::run_with_deadline(
-            command,
-            "screencapture",
-            deadline_instant(deadline)?,
-        )
+        crate::system::process::run_with_deadline(command, "screencapture", deadline)
     }
 
     fn read_png(path: &Path, deadline: Deadline) -> Result<ImageBuffer, AdapterError> {
         deadline.ensure_remaining()?;
         let file = std::fs::OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(path)
             .map_err(|error| AdapterError::internal(format!("open screenshot: {error}")))?;
         let metadata = file
@@ -313,16 +323,6 @@ mod imp {
             .ok_or_else(|| {
                 AdapterError::new(ErrorCode::InvalidArgs, format!("Invalid window id: '{id}'"))
             })
-    }
-
-    fn deadline_instant(deadline: Deadline) -> Result<Instant, AdapterError> {
-        let remaining = deadline.remaining();
-        if remaining.is_zero() {
-            return Err(deadline.timeout_error());
-        }
-        Instant::now()
-            .checked_add(remaining)
-            .ok_or_else(|| AdapterError::new(ErrorCode::InvalidArgs, "deadline is out of range"))
     }
 }
 

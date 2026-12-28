@@ -1,7 +1,7 @@
 use agent_desktop_core::{Action, DeliverySemantics};
 
 use super::live_bench::Bench;
-use crate::tree::live::live_launch::{Launched, nonce};
+use crate::tree::test_support::live_launch::{Launched, nonce};
 
 const APP: &str = r#"
 import pathlib, sys
@@ -26,7 +26,7 @@ Gtk.main()
 "#;
 
 #[test]
-#[ignore = "drives GTK in scripts/private-session.sh --wm"]
+#[ignore = "drives GTK in tests/e2e-linux/session/private-session.sh --wm"]
 fn a_large_clamped_numeric_write_is_delivered_and_an_unchanged_one_is_refused() {
     let mut launched = Launched::new();
     let tag = nonce("large-value");
@@ -78,7 +78,7 @@ Gtk.main()
 "#;
 
 #[test]
-#[ignore = "drives GTK in scripts/private-session.sh --wm"]
+#[ignore = "drives GTK in tests/e2e-linux/session/private-session.sh --wm"]
 fn a_step_one_spin_commits_a_fraction_and_rejects_non_finite_input() {
     let mut launched = Launched::new();
     let tag = nonce("fraction");

@@ -25,8 +25,8 @@ fn node(role: &str, name: Option<&str>) -> AccessibilityNode {
     }
 }
 
-fn source(pid: u32) -> crate::refs::ref_alloc_source::RefAllocSource<'static> {
-    crate::refs::ref_alloc_source::RefAllocSource {
+fn source(pid: u32) -> crate::refs::ref_alloc_config::RefAllocSource<'static> {
+    crate::refs::ref_alloc_config::RefAllocSource {
         pid: crate::ProcessId::new(pid),
         app: None,
         window_id: None,
@@ -267,13 +267,13 @@ fn allocate_refs_skips_web_container_noise() {
     let mut refmap = RefMap::new();
     let config = RefAllocConfig {
         capture: None,
-        options: crate::refs::ref_alloc_options::RefAllocOptions {
+        options: crate::refs::ref_alloc_config::RefAllocOptions {
             include_bounds: true,
             interactive_only: true,
             ..Default::default()
         },
         source: source(7),
-        scope: crate::refs::ref_alloc_scope::RefAllocScope {
+        scope: crate::refs::ref_alloc_config::RefAllocScope {
             root_ref_id: None,
             path_prefix: &[],
         },
@@ -300,12 +300,12 @@ fn allocate_refs_records_structural_paths() {
     let mut refmap = RefMap::new();
     let config = RefAllocConfig {
         capture: None,
-        options: crate::refs::ref_alloc_options::RefAllocOptions {
+        options: crate::refs::ref_alloc_config::RefAllocOptions {
             include_bounds: true,
             interactive_only: false,
             ..Default::default()
         },
-        source: crate::refs::ref_alloc_source::RefAllocSource {
+        source: crate::refs::ref_alloc_config::RefAllocSource {
             pid: crate::ProcessId::new(7),
             app: Some("Finder"),
             window_id: Some("w-42"),
@@ -314,7 +314,7 @@ fn allocate_refs_records_structural_paths() {
             process_instance: Some("test-instance"),
             surface: crate::adapter::SnapshotSurface::Window,
         },
-        scope: crate::refs::ref_alloc_scope::RefAllocScope {
+        scope: crate::refs::ref_alloc_config::RefAllocScope {
             root_ref_id: None,
             path_prefix: &[],
         },
@@ -343,12 +343,12 @@ fn allocate_refs_keeps_bounds_hash_when_snapshot_hides_bounds() {
     let mut refmap = RefMap::new();
     let config = RefAllocConfig {
         capture: None,
-        options: crate::refs::ref_alloc_options::RefAllocOptions {
+        options: crate::refs::ref_alloc_config::RefAllocOptions {
             include_bounds: false,
             interactive_only: false,
             ..Default::default()
         },
-        source: crate::refs::ref_alloc_source::RefAllocSource {
+        source: crate::refs::ref_alloc_config::RefAllocSource {
             pid: crate::ProcessId::new(7),
             app: Some("Finder"),
             window_id: Some("w-42"),
@@ -357,7 +357,7 @@ fn allocate_refs_keeps_bounds_hash_when_snapshot_hides_bounds() {
             process_instance: Some("test-instance"),
             surface: crate::adapter::SnapshotSurface::Window,
         },
-        scope: crate::refs::ref_alloc_scope::RefAllocScope {
+        scope: crate::refs::ref_alloc_config::RefAllocScope {
             root_ref_id: None,
             path_prefix: &[],
         },

@@ -8,7 +8,7 @@ use crate::{
         ActionOps, InputOps, LiveElement, NativeHandle, ObservationOps, ScreenshotTarget, SystemOps,
     },
     context::CommandContext,
-    ref_action::{ResolvedRefAction, execute_resolved},
+    ref_action::{ResolvedRefAction, ref_action_test_support::execute_resolved},
     tree::element_state::ElementState,
 };
 use std::sync::atomic::{AtomicU32, Ordering};

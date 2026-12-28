@@ -2,11 +2,11 @@ use agent_desktop_core::{SnapshotSurface, WindowInfo, WindowState};
 
 use super::sheet_signals;
 use crate::system::process::process_facts::ProcessFacts;
-use crate::system::process::toolkit_id::ToolkitId;
 use crate::system::registry::listed_window::ListedWindow;
 use crate::system::registry::registry_app::{RegistryApp, assemble};
 use crate::system::x11::FrameFacts;
 use crate::tree::AtspiElement;
+use crate::tree::properties::toolkit_id::ToolkitId;
 
 fn app() -> RegistryApp {
     assemble(
@@ -15,7 +15,7 @@ fn app() -> RegistryApp {
             executable: None,
             comm: "calc".to_owned(),
             exe_basename: Some("calc".to_owned()),
-            instance: "boot:77".to_owned(),
+            instance: "0123456789abcdef0123456789abcdef:77".to_owned(),
         },
         Some(Some("Calculator".to_owned())),
         ToolkitId::default(),
@@ -24,13 +24,14 @@ fn app() -> RegistryApp {
 
 fn window(id: &str, title: &str, sheet: bool) -> ListedWindow {
     ListedWindow {
+        alert: false,
         app: 0,
         info: WindowInfo {
             id: id.to_owned(),
             title: title.to_owned(),
             app: "calc".to_owned(),
             pid: 77.into(),
-            process_instance: Some("boot:77".to_owned()),
+            process_instance: Some("0123456789abcdef0123456789abcdef:77".to_owned()),
             bounds: None,
             state: WindowState {
                 is_focused: false,
@@ -69,7 +70,10 @@ fn only_sheet_windows_become_signals_and_each_carries_its_identity() {
     assert_eq!(signal.title.as_deref(), Some("About"));
     assert_eq!(signal.app, "calc");
     assert_eq!(signal.pid.get(), 77);
-    assert_eq!(signal.process_instance, "boot:77");
+    assert_eq!(
+        signal.process_instance,
+        "0123456789abcdef0123456789abcdef:77"
+    );
 }
 
 #[test]
@@ -85,8 +89,8 @@ fn a_window_naming_a_missing_registry_entry_gives_no_signal() {
     assert!(sheet_signals(&[window("w-2", "About", true)], &[]).is_empty());
 }
 
-fn nested(id: &str, title: Option<&str>) -> crate::system::menu::nested_surface::Nested {
-    crate::system::menu::nested_surface::Nested {
+fn nested(id: &str, title: Option<&str>) -> crate::system::menu::menu_surface::Nested {
+    crate::system::menu::menu_surface::Nested {
         window: 0,
         id: id.to_owned(),
         title: title.map(str::to_owned),
@@ -94,9 +98,9 @@ fn nested(id: &str, title: Option<&str>) -> crate::system::menu::nested_surface:
 }
 
 fn scan(
-    found: Vec<crate::system::menu::nested_surface::Nested>,
-) -> crate::system::menu::surface_scan::NestedScan {
-    crate::system::menu::surface_scan::NestedScan {
+    found: Vec<crate::system::menu::menu_surface::Nested>,
+) -> crate::system::menu::surfaces::NestedScan {
+    crate::system::menu::surfaces::NestedScan {
         found,
         menus: Vec::new(),
         complete: true,
@@ -124,7 +128,7 @@ fn a_dialog_inside_a_window_is_one_sheet_signal_on_its_own_id() {
 #[test]
 fn a_menu_maps_its_own_identity() {
     let windows = [window("w-1.4-win", "Editor", false)];
-    let scan = |menus| crate::system::menu::surface_scan::NestedScan {
+    let scan = |menus| crate::system::menu::surfaces::NestedScan {
         found: Vec::new(),
         menus,
         complete: true,

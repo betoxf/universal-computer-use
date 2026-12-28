@@ -1,7 +1,8 @@
-use crate::system::x11::stacking::stacked_window::StackedWindow;
-use crate::system::x11::stacking::stacking_read::StackingRead;
-use crate::system::x11::stacking::stacking_snapshot::StackingSnapshot;
-use crate::system::x11::window::desktop_placement::DesktopPlacement;
+use crate::system::x11::X11Read;
+use crate::system::x11::protocol::DesktopPlacement;
+use crate::system::x11::stacking::decode::frame_rectangle;
+use crate::system::x11::stacking::types::StackedWindow;
+use crate::system::x11::stacking::types::StackingSnapshot;
 use crate::tree::Extents;
 
 /// Whether anything paints over a rectangle. `Unknown` is the absence of an
@@ -18,19 +19,6 @@ fn overlaps(left: Extents, right: Extents) -> bool {
         && right.x < left.x.saturating_add(left.width)
         && left.y < right.y.saturating_add(right.height)
         && right.y < left.y.saturating_add(left.height)
-}
-
-fn frame_of(window: &StackedWindow) -> Extents {
-    let left = i32::try_from(window.extents.left).unwrap_or(0);
-    let right = i32::try_from(window.extents.right).unwrap_or(0);
-    let top = i32::try_from(window.extents.top).unwrap_or(0);
-    let bottom = i32::try_from(window.extents.bottom).unwrap_or(0);
-    Extents {
-        x: window.client.x - left,
-        y: window.client.y - top,
-        width: window.client.width + left + right,
-        height: window.client.height + top + bottom,
-    }
 }
 
 /// Whether a managed window is painted now: mapped, not minimised and on the
@@ -61,8 +49,8 @@ fn above_target(snapshot: &StackingSnapshot, target_client: u32) -> Option<&[Sta
 /// override-redirect window above the target always counts. A window above
 /// whose desktop is unknown, or a target the snapshot does not list, leaves the
 /// answer unknown unless another window already covers.
-pub(crate) fn cover(read: &StackingRead, target_client: u32, rect: Extents) -> Cover {
-    let StackingRead::Ready(snapshot) = read else {
+pub(crate) fn cover(read: &X11Read<StackingSnapshot>, target_client: u32, rect: Extents) -> Cover {
+    let X11Read::Ready(snapshot) = read else {
         return Cover::Unknown;
     };
     let Some(above) = above_target(snapshot, target_client) else {
@@ -77,7 +65,7 @@ pub(crate) fn cover(read: &StackingRead, target_client: u32, rect: Extents) -> C
     }
     let mut unknown = false;
     for window in above {
-        if !overlaps(frame_of(window), rect) {
+        if !overlaps(frame_rectangle(window.client, Some(window.extents)), rect) {
             continue;
         }
         match is_shown(window, snapshot) {

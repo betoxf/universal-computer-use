@@ -132,6 +132,31 @@ def minimize_restore(ctx: LegContext) -> None:
         apps.stop(app)
 
 
+@implementation("lifecycle.minimize_headless_refusal")
+def minimize_headless_refusal(ctx: LegContext) -> None:
+    app = apps.launch(ctx.tier, "Calculator")
+    try:
+        window = _window_id(app)
+        read = lambda: is_hidden(_wm_state(ctx.tier, window))
+        before = read()
+        if before:
+            raise AssertionError("the fresh window was already minimized")
+        ctx.before("x11.minimized", before)
+        response = ctx.product(["minimize", "--window-id", window])
+        error = response.error or {}
+        if response.ok or error.get("code") != "POLICY_DENIED":
+            raise AssertionError(f"a headless minimize was not refused by policy: {response.raw}")
+        if error_delivery(response)["delivery"] != "not_delivered":
+            raise AssertionError("the policy refusal was not reported as not delivered")
+        after = read()
+        ctx.after("x11.minimized", after)
+        ctx.restored("x11.minimized", after)
+        if after != before:
+            raise AssertionError("a refused minimize changed the window")
+    finally:
+        apps.stop(app)
+
+
 @implementation("lifecycle.maximize_restore")
 def maximize_restore(ctx: LegContext) -> None:
     app = apps.launch(ctx.tier, "Calculator")

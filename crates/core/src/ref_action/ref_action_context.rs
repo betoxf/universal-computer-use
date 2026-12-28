@@ -12,6 +12,16 @@ impl<'a> RefActionContext<'a> {
     }
 }
 
+impl<'a> RefActionContext<'a> {
+    /// The same action context judging another entry.
+    pub(crate) fn with_entry(self, entry: &'a crate::RefEntry) -> Self {
+        Self {
+            wait: RefActionWaitContext { entry, ..self.wait },
+            ..self
+        }
+    }
+}
+
 impl<'a> std::ops::Deref for RefActionContext<'a> {
     type Target = RefActionWaitContext<'a>;
 

@@ -27,6 +27,9 @@ agent-desktop-windows = { path = "../crates/windows" }
 [target.'cfg(target_os = "linux")'.dependencies]
 agent-desktop-linux = { path = "../crates/linux" }
 
+[features]
+ucu = ["agent-desktop-macos/ucu"]
+
 [target.'cfg(target_os = "windows")'.dev-dependencies]
 windows-sys = { version = "0.101", features = [
   "Win32_Foundation",
@@ -57,6 +60,10 @@ path = "tests/cli_stdin.rs"
 [[test]]
 name = "mcp_process"
 path = "tests/mcp_process.rs"
+
+[[test]]
+name = "mcp_policy_process"
+path = "tests/mcp_policy_process.rs"
 
 [[test]]
 name = "command_host_absent"

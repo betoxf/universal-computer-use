@@ -50,3 +50,19 @@ fn a_refused_click_is_the_error_and_no_result() {
         ErrorCode::ActionFailed
     );
 }
+
+#[test]
+fn a_release_the_shell_click_reported_is_on_the_action_result() {
+    crate::input::held_sweep::tests::run_alone(
+        "system::shell::open::deliver_tests::a_release_the_shell_click_reported_is_on_the_action_result",
+        || {
+            let outcome = deliver_with(&Action::Click, |_| {
+                crate::input::held_sweep::note_release_posted();
+                Ok(at())
+            });
+            let result = outcome.expect("a click is taken").expect("delivered");
+            let details = result.details.expect("release evidence");
+            assert_eq!(details["emergency_release_posted"], true);
+        },
+    );
+}

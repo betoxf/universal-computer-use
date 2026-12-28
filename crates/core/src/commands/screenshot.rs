@@ -1,13 +1,10 @@
 use crate::{
-    AdapterError, AppError, Deadline, ErrorCode,
-    adapter::{PlatformAdapter, ScreenshotTarget, WindowFilter},
-    system::process_state::ProcessState,
+    AdapterError, AppError, ErrorCode,
+    adapter::{PlatformAdapter, ScreenshotTarget},
 };
 use base64::Engine;
 use serde_json::{Value, json};
 use std::path::PathBuf;
-
-const PROCESS_STATE_PROBE_BUDGET: std::time::Duration = std::time::Duration::from_secs(1);
 
 pub struct ScreenshotArgs {
     pub app: Option<String>,
@@ -81,112 +78,34 @@ fn resolve_target(
         });
     }
 
-    if let Some(window_id) = &args.window_id {
-        let expected_app = args
-            .app
-            .as_deref()
-            .map(|name| crate::commands::helpers::resolve_app(Some(name), adapter, deadline))
-            .transpose()?;
-        let filter = WindowFilter {
-            focused_only: false,
-            app: args.app.clone(),
-        };
-        let mut candidates = adapter
-            .list_windows(&filter, deadline)?
-            .into_iter()
-            .filter(|window| &window.id == window_id)
-            .collect::<Vec<_>>();
-        if candidates
-            .iter()
-            .any(|window| window.process_instance.as_deref().is_none_or(str::is_empty))
-        {
-            return Err(AppError::Adapter(
-                AdapterError::new(
-                    ErrorCode::ActionNotSupported,
-                    "Matching window has incomplete process identity",
-                )
-                .with_suggestion("Refresh the target with 'list-windows', then retry")
-                .with_disposition(crate::DeliverySemantics::not_delivered()),
-            ));
-        }
-        if let Some(app) = expected_app.as_ref() {
-            let instance = crate::commands::helpers::process_identity(app)?.instance;
-            candidates.retain(|window| {
-                window.pid == app.pid
-                    && window.process_instance.as_deref() == Some(instance.as_str())
-            });
-        }
-        let win = select_unique_window(
-            candidates,
-            window_id,
-            expected_app.as_ref(),
+    if args.window_id.is_some() || args.app.is_some() {
+        let window = crate::system::scoped_window::resolve_scoped_window(
+            args.window_id.as_deref(),
+            args.app.as_deref(),
             adapter,
             deadline,
         )?;
-        return Ok(ScreenshotTarget::ExactWindow(win));
-    }
-
-    if let Some(app_name) = &args.app {
-        let app = crate::commands::helpers::resolve_app(Some(app_name), adapter, deadline)?;
-        let win = crate::system::window_lookup::find_window_for_process(
-            crate::commands::helpers::process_identity(&app)?,
-            adapter,
-            deadline,
-        )?;
-        return Ok(ScreenshotTarget::ExactWindow(win));
+        require_process_identity(&window)?;
+        return Ok(ScreenshotTarget::ExactWindow(window));
     }
 
     Ok(ScreenshotTarget::FullScreen)
 }
 
-fn missing_window_error(
-    window_id: &str,
-    expected_app: Option<&crate::AppInfo>,
-    adapter: &dyn PlatformAdapter,
-    deadline: Deadline,
-) -> AppError {
-    let stopped = expected_app.filter(|app| {
-        let Ok(process) = crate::commands::helpers::process_identity(app) else {
-            return false;
-        };
-        let probe = deadline.capped(PROCESS_STATE_PROBE_BUDGET);
-        adapter.process_state(process, probe).ok() == Some(ProcessState::Unresponsive)
-    });
-    if let Some(app) = stopped {
-        return AdapterError::app_unresponsive(&app.name).into();
+fn require_process_identity(window: &crate::WindowInfo) -> Result<(), AppError> {
+    if window
+        .process_instance
+        .as_deref()
+        .is_some_and(|instance| !instance.is_empty())
+    {
+        return Ok(());
     }
-    AdapterError::new(
-        ErrorCode::WindowNotFound,
-        format!("Window '{window_id}' was not found"),
-    )
-    .with_suggestion("Run 'list-windows' to refresh window IDs, then retry.")
-    .unsent()
-    .into()
+    Err(AppError::Adapter(
+        AdapterError::new(
+            ErrorCode::ActionNotSupported,
+            "Matching window has incomplete process identity",
+        )
+        .with_suggestion("Refresh the target with 'list-windows', then retry")
+        .with_disposition(crate::DeliverySemantics::not_delivered()),
+    ))
 }
-
-fn select_unique_window(
-    mut candidates: Vec<crate::WindowInfo>,
-    window_id: &str,
-    expected_app: Option<&crate::AppInfo>,
-    adapter: &dyn PlatformAdapter,
-    deadline: Deadline,
-) -> Result<crate::WindowInfo, AppError> {
-    match candidates.len() {
-        0 => Err(missing_window_error(
-            window_id,
-            expected_app,
-            adapter,
-            deadline,
-        )),
-        1 => Ok(candidates.swap_remove(0)),
-        _ => Err(AdapterError::ambiguous_target(format!(
-            "Multiple windows matched id '{window_id}'"
-        ))
-        .with_details(json!({ "candidate_count": candidates.len() }))
-        .into()),
-    }
-}
-
-#[cfg(test)]
-#[path = "screenshot_deadline_tests.rs"]
-mod deadline_tests;

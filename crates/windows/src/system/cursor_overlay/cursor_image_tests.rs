@@ -26,6 +26,7 @@ fn the_image_hangs_from_its_hotspot_at_the_style_size() {
     let decoded = DecodedImage {
         width: 200,
         height: 100,
+        points: (200.0, 100.0),
         pixels: vec![0; 20_000],
     };
     let rect = image_rect(&Point { x: 100.0, y: 50.0 }, &image, &decoded, 0.5);
@@ -101,4 +102,90 @@ fn a_png_that_failed_to_decode_is_retried_once_it_changes() {
 
     assert_eq!(decoded(&image).expect("decodes once fixed").width, 5);
     let _ = std::fs::remove_file(&path);
+}
+
+fn write_png_at_dpi(path: &std::path::Path, width: u32, height: u32, dpi: Option<f64>) {
+    let file = std::fs::File::create(path).expect("png file");
+    let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), width, height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    if let Some(dpi) = dpi {
+        let per_meter = (dpi / METERS_PER_INCH).round() as u32;
+        encoder.set_pixel_dims(Some(png::PixelDimensions {
+            xppu: per_meter,
+            yppu: per_meter,
+            unit: png::Unit::Meter,
+        }));
+    }
+    encoder
+        .write_header()
+        .expect("png header")
+        .write_image_data(&vec![255u8; (width * height * 4) as usize])
+        .expect("png pixels");
+}
+
+/// The same 36 x 36 point artwork exported at 1x, 2x and 3x is 36, 72 and 108
+/// pixels square and records 72, 144 and 216 dpi. All three have to land on
+/// the same rectangle with the hotspot on the same spot of the artwork, and a
+/// file with no density is one pixel per point.
+#[test]
+fn artwork_exported_at_three_densities_lands_on_one_rectangle() {
+    let tip = Point { x: 200.0, y: 100.0 };
+    for (dpi, pixels) in [
+        (Some(72.0), 36),
+        (Some(144.0), 72),
+        (Some(216.0), 108),
+        (None, 36),
+    ] {
+        let path = scratch_png(&format!("dpi-{pixels}-{}", dpi.unwrap_or(0.0)));
+        write_png_at_dpi(&path, pixels, pixels, dpi);
+        let image = CursorImage::new(
+            path.to_str().expect("utf-8 path").into(),
+            Point { x: 9.0, y: 6.0 },
+        )
+        .expect("valid image");
+        let decoded = decoded(&image).expect("decoded");
+        for scale in [1.0, 0.5, 2.0] {
+            let rect = image_rect(&tip, &image, &decoded, scale);
+            let close = |a: f64, b: f64| (a - b).abs() < 0.05;
+            assert!(
+                close(rect.width, 36.0 * scale),
+                "{dpi:?} {scale} {}",
+                rect.width
+            );
+            assert!(
+                close(rect.height, 36.0 * scale),
+                "{dpi:?} {scale} {}",
+                rect.height
+            );
+            assert!(
+                close(rect.x, 200.0 - 9.0 * scale),
+                "{dpi:?} {scale} {}",
+                rect.x
+            );
+            assert!(
+                close(rect.y, 100.0 - 6.0 * scale),
+                "{dpi:?} {scale} {}",
+                rect.y
+            );
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[test]
+fn a_density_in_an_unspecified_unit_or_of_zero_is_one_pixel_per_point() {
+    let unspecified = png::PixelDimensions {
+        xppu: 4,
+        yppu: 4,
+        unit: png::Unit::Unspecified,
+    };
+    let zero = png::PixelDimensions {
+        xppu: 0,
+        yppu: 2835,
+        unit: png::Unit::Meter,
+    };
+    assert_eq!(size_in_points(64, 32, Some(unspecified)), (64.0, 32.0));
+    assert_eq!(size_in_points(64, 32, Some(zero)), (64.0, 32.0));
+    assert_eq!(size_in_points(64, 32, None), (64.0, 32.0));
 }

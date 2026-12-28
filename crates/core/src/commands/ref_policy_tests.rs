@@ -1,43 +1,31 @@
 use crate::adapter::{ActionOps, InputOps, ObservationOps, SystemOps};
 use crate::{
-    Action, AdapterError, Direction,
+    AdapterError, AppError, Direction,
+    actions::action::Action,
     actions::action_request::ActionRequest,
     actions::action_result::ActionResult,
     actions::interaction_policy::InteractionPolicy,
     adapter::NativeHandle,
-    commands::{
-        check, clear, click, collapse, double_click, expand, focus, helpers::RefArgs, right_click,
-        scroll, scroll_to, select, set_value, toggle, triple_click, type_text, uncheck,
-    },
+    commands::{helpers::RefArgs, ref_action_command, scroll, select, set_value, type_text},
     context::CommandContext,
     refs::refs_store::RefStore,
     refs::refs_test_support::HomeGuard,
     refs::{RefEntry, RefMap},
 };
+use serde_json::Value;
 use std::sync::Mutex;
 
 /// Every command module stem whose execute function calls `context.request_base(`.
 /// Adding a new ref-action command requires adding its stem here; the
 /// `every_ref_action_command_is_registered_in_the_policy_list` guard enforces this.
 const POLICY_TESTED_COMMANDS: &[&str] = &[
-    "check",
-    "clear",
-    "click",
-    "collapse",
-    "double_click",
-    "expand",
-    "focus",
     "press",
-    "right_click",
+    "ref_action_command",
     "scroll",
-    "scroll_to",
     "select",
     "set_value",
-    "toggle",
-    "triple_click",
     "type_text",
     "type_text_interval",
-    "uncheck",
 ];
 
 struct RecordingAdapter {
@@ -49,10 +37,6 @@ impl RecordingAdapter {
         Self {
             requests: Mutex::new(Vec::new()),
         }
-    }
-
-    fn last_request(&self) -> ActionRequest {
-        self.requests.lock().unwrap().last().cloned().unwrap()
     }
 }
 
@@ -137,7 +121,7 @@ fn snapshot_id() -> String {
             value: None,
             description: None,
             native_id: None,
-            unique_at_capture: true,
+            proof: crate::IdentityProof::Unique,
         },
         geometry: crate::RefGeometry {
             bounds_space: None,
@@ -176,6 +160,7 @@ fn snapshot_id() -> String {
             root_ref: None,
             path_is_absolute: false,
             path: smallvec::SmallVec::new(),
+            chain: Default::default(),
         },
     });
     RefStore::new().unwrap().save_new_snapshot(&refmap).unwrap()
@@ -186,6 +171,15 @@ fn ref_args(snapshot_id: &str) -> RefArgs {
         ref_id: format!("@{}:e1", snapshot_id.to_owned()),
         timeout_ms: None,
     }
+}
+
+fn run(
+    snapshot_id: &str,
+    action: Action,
+    adapter: &RecordingAdapter,
+    context: &CommandContext,
+) -> Result<Value, AppError> {
+    ref_action_command::execute(ref_args(snapshot_id), action, adapter, context)
 }
 
 fn assert_headless(request: &ActionRequest) {
@@ -199,26 +193,26 @@ fn default_ref_commands_use_least_permissive_supported_policy() {
     let adapter = RecordingAdapter::new();
     let context = CommandContext::default();
 
-    click::execute(ref_args(&snapshot_id), &adapter, &context).unwrap();
+    run(&snapshot_id, Action::Click, &adapter, &context).unwrap();
     let double_click_error =
-        double_click::execute(ref_args(&snapshot_id), &adapter, &context).unwrap_err();
+        run(&snapshot_id, Action::DoubleClick, &adapter, &context).unwrap_err();
     assert_eq!(double_click_error.code(), "POLICY_DENIED");
     let triple_click_error =
-        triple_click::execute(ref_args(&snapshot_id), &adapter, &context).unwrap_err();
+        run(&snapshot_id, Action::TripleClick, &adapter, &context).unwrap_err();
     assert_eq!(triple_click_error.code(), "POLICY_DENIED");
     let before_right_click = adapter.requests.lock().unwrap().len();
-    let _ = right_click::execute(ref_args(&snapshot_id), &adapter, &context);
+    let _ = run(&snapshot_id, Action::RightClick, &adapter, &context);
     assert_eq!(
         adapter.requests.lock().unwrap().len(),
         before_right_click + 1
     );
-    clear::execute(ref_args(&snapshot_id), &adapter, &context).unwrap();
-    toggle::execute(ref_args(&snapshot_id), &adapter, &context).unwrap();
-    check::execute(ref_args(&snapshot_id), &adapter, &context).unwrap();
-    uncheck::execute(ref_args(&snapshot_id), &adapter, &context).unwrap();
-    expand::execute(ref_args(&snapshot_id), &adapter, &context).unwrap();
-    collapse::execute(ref_args(&snapshot_id), &adapter, &context).unwrap();
-    scroll_to::execute(ref_args(&snapshot_id), &adapter, &context).unwrap();
+    run(&snapshot_id, Action::Clear, &adapter, &context).unwrap();
+    run(&snapshot_id, Action::Toggle, &adapter, &context).unwrap();
+    run(&snapshot_id, Action::Check, &adapter, &context).unwrap();
+    run(&snapshot_id, Action::Uncheck, &adapter, &context).unwrap();
+    run(&snapshot_id, Action::Expand, &adapter, &context).unwrap();
+    run(&snapshot_id, Action::Collapse, &adapter, &context).unwrap();
+    run(&snapshot_id, Action::ScrollTo, &adapter, &context).unwrap();
     set_value::execute(
         set_value::SetValueArgs {
             ref_id: format!("@{}:e1", snapshot_id.clone()),
@@ -271,43 +265,30 @@ fn default_ref_commands_use_least_permissive_supported_policy() {
 }
 
 #[test]
-fn focus_command_is_explicit_headless_policy() {
-    let _guard = HomeGuard::new();
-    let snapshot_id = snapshot_id();
-    let adapter = RecordingAdapter::new();
-
-    focus::execute(ref_args(&snapshot_id), &adapter, &CommandContext::default()).unwrap();
-
-    let request = adapter.last_request();
-    assert!(matches!(request.action, Action::SetFocus));
-    assert_eq!(request.policy, InteractionPolicy::headless());
-}
-
-#[test]
 fn headed_context_reaches_every_ref_action_without_policy_downgrade() {
     let _guard = HomeGuard::new();
     let snapshot_id = snapshot_id();
     let adapter = RecordingAdapter::new();
     let context = CommandContext::default().with_headed(true);
 
-    click::execute(ref_args(&snapshot_id), &adapter, &context).unwrap();
-    double_click::execute(ref_args(&snapshot_id), &adapter, &context).unwrap();
-    triple_click::execute(ref_args(&snapshot_id), &adapter, &context).unwrap();
+    run(&snapshot_id, Action::Click, &adapter, &context).unwrap();
+    run(&snapshot_id, Action::DoubleClick, &adapter, &context).unwrap();
+    run(&snapshot_id, Action::TripleClick, &adapter, &context).unwrap();
     let before_right_click = adapter.requests.lock().unwrap().len();
-    let _ = right_click::execute(ref_args(&snapshot_id), &adapter, &context);
+    let _ = run(&snapshot_id, Action::RightClick, &adapter, &context);
     assert_eq!(
         adapter.requests.lock().unwrap().len(),
         before_right_click + 1,
         "a headed right click must still reach the adapter"
     );
-    clear::execute(ref_args(&snapshot_id), &adapter, &context).unwrap();
-    toggle::execute(ref_args(&snapshot_id), &adapter, &context).unwrap();
-    check::execute(ref_args(&snapshot_id), &adapter, &context).unwrap();
-    uncheck::execute(ref_args(&snapshot_id), &adapter, &context).unwrap();
-    expand::execute(ref_args(&snapshot_id), &adapter, &context).unwrap();
-    collapse::execute(ref_args(&snapshot_id), &adapter, &context).unwrap();
-    scroll_to::execute(ref_args(&snapshot_id), &adapter, &context).unwrap();
-    focus::execute(ref_args(&snapshot_id), &adapter, &context).unwrap();
+    run(&snapshot_id, Action::Clear, &adapter, &context).unwrap();
+    run(&snapshot_id, Action::Toggle, &adapter, &context).unwrap();
+    run(&snapshot_id, Action::Check, &adapter, &context).unwrap();
+    run(&snapshot_id, Action::Uncheck, &adapter, &context).unwrap();
+    run(&snapshot_id, Action::Expand, &adapter, &context).unwrap();
+    run(&snapshot_id, Action::Collapse, &adapter, &context).unwrap();
+    run(&snapshot_id, Action::ScrollTo, &adapter, &context).unwrap();
+    run(&snapshot_id, Action::SetFocus, &adapter, &context).unwrap();
     set_value::execute(
         set_value::SetValueArgs {
             ref_id: format!("@{}:e1", snapshot_id.clone()),

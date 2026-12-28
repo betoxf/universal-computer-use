@@ -1,5 +1,5 @@
 use crate::tree::Extents;
-use crate::tree::hit_test::hit_guard::aimable;
+use crate::tree::placement::extents::aimable;
 
 /// Geometry this close to an edge is inconclusive.
 pub(crate) const EDGE_SLACK: i32 = 24;
@@ -17,7 +17,7 @@ pub(crate) struct OffscreenInput {
     pub(crate) minimized: Option<bool>,
 }
 
-fn usable(rect: Option<Extents>) -> Option<Extents> {
+pub(crate) fn usable(rect: Option<Extents>) -> Option<Extents> {
     rect.filter(|rect| aimable(*rect))
 }
 
@@ -45,7 +45,7 @@ pub(crate) fn offscreen(input: OffscreenInput) -> Option<bool> {
     let node = usable(input.node)?;
     let frame = usable(input.frame)?;
     let container = match input.container {
-        Some(container) if super::visibility::is_sentinel(container) => None,
+        Some(container) if super::extents::is_sentinel(container) => None,
         Some(container) => Some(usable(Some(container))?),
         None => None,
     };

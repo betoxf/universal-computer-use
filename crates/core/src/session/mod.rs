@@ -4,12 +4,14 @@ pub(crate) mod lease_scope;
 mod liveness;
 mod manifest;
 pub(crate) mod process_lease_guard;
+pub(crate) mod process_lease_queue;
+pub(crate) mod scoped_lease_queue;
 pub(crate) mod session_affinity;
 mod tree;
 
 pub use gc::{GcOptions, GcReport, gc, is_live};
 pub use liveness::SessionLivenessLease;
-pub use manifest::{ArtifactsMode, SessionManifest, SessionTraceMode};
+pub use manifest::{ArtifactsMode, SessionManifest, SessionManifestStamp, SessionTraceMode};
 
 use crate::{
     AppError, CursorOverlayConfig, context::validate_session_id, refs::refs_store::RefStore,
@@ -119,6 +121,8 @@ pub fn set_cursor_overlay(
     session_id: &str,
     cursor_overlay: CursorOverlayConfig,
 ) -> Result<SessionManifest, AppError> {
+    validate_session_id(session_id)?;
+    let _lock = liveness::lock_started_session(session_id, crate::Deadline::standard()?)?;
     let mut manifest = read_manifest(session_id)?.ok_or_else(|| {
         AppError::invalid_input_with_suggestion(
             format!("Session '{session_id}' has no manifest"),
@@ -328,7 +332,7 @@ pub fn start_session(options: StartSessionOptions) -> Result<SessionManifest, Ap
 
 pub fn end_session(session_id: &str) -> Result<SessionManifest, AppError> {
     validate_session_id(session_id)?;
-    let _lease = acquire_liveness_lease(session_id)?;
+    let _lock = liveness::lock_started_session(session_id, crate::Deadline::standard()?)?;
     let id = session_id.to_string();
     let mut manifest = read_manifest(&id)?.ok_or_else(|| {
         AppError::invalid_input_with_suggestion(
@@ -382,6 +386,10 @@ mod manifest_location_tests;
 #[cfg(test)]
 #[path = "session_gc_tests.rs"]
 mod gc_tests;
+
+#[cfg(test)]
+#[path = "gc_interleaving_tests.rs"]
+mod gc_interleaving_tests;
 
 #[cfg(test)]
 mod cursor_profile_tests;

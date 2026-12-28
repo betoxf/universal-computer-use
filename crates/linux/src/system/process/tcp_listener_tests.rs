@@ -22,12 +22,12 @@ fn listener_ownership_matches_the_current_process_generation() {
 
 #[test]
 fn listener_ownership_rejects_an_unrelated_process_identity() {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind test listener");
-    let port = listener.local_addr().expect("listener address").port();
     let mut child = std::process::Command::new("sleep")
-        .arg("1")
+        .arg("30")
         .spawn()
         .expect("spawn unrelated process");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind test listener");
+    let port = listener.local_addr().expect("listener address").port();
     let facts = super::super::process_facts::read(child.id()).expect("child process facts");
 
     assert!(

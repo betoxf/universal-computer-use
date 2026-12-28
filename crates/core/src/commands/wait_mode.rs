@@ -1,6 +1,11 @@
 use crate::{
     AppError,
-    commands::{wait::WaitArgs, wait_predicate, wait_surface::SurfaceWait},
+    commands::{
+        wait::WaitArgs,
+        wait_mode_options::{WaitKind, reject_foreign_options, select_wait_kind},
+        wait_predicate,
+        wait_surface::SurfaceWait,
+    },
     refs::validate_ref_id,
 };
 
@@ -18,14 +23,21 @@ pub(crate) enum WaitMode {
         text: String,
         count: Option<usize>,
         app: Option<String>,
+        window_id: Option<String>,
     },
     Menu {
         app: Option<String>,
+        window_id: Option<String>,
         open: bool,
     },
     Notification {
         app: Option<String>,
         text: Option<String>,
+    },
+    Surface {
+        app: Option<String>,
+        window_id: Option<String>,
+        kind: Option<crate::SnapshotSurface>,
     },
     Event {
         event: String,
@@ -37,114 +49,95 @@ pub(crate) enum WaitMode {
 
 impl WaitMode {
     pub(crate) fn from_args(args: WaitArgs) -> Result<Self, AppError> {
-        validate_wait_mode(&args)?;
-        if let Some(ms) = args.mode.ms {
-            return Ok(Self::Sleep(ms));
-        }
-        match args.mode.surface {
-            Some(SurfaceWait::Menu) => {
-                return Ok(Self::Menu {
-                    app: args.app,
-                    open: true,
-                });
-            }
-            Some(SurfaceWait::MenuClosed) => {
-                return Ok(Self::Menu {
-                    app: args.app,
-                    open: false,
-                });
-            }
-            Some(SurfaceWait::Notification) => {
-                return Ok(Self::Notification {
-                    app: args.app,
-                    text: args.mode.text,
-                });
-            }
-            None => {}
-        }
-        if let Some(event) = args.mode.event {
-            return Ok(Self::Event {
-                event,
+        let kind = select_wait_kind(&args)?;
+        reject_foreign_options(&args, kind)?;
+        match kind {
+            WaitKind::Sleep => Ok(Self::Sleep(args.mode.ms.unwrap_or_default())),
+            WaitKind::Element => element_mode(args),
+            WaitKind::Window => Ok(Self::Window {
+                title: args.mode.window.unwrap_or_default(),
                 app: args.app,
-                window_id: args.mode.window_id,
-                window_title: args.mode.window,
-            });
-        }
-        if let Some(ref_id) = args.mode.element {
-            validate_ref_id(&ref_id)?;
-            let predicate = wait_predicate::ElementPredicate::parse(
-                args.predicate.predicate.as_deref(),
-                args.predicate.value,
-                args.predicate.action.as_deref(),
-            )?;
-            return Ok(Self::Element { ref_id, predicate });
-        }
-        if let Some(title) = args.mode.window {
-            return Ok(Self::Window {
-                title,
-                app: args.app,
-            });
-        }
-        if let Some(text) = args.mode.text {
-            return Ok(Self::Text {
-                text,
+            }),
+            WaitKind::Text => Ok(Self::Text {
+                text: args.mode.text.unwrap_or_default(),
                 count: args.predicate.count,
                 app: args.app,
-            });
+                window_id: args.mode.window_id,
+            }),
+            WaitKind::Menu => Ok(Self::Menu {
+                open: !matches!(args.mode.surface, Some(SurfaceWait::MenuClosed)),
+                app: args.app,
+                window_id: args.mode.window_id,
+            }),
+            WaitKind::Notification => Ok(Self::Notification {
+                app: args.app,
+                text: args.mode.text,
+            }),
+            WaitKind::Surface => Ok(Self::Surface {
+                kind: match args.mode.surface {
+                    Some(SurfaceWait::Open(kind)) => kind,
+                    _ => None,
+                },
+                app: args.app,
+                window_id: args.mode.window_id,
+            }),
+            WaitKind::Event => event_mode(args),
         }
-        Err(missing_wait_mode())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn kind(&self) -> WaitKind {
+        match self {
+            Self::Sleep(_) => WaitKind::Sleep,
+            Self::Element { .. } => WaitKind::Element,
+            Self::Window { .. } => WaitKind::Window,
+            Self::Text { .. } => WaitKind::Text,
+            Self::Menu { .. } => WaitKind::Menu,
+            Self::Notification { .. } => WaitKind::Notification,
+            Self::Surface { .. } => WaitKind::Surface,
+            Self::Event { .. } => WaitKind::Event,
+        }
     }
 }
 
-/// `--window` is dual-purposed: alone it selects `WaitMode::Window`, but
-/// alongside `--event` it narrows the event wait to a specific window title
-/// instead of choosing a second mode — so it is excluded from the
-/// exactly-one-mode count whenever `--event` is also present.
-pub(crate) fn validate_wait_mode(args: &WaitArgs) -> Result<(), AppError> {
-    if args.predicate.predicate.is_some() && args.mode.element.is_none() {
-        return Err(AppError::invalid_input_with_suggestion(
-            "--predicate requires --element",
-            "Use --element <ref> with --predicate, or remove --predicate.",
-        ));
+impl WaitArgs {
+    /// Refuses arguments that do not name exactly one wait mode with only
+    /// the options that mode owns, before any platform state is read.
+    pub fn validate_mode(&self) -> Result<(), AppError> {
+        WaitMode::from_args(self.clone()).map(|_| ())
     }
-    if args.predicate.value.is_some() && args.mode.element.is_none() {
-        return Err(AppError::invalid_input_with_suggestion(
-            "--value requires --element and --predicate value",
-            "Use --element <ref> --predicate value --value <expected>.",
-        ));
+
+    /// Whether this wait reads the accessibility tree or platform state.
+    pub fn needs_accessibility(&self) -> bool {
+        !matches!(WaitMode::from_args(self.clone()), Ok(WaitMode::Sleep(_)))
     }
-    let waits_for_notification = matches!(args.mode.surface, Some(SurfaceWait::Notification));
-    if args.predicate.count.is_some() && (args.mode.text.is_none() || waits_for_notification) {
-        return Err(AppError::invalid_input_with_suggestion(
-            "--count is only valid for --text waits",
-            "Use --text <text> --count <expected> without --notification, or remove --count.",
-        ));
-    }
-    validate_event_filters(args)?;
-    let selected = [
-        args.mode.ms.is_some(),
-        args.mode.element.is_some(),
-        args.mode.window.is_some() && args.mode.event.is_none(),
-        args.mode.text.is_some() && !waits_for_notification,
-        args.mode.surface.is_some(),
-        args.mode.event.is_some(),
-    ]
-    .into_iter()
-    .filter(|selected| *selected)
-    .count();
-    if selected == 1 {
-        return Ok(());
-    }
-    if selected == 0 {
-        return Err(missing_wait_mode());
-    }
-    Err(ambiguous_wait_mode())
+}
+
+fn element_mode(args: WaitArgs) -> Result<WaitMode, AppError> {
+    let ref_id = args.mode.element.unwrap_or_default();
+    validate_ref_id(&ref_id)?;
+    let predicate = wait_predicate::ElementPredicate::parse(
+        args.predicate.predicate.as_deref(),
+        args.predicate.value,
+        args.predicate.action.as_deref(),
+    )?;
+    Ok(WaitMode::Element { ref_id, predicate })
+}
+
+fn event_mode(args: WaitArgs) -> Result<WaitMode, AppError> {
+    validate_event_filters(&args)?;
+    Ok(WaitMode::Event {
+        event: args.mode.event.unwrap_or_default(),
+        app: args.app,
+        window_id: args.mode.window_id,
+        window_title: args.mode.window,
+    })
 }
 
 pub(crate) fn ambiguous_wait_mode() -> AppError {
     AppError::invalid_input_with_suggestion(
         "wait accepts exactly one mode",
-        "Use one of: ms, --element, --window, --text, --menu, --menu-closed, --notification, or --event.",
+        "Use one of: ms, --element, --window, --text, --menu, --menu-closed, --notification, --surface, or --event.",
     )
 }
 
@@ -179,12 +172,10 @@ fn validate_event_filters(args: &WaitArgs) -> Result<(), AppError> {
     Ok(())
 }
 
-fn missing_wait_mode() -> AppError {
-    AppError::invalid_input(
-        "Provide a duration (ms), --menu, --notification, --event, --element <ref>, --window <title>, or --text <text>",
-    )
-}
-
 #[cfg(test)]
 #[path = "wait_mode_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "wait_mode_exhaustive_tests.rs"]
+mod exhaustive_tests;

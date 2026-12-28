@@ -5,7 +5,7 @@ use agent_desktop_core::{
 };
 
 use super::live_bench::Bench;
-use crate::tree::live::live_launch::{Launched, nonce};
+use crate::tree::test_support::live_launch::{Launched, nonce};
 
 const APP: &str = r#"
 import json, pathlib, sys
@@ -95,7 +95,7 @@ fn open() -> (Bench, std::path::PathBuf) {
 }
 
 #[test]
-#[ignore = "drives GTK in scripts/private-session.sh --wm"]
+#[ignore = "drives GTK in tests/e2e-linux/session/private-session.sh --wm"]
 fn focus_transport_timeouts_survive_and_a_responsive_target_still_focuses() {
     use agent_desktop_core::ErrorCode;
     let (bench, state) = open();
@@ -147,7 +147,7 @@ fn focus_transport_timeouts_survive_and_a_responsive_target_still_focuses() {
 }
 
 #[test]
-#[ignore = "drives GTK in scripts/private-session.sh --wm"]
+#[ignore = "drives GTK in tests/e2e-linux/session/private-session.sh --wm"]
 fn empty_ref_typing_preserves_focus_and_content_without_claiming_delivery() {
     let (bench, state) = open();
     let empty = bench.named("Empty");

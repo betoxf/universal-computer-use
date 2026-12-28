@@ -1,10 +1,17 @@
 use crate::commands::wait_event_filter::{signal_filter, validate_signal_scope};
 use crate::{
     AdapterError, AppError, ErrorCode, EventKind, ProcessIdentity, SignalBaseline, UiEvent,
-    adapter::PlatformAdapter, commands::wait_event_input::EventWaitInput, diff_signals,
-    system::process_state::ProcessState, wait::signals::merge_signal_baseline,
+    adapter::PlatformAdapter,
+    commands::{
+        wait_event_input::EventWaitInput,
+        wait_poll::{self, PollOutcome},
+    },
+    diff_signals,
+    system::process_state::ProcessState,
+    wait::signals::merge_signal_baseline,
 };
 use serde_json::{Value, json};
+use std::cell::Cell;
 use std::time::Instant;
 
 /// Baseline-diff event wait: captures a `SignalBaseline` at wait start, polls
@@ -25,7 +32,7 @@ pub(crate) fn wait_for_event(
             &input.event,
             input.app.as_ref(),
             input.timeout_ms,
-            seeded_baseline.as_ref().and_then(|seed| seed.as_ref().ok()),
+            seed_counts(seeded_baseline.as_ref()),
             None,
         );
     }
@@ -47,7 +54,7 @@ pub(crate) fn wait_for_event(
                 &input.event,
                 input.app.as_ref(),
                 input.timeout_ms,
-                seeded_baseline.as_ref().and_then(|seed| seed.as_ref().ok()),
+                seed_counts(seeded_baseline.as_ref()),
                 None,
             );
         }
@@ -55,94 +62,106 @@ pub(crate) fn wait_for_event(
     };
     let disappearance = is_disappearance_class(&requested);
     let mut scheduler = super::wait_scheduler::WaitScheduler::new(adapter, &filter, deadline);
-    let (mut baseline, mut last_error) = match seeded_baseline {
+    let baseline_counts: Cell<Option<Value>> = Cell::new(None);
+    let (mut baseline, seeded_error) = match seeded_baseline {
         Some(Ok(baseline)) => {
             validate_signal_scope(&filter, &baseline)?;
+            baseline_counts.set(Some(counted_baseline(&baseline)));
             (Some(baseline), None)
         }
-        Some(Err(error)) if is_retryable(&error) => (None, Some(error_evidence(&error))),
+        Some(Err(error)) if error.is_retryable_poll_failure() => {
+            (None, Some(error_evidence(&error)))
+        }
         Some(Err(error)) => return Err(AppError::Adapter(error)),
         None => (None, None),
     };
     let mut seen = baseline.clone();
 
-    loop {
-        if deadline.is_expired() {
-            return timeout_err(
-                &input.event,
-                input.app.as_ref(),
-                input.timeout_ms,
-                baseline.as_ref(),
-                last_error,
-            );
-        }
+    wait_poll::PollLoop::scheduler(deadline, &mut scheduler)
+        .checked_before_step()
+        .seeded_with(seeded_error)
+        .run(
+            || {
+                let observation = adapter.capture_signal_baseline(&filter, deadline);
+                if deadline.is_expired() {
+                    return PollOutcome::Timeout;
+                }
 
-        let observation = adapter.capture_signal_baseline(&filter, deadline);
-        if deadline.is_expired() {
-            return timeout_err(
-                &input.event,
-                input.app.as_ref(),
-                input.timeout_ms,
-                baseline.as_ref(),
-                last_error,
-            );
-        }
-
-        match observation {
-            Ok(current) => {
-                validate_signal_scope(&filter, &current)?;
-                match &baseline {
-                    None => {
-                        baseline = Some(current.clone());
-                        seen = Some(current);
-                    }
-                    Some(base) => {
-                        let diff_base: &SignalBaseline = if disappearance {
-                            seen.as_ref().unwrap_or(base)
-                        } else {
-                            base
-                        };
-                        let events = diff_signals(diff_base, &current);
-                        if let Some(found) = find_match(
-                            &events,
-                            &requested,
-                            input.window_id.as_deref(),
-                            input.window_title.as_deref(),
-                            filter.process.as_ref().map(|process| process.pid),
-                        ) {
-                            if confirm_app_terminated(adapter, found, diff_base, deadline) {
-                                let elapsed = start.elapsed().as_millis();
-                                return Ok(json!({
-                                    "found": true,
-                                    "event": serde_json::to_value(found)?,
-                                    "elapsed_ms": elapsed,
-                                }));
+                match observation {
+                    Ok(current) => {
+                        if let Err(error) = validate_signal_scope(&filter, &current) {
+                            return PollOutcome::Fatal(error);
+                        }
+                        match &baseline {
+                            None => {
+                                baseline_counts.set(Some(counted_baseline(&current)));
+                                baseline = Some(current.clone());
+                                seen = Some(current);
+                            }
+                            Some(base) => {
+                                let diff_base: &SignalBaseline = if disappearance {
+                                    seen.as_ref().unwrap_or(base)
+                                } else {
+                                    base
+                                };
+                                let events = diff_signals(diff_base, &current);
+                                if let Some(found) = find_match(
+                                    &events,
+                                    &requested,
+                                    input.window_id.as_deref(),
+                                    input.window_title.as_deref(),
+                                    filter.process.as_ref().map(|process| process.pid),
+                                )
+                                .find(|found| {
+                                    confirm_app_terminated(adapter, found, diff_base, deadline)
+                                }) {
+                                    let elapsed = start.elapsed().as_millis();
+                                    return match serde_json::to_value(found) {
+                                        Ok(event) => PollOutcome::Ready(json!({
+                                            "found": true,
+                                            "event": event,
+                                            "elapsed_ms": elapsed,
+                                        })),
+                                        Err(error) => PollOutcome::Fatal(error.into()),
+                                    };
+                                }
+                                if disappearance {
+                                    seen = Some(merge_signal_baseline(diff_base, &current));
+                                }
                             }
                         }
-                        if disappearance {
-                            seen = Some(merge_signal_baseline(diff_base, &current));
-                        }
                     }
+                    Err(err) if err.is_retryable_poll_failure() => {
+                        return PollOutcome::Retry(Some(error_evidence(&err)));
+                    }
+                    Err(err) => return PollOutcome::Fatal(AppError::Adapter(err)),
                 }
-            }
-            Err(err) if is_retryable(&err) => {
-                last_error = Some(error_evidence(&err));
-            }
-            Err(err) => return Err(AppError::Adapter(err)),
-        }
 
-        let remaining = deadline.remaining();
-        if remaining.is_zero() {
-            return timeout_err(
-                &input.event,
-                input.app.as_ref(),
-                input.timeout_ms,
-                baseline.as_ref(),
-                last_error,
-            );
-        }
-        scheduler.wait(deadline);
-    }
+                PollOutcome::Retry(None)
+            },
+            |last_error| {
+                timeout_err(
+                    &input.event,
+                    input.app.as_ref(),
+                    input.timeout_ms,
+                    baseline_counts.take(),
+                    last_error,
+                )
+            },
+        )
+}
+
+fn counted_baseline(baseline: &SignalBaseline) -> Value {
+    json!({
+        "windows": baseline.windows.len(),
+        "apps": baseline.apps.len(),
+        "surfaces": baseline.surfaces.len(),
+    })
+}
+
+fn seed_counts(seed: Option<&Result<SignalBaseline, AdapterError>>) -> Option<Value> {
+    seed.and_then(|seed| seed.as_ref().ok())
+        .map(counted_baseline)
 }
 
 fn is_disappearance_class(kind: &EventKind) -> bool {
@@ -211,8 +230,8 @@ fn find_match<'a>(
     window_id: Option<&str>,
     window_title: Option<&str>,
     pinned_pid: Option<crate::ProcessId>,
-) -> Option<&'a UiEvent> {
-    events.iter().find(|event| {
+) -> impl Iterator<Item = &'a UiEvent> {
+    events.iter().filter(move |event| {
         if !requested.same_variant(&event.kind) {
             return false;
         }
@@ -235,22 +254,10 @@ fn find_match<'a>(
     })
 }
 
-/// Whether a capture error is worth polling past: the transient codes, minus
-/// the ones that say they settle. An `APP_UNRESPONSIVE` that names a stopped
-/// scoped target carries `retryable: false` and ends the wait at once.
-fn is_retryable(error: &AdapterError) -> bool {
-    matches!(
-        error.code,
-        ErrorCode::Timeout | ErrorCode::ElementNotFound | ErrorCode::AppUnresponsive
-    ) && error.permits_retry_by_default()
-}
-
 fn error_evidence(error: &AdapterError) -> Value {
-    json!({
-        "code": error.code.as_str(),
-        "message": error.message,
-        "details": error.details,
-    })
+    let mut evidence = wait_poll::retry_detail(error);
+    evidence["details"] = json!(error.details);
+    evidence
 }
 
 pub(crate) fn parse_event_kind(event: &str) -> Result<EventKind, AppError> {
@@ -262,34 +269,35 @@ pub(crate) fn parse_event_kind(event: &str) -> Result<EventKind, AppError> {
     })
 }
 
+const EVENT_TIMEOUT_ADVICE: &str = "An event wait sees only events after its baseline, which is taken when the wait starts, or before the earlier entries run inside a batch. An event that already happened cannot be seen, so retrying this wait repeats the same miss. Check the current state with a state wait (wait --window <title> or wait --surface <kind>) or with list-windows. When an action causes the event, put the action and the event wait in one batch.";
+
 fn timeout_err(
     event: &str,
     app: Option<&String>,
     timeout_ms: u64,
-    baseline: Option<&SignalBaseline>,
+    baseline: Option<Value>,
     last_error: Option<Value>,
 ) -> Result<Value, AppError> {
+    let seen_baseline = baseline.is_some();
     let mut details = json!({
         "kind": "wait_timeout",
         "predicate": "event",
         "event": event,
         "app": app,
         "timeout_ms": timeout_ms,
-        "baseline_counts": baseline.map(|base| json!({
-            "windows": base.windows.len(),
-            "apps": base.apps.len(),
-            "surfaces": base.surfaces.len(),
-        })),
+        "baseline_counts": baseline,
     });
     if let Some(err) = last_error {
         details["last_error"] = err;
     }
-    Err(AppError::Adapter(
-        AdapterError::timeout(format!(
-            "Event '{event}' did not occur within {timeout_ms}ms"
-        ))
-        .with_details(details),
-    ))
+    let mut error = AdapterError::timeout(format!(
+        "Event '{event}' did not occur within {timeout_ms}ms"
+    ));
+    if seen_baseline {
+        details["retryable"] = json!(false);
+        error = error.with_suggestion(EVENT_TIMEOUT_ADVICE);
+    }
+    Err(AppError::Adapter(error.with_details(details)))
 }
 
 #[cfg(test)]
@@ -299,3 +307,7 @@ mod tests;
 #[cfg(test)]
 #[path = "wait_event_stopped_tests.rs"]
 mod stopped_tests;
+
+#[cfg(test)]
+#[path = "wait_event_timeout_tests.rs"]
+mod timeout_tests;

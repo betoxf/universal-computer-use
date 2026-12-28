@@ -6,7 +6,7 @@ use super::live_bench_iteration::each_toolkit;
 const SCROLL_BAR: u32 = 48;
 
 #[test]
-#[ignore = "needs lane A's write engine; run through scripts/private-session.sh --wm"]
+#[ignore = "needs lane A's write engine; run through tests/e2e-linux/session/private-session.sh --wm"]
 fn spin_writes_follow_toolkit_readback_instead_of_the_step_increment() {
     each_toolkit(|toolkit, bench| {
         let spin = bench.named("spin");
@@ -33,7 +33,7 @@ fn spin_writes_follow_toolkit_readback_instead_of_the_step_increment() {
 }
 
 #[test]
-#[ignore = "needs lane A's write engine; run through scripts/private-session.sh --wm"]
+#[ignore = "needs lane A's write engine; run through tests/e2e-linux/session/private-session.sh --wm"]
 fn a_slider_is_clamped_and_the_stored_value_is_not_reported_as_verified() {
     each_toolkit(|toolkit, bench| {
         let scale = bench.named("scale");
@@ -51,7 +51,7 @@ fn a_slider_is_clamped_and_the_stored_value_is_not_reported_as_verified() {
 }
 
 #[test]
-#[ignore = "needs lane A's write engine; run through scripts/private-session.sh --wm"]
+#[ignore = "needs lane A's write engine; run through tests/e2e-linux/session/private-session.sh --wm"]
 fn a_scroll_bar_write_moves_the_content() {
     each_toolkit(|toolkit, bench| {
         let bar = bench

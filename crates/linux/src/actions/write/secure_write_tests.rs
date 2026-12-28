@@ -1,10 +1,12 @@
-use agent_desktop_core::{AdapterError, DeliverySemantics, ErrorCode};
+use agent_desktop_core::{
+    AdapterError, DeliveryObservation, DeliveryOutcome, DeliverySemantics, ErrorCode,
+};
 
 use super::*;
-use crate::actions::chain::chain_delivery_outcome::DeliveryOutcome;
-use crate::actions::chain::chain_observed::Observed;
-use crate::actions::write::text_write::fakes::{Fake, Script, drive, span};
-use crate::actions::write::text_write::{insert_rungs, replace_rungs};
+use crate::actions::write::text_write::{
+    Step, emptied_outcome, insert_plan, insert_step, rewrite_plan, set_verdict,
+};
+use crate::tree::capabilities::text_selection::LengthUnit;
 
 const SECRET: &str = "hunter2-correct-horse";
 
@@ -43,55 +45,72 @@ fn an_ordinary_text_box_is_not_secure() {
 }
 
 #[test]
-fn a_secure_set_issues_no_read_and_carries_no_verdict() {
-    let fake = Fake::holding("");
-    let (_, outcome) = drive(&mut replace_rungs(&fake, SECRET, true)).expect("delivered");
-    assert_eq!(outcome, DeliveryOutcome::Delivered(Observed::Unread));
-    assert_eq!(fake.reads.get(), 0);
+fn a_secure_field_is_never_read() {
+    let value = guarded(true, || panic!("a secure field is never read"));
+    assert_eq!(value, None);
+    assert_eq!(
+        guarded(false, || Some("plain".to_owned())).as_deref(),
+        Some("plain")
+    );
 }
 
 #[test]
-fn a_secure_clear_issues_no_read() {
-    let fake = Fake::holding("");
-    let (_, outcome) = drive(&mut replace_rungs(&fake, "", true)).expect("delivered");
-    assert_eq!(outcome, DeliveryOutcome::Delivered(Observed::Unread));
-    assert_eq!(fake.reads.get(), 0);
+fn a_secure_set_carries_no_verdict() {
+    let outcome = set_verdict(Ok(WriteReply::Done), None, None, SECRET, true).expect("delivered");
+    assert_eq!(
+        outcome,
+        DeliveryOutcome::Delivered(DeliveryObservation::Unread)
+    );
 }
 
 #[test]
-fn a_secure_type_issues_no_read_and_carries_no_verdict() {
-    let mut fake = Fake::holding("");
-    fake.caret = Ok(Some((0, vec![])));
-    let (_, outcome) = drive(&mut insert_rungs(&fake, SECRET, true)).expect("delivered");
-    assert_eq!(outcome, DeliveryOutcome::Delivered(Observed::Unread));
-    assert_eq!(fake.reads.get(), 0);
+fn a_secure_clear_carries_no_verdict() {
+    assert_eq!(
+        emptied_outcome(true, None, None).expect("delivered"),
+        DeliveryOutcome::Delivered(DeliveryObservation::Unread)
+    );
+}
+
+#[test]
+fn a_secure_type_carries_no_verdict() {
+    let plan =
+        insert_plan(Some((0, vec![])), None, SECRET, LengthUnit::Utf8Bytes).expect("planned");
+    assert_eq!(plan.expected, None);
 }
 
 #[test]
 fn a_secure_field_never_falls_to_the_rung_that_needs_the_old_text() {
-    let mut fake = Fake::holding("");
-    fake.set = Script::Absent;
-    let (_, outcome) = drive(&mut replace_rungs(&fake, SECRET, true)).expect("no error");
-    assert_eq!(outcome, DeliveryOutcome::NotDelivered);
-    assert_eq!(fake.reads.get(), 0);
-    assert_eq!(fake.logged().len(), 1);
+    assert_eq!(
+        rewrite_plan(None, SECRET, LengthUnit::Utf8Bytes).expect("no error"),
+        None
+    );
+    assert_eq!(
+        set_verdict(Ok(WriteReply::Absent), None, None, SECRET, true).expect("no error"),
+        DeliveryOutcome::NotDelivered
+    );
 }
 
 #[test]
 fn a_failed_secure_set_does_not_echo_the_text() {
-    let mut fake = Fake::holding("");
-    fake.set = Script::Fail(leaking(ErrorCode::InvalidArgs));
-    let error = drive(&mut replace_rungs(&fake, SECRET, true)).expect_err("failed");
+    let error = set_verdict(
+        Err(leaking(ErrorCode::InvalidArgs)),
+        None,
+        None,
+        SECRET,
+        true,
+    )
+    .expect_err("failed");
     assert_clean(&error);
     assert_eq!(error.code, ErrorCode::InvalidArgs);
 }
 
 #[test]
 fn a_failed_secure_type_does_not_echo_the_text() {
-    let mut fake = Fake::holding("");
-    fake.caret = Ok(Some((0, span(0, 3))));
-    fake.insert = Script::Fail(leaking(ErrorCode::InvalidArgs));
-    let error = drive(&mut insert_rungs(&fake, SECRET, true)).expect_err("failed");
+    let Step::Stopped(Err(error)) =
+        insert_step(Err(leaking(ErrorCode::InvalidArgs)), true, SECRET, true)
+    else {
+        panic!("a failed insert stops the write");
+    };
     assert_clean(&error);
     assert_eq!(error.disposition, DeliverySemantics::delivered_unverified());
 }

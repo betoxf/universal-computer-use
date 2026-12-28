@@ -136,14 +136,14 @@ impl SystemOps for HoverCaptureAdapter {
         &self,
         window: &crate::WindowInfo,
         _lease: &crate::InteractionLease,
-    ) -> Result<(), AdapterError> {
+    ) -> Result<crate::DeliverySemantics, AdapterError> {
         self.focused_pids.lock().unwrap().push(window.pid);
-        Ok(())
+        Ok(crate::DeliverySemantics::delivered_unverified())
     }
 }
 
-fn ref_snapshot(pid: u32) -> String {
-    let store = RefStore::new().unwrap();
+fn ref_snapshot(pid: u32, session_id: Option<&str>) -> String {
+    let store = RefStore::for_session(session_id).unwrap();
     let mut refmap = RefMap::new();
     refmap.allocate(RefEntry {
         process: crate::RefProcess {
@@ -157,7 +157,7 @@ fn ref_snapshot(pid: u32) -> String {
             value: None,
             description: None,
             native_id: None,
-            unique_at_capture: true,
+            proof: crate::IdentityProof::Unique,
         },
         geometry: crate::RefGeometry {
             bounds_space: None,
@@ -180,6 +180,7 @@ fn ref_snapshot(pid: u32) -> String {
             root_ref: None,
             path_is_absolute: false,
             path: smallvec::SmallVec::new(),
+            chain: Default::default(),
         },
     });
     store.save_new_snapshot(&refmap).unwrap()
@@ -197,7 +198,7 @@ fn ref_args(snapshot_id: String) -> HoverArgs {
 #[test]
 fn headless_ref_hover_is_policy_denied_before_cursor_move() {
     let _guard = HomeGuard::new();
-    let snapshot_id = ref_snapshot(42);
+    let snapshot_id = ref_snapshot(42, None);
     let adapter = HoverCaptureAdapter::new();
 
     let err = execute(ref_args(snapshot_id), &adapter, &CommandContext::default()).unwrap_err();
@@ -210,7 +211,7 @@ fn headless_ref_hover_is_policy_denied_before_cursor_move() {
 #[test]
 fn headed_ref_hover_focuses_target_app_once() {
     let _guard = HomeGuard::new();
-    let snapshot_id = ref_snapshot(42);
+    let snapshot_id = ref_snapshot(42, None);
     let adapter = HoverCaptureAdapter::new();
 
     let value = execute(
@@ -229,7 +230,7 @@ fn headed_ref_hover_focuses_target_app_once() {
 #[test]
 fn positive_timeout_uses_stable_post_focus_hover_bounds() {
     let _guard = HomeGuard::new();
-    let snapshot_id = ref_snapshot(42);
+    let snapshot_id = ref_snapshot(42, None);
     let adapter = HoverCaptureAdapter::new().with_focused_bounds(Rect {
         x: 300.0,
         y: 400.0,
@@ -354,8 +355,8 @@ impl SystemOps for StaleThenOkAdapter {
         &self,
         _window: &crate::WindowInfo,
         _lease: &crate::InteractionLease,
-    ) -> Result<(), AdapterError> {
-        Ok(())
+    ) -> Result<crate::DeliverySemantics, AdapterError> {
+        Ok(crate::DeliverySemantics::delivered_unverified())
     }
 }
 
@@ -366,7 +367,7 @@ impl SystemOps for StaleThenOkAdapter {
 #[test]
 fn transient_stale_ref_retries_then_succeeds_when_timeout_wired() {
     let _guard = HomeGuard::new();
-    let snapshot_id = ref_snapshot(42);
+    let snapshot_id = ref_snapshot(42, None);
     let adapter = StaleThenOkAdapter::new(2).expect_poll_before_lease(3);
 
     let value = execute(
@@ -392,3 +393,6 @@ mod receiver_tests;
 
 #[path = "hover_preflight_tests.rs"]
 mod preflight_tests;
+
+#[path = "hover_cursor_owner_tests.rs"]
+mod cursor_owner_tests;

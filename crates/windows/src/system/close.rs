@@ -1,7 +1,6 @@
 use agent_desktop_core::{
     AdapterError, AppInfo, Deadline, DeliverySemantics, ErrorCode, ProcessId,
 };
-use std::time::Duration;
 
 use super::app_ops::is_protected_process;
 #[cfg(target_os = "windows")]
@@ -11,7 +10,15 @@ use super::process_identity;
 #[cfg(target_os = "windows")]
 use super::runtime::hresult::{adapter_error_from_win32, win32_last_error};
 
-const EXIT_POLL: Duration = Duration::from_millis(25);
+pub(crate) fn close_app_report(
+    app: &AppInfo,
+    force: bool,
+    deadline: Deadline,
+) -> Result<agent_desktop_core::OperationReport, AdapterError> {
+    let dispatched =
+        close_app_impl(app, force, deadline).map(|outcome| outcome == CloseOutcome::Exited);
+    agent_desktop_core::OperationReport::from_close_dispatch(app, dispatched)
+}
 
 pub(crate) fn close_app_impl(
     app: &AppInfo,
@@ -50,7 +57,7 @@ fn close_verified(
     if dispatch == CloseDispatch::AlreadyGone {
         return Ok(CloseOutcome::AlreadyGone);
     }
-    wait_for_exit(&app.name, app.pid, instance, force, deadline)?;
+    super::close_wait::wait_for_exit(&app.name, app.pid, instance, force, deadline)?;
     Ok(CloseOutcome::Exited)
 }
 
@@ -84,7 +91,7 @@ fn graceful_close(
     deadline: Deadline,
 ) -> Result<CloseDispatch, AdapterError> {
     deadline.ensure_remaining().map_err(before_termination)?;
-    let windows = top_level_windows_for_pid(pid).map_err(before_termination)?;
+    let windows = close_targets_for_pid(pid).map_err(before_termination)?;
     if windows.is_empty() {
         return windowless_graceful_fallback(pid, instance, deadline);
     }
@@ -108,7 +115,7 @@ fn graceful_close(
 /// earlier post in this very loop. The fan-out therefore keeps going and only
 /// surfaces a failure when **no** window accepted the request and at least
 /// one post actually failed; when at least one post succeeded,
-/// `wait_for_exit`'s independent process-gone re-read is the source of truth,
+/// `close_wait::wait_for_exit`'s independent process-gone re-read is the source of truth,
 /// not the count of successful posts. That is also why a deadline that
 /// expires mid-fan-out stops the loop instead of failing it: a request
 /// already posted may already be closing the app, so reporting `not_delivered`
@@ -232,36 +239,6 @@ fn force_terminate(
     Ok(CloseDispatch::Sent)
 }
 
-#[cfg(target_os = "windows")]
-fn wait_for_exit(
-    id: &str,
-    pid: ProcessId,
-    instance: &str,
-    force: bool,
-    deadline: Deadline,
-) -> Result<(), AdapterError> {
-    loop {
-        if process_observed_gone(pid, instance).map_err(after_termination)? {
-            return Ok(());
-        }
-        if deadline.is_expired() {
-            return Err(deadline
-                .timeout_error()
-                .with_details(serde_json::json!({
-                    "app": id,
-                    "pid": u32::from(pid),
-                    "force": force,
-                }))
-                .with_disposition(DeliverySemantics::delivered_unverified()));
-        }
-        deadline.ensure_remaining().map_err(after_termination)?;
-        let pause = deadline
-            .remaining_slice(EXIT_POLL)
-            .map_err(after_termination)?;
-        std::thread::sleep(pause.min(EXIT_POLL));
-    }
-}
-
 /// Wait-gated exit observation (A21-3): a signaled handle whose exit code
 /// reads, or a creation-time token that no longer matches a live pid.
 ///
@@ -272,7 +249,7 @@ fn wait_for_exit(
 /// the caller's own child handle routinely does. `process_state` gates the
 /// same way for the same reason.
 #[cfg(target_os = "windows")]
-fn process_observed_gone(pid: ProcessId, instance: &str) -> Result<bool, AdapterError> {
+pub(crate) fn process_observed_gone(pid: ProcessId, instance: &str) -> Result<bool, AdapterError> {
     use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
     use windows_sys::Win32::System::Threading::{
         GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
@@ -297,16 +274,35 @@ fn process_observed_gone(pid: ProcessId, instance: &str) -> Result<bool, Adapter
     Ok(!process_identity::matches_instance(pid, instance)?)
 }
 
+/// The windows a graceful close should reach: the process's visible top-level
+/// windows, the ones a user's click on Close reaches. Hidden toolkit and
+/// input-method helper windows are not the app's UI, and a close request sent
+/// to them can stop the app from shutting down. A process whose windows are
+/// all hidden, such as an app parked in the tray, has no visible window to
+/// ask, so its hidden windows get the request instead.
 #[cfg(target_os = "windows")]
-fn top_level_windows_for_pid(pid: ProcessId) -> Result<Vec<isize>, AdapterError> {
-    let mut handles = Vec::new();
+fn close_targets_for_pid(pid: ProcessId) -> Result<Vec<isize>, AdapterError> {
+    let mut windows = Vec::new();
     super::window::window_enum::enumerate_top_level(|window| {
-        if super::window::window_identity::live_window_owner(window.handle) == Some(pid) {
-            handles.push(window.handle as isize);
+        if super::window::frame_identity::application_pid(window.handle) == Some(pid) {
+            windows.push((window.handle as isize, window.visible));
         }
         true
     })?;
-    Ok(handles)
+    Ok(prefer_visible(&windows))
+}
+
+#[cfg(any(test, target_os = "windows"))]
+fn prefer_visible(windows: &[(isize, bool)]) -> Vec<isize> {
+    let visible: Vec<isize> = windows
+        .iter()
+        .filter(|(_, visible)| *visible)
+        .map(|(handle, _)| *handle)
+        .collect();
+    if visible.is_empty() {
+        return windows.iter().map(|(handle, _)| *handle).collect();
+    }
+    visible
 }
 
 #[cfg(target_os = "windows")]
@@ -320,7 +316,7 @@ fn post_wm_close_if_still_owned(
     use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
 
     let hwnd = hwnd as super::window::window_enum::WindowHandle;
-    if super::window::window_identity::live_window_owner(hwnd) != Some(pid) {
+    if super::window::frame_identity::application_pid(hwnd) != Some(pid) {
         return Ok(false);
     }
     if !process_identity::matches_instance(pid, instance)? {
@@ -370,7 +366,7 @@ fn before_termination(error: AdapterError) -> AdapterError {
     error.with_disposition(DeliverySemantics::not_delivered())
 }
 
-fn after_termination(error: AdapterError) -> AdapterError {
+pub(crate) fn after_termination(error: AdapterError) -> AdapterError {
     error.with_disposition(DeliverySemantics::delivered_unverified())
 }
 

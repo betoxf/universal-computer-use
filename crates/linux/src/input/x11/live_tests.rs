@@ -9,8 +9,6 @@ use crate::input::keyboard::keymap::Keymap;
 use crate::input::plan::Plan;
 use crate::input::step::Step;
 
-const SETTLE: Duration = Duration::from_secs(30);
-
 pub(crate) const GTK3: &str = r#"
 import gi, os
 gi.require_version("Gtk", "3.0")
@@ -25,31 +23,6 @@ w.connect("destroy", Gtk.main_quit)
 w.show_all()
 Gtk.main()
 "#;
-
-pub(crate) fn window_center(name: &str) -> (i32, i32) {
-    let started = Instant::now();
-    while started.elapsed() < SETTLE {
-        let output = Command::new("xwininfo").args(["-name", name]).output();
-        if let Ok(output) = output {
-            let text = String::from_utf8_lossy(&output.stdout);
-            let field = |label: &str| {
-                text.lines()
-                    .find_map(|line| line.trim().strip_prefix(label))
-                    .and_then(|rest| rest.trim().parse::<i32>().ok())
-            };
-            if let (Some(x), Some(y), Some(w), Some(h)) = (
-                field("Absolute upper-left X:"),
-                field("Absolute upper-left Y:"),
-                field("Width:"),
-                field("Height:"),
-            ) {
-                return (x + w / 2, y + h / 2);
-            }
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-    panic!("window {name} never appeared");
-}
 
 pub(crate) fn deadline(ms: u64) -> Deadline {
     Deadline::detached_after(ms).expect("deadline")
@@ -88,7 +61,7 @@ pub(crate) fn refuse_live_display(display: &str) {
 
 pub(crate) fn private_display() -> String {
     let dir = std::env::var("AGENT_DESKTOP_PRIVATE_SESSION")
-        .expect("live input tests run only inside scripts/private-session.sh");
+        .expect("live input tests run only inside tests/e2e-linux/session/private-session.sh");
     let current = std::env::var("DISPLAY").unwrap_or_default();
     refuse_live_display(&current);
     let private = match std::env::var(OWN_DISPLAY_ENV) {
@@ -148,6 +121,7 @@ fn dismiss_shell_popup(display: &str) -> Result<(), String> {
             Step::Key { code, down: false },
         ],
         release_origin: None,
+        receiver: None,
     };
     let lease = crate::system::interaction::interaction_lease::acquire(deadline(8_000))
         .map_err(|error| format!("{error:?}"))?;
@@ -195,7 +169,7 @@ fn input_down(device: &str, input: &str) -> bool {
 }
 
 #[test]
-#[ignore = "needs scripts/private-session.sh --wm"]
+#[ignore = "needs tests/e2e-linux/session/private-session.sh --wm"]
 fn live_a_key_left_held_by_a_killed_client_is_released_by_the_next_call() {
     let display = private_display();
     if std::env::var("AD_HOLD_HELPER").is_ok() {
@@ -211,6 +185,7 @@ fn live_a_key_left_held_by_a_killed_client_is_released_by_the_next_call() {
                 Step::Pause(Duration::from_secs(60)),
             ],
             release_origin: None,
+            receiver: None,
         };
         let lease = crate::system::interaction::interaction_lease::acquire(deadline(70_000))
             .expect("lease");
@@ -250,6 +225,7 @@ fn live_a_key_left_held_by_a_killed_client_is_released_by_the_next_call() {
     let nudge = Plan {
         steps: vec![Step::MoveTo { x: 3, y: 3 }],
         release_origin: None,
+        receiver: None,
     };
     let lease =
         crate::system::interaction::interaction_lease::acquire(deadline(8_000)).expect("lease");

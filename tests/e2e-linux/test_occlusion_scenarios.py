@@ -39,6 +39,8 @@ class OcclusionScenarioTests(unittest.TestCase):
                 target = SimpleNamespace(windows=["w-target"])
                 cover = SimpleNamespace(windows=["w-cover"])
                 state = {"document": ("baseline", 8), "above": False, "stack": ["w-target", "w-cover"]}
+                xids = {"w-target": "0x2", "w-cover": "0x3"}
+                mapped = set(xids)
                 ctx = LegContext(tier, "headed", legs.leg_by_id("occlusion." + name),
                                  member_reader=lambda _: frozenset())
                 def product(tier, argv, **kw):
@@ -63,11 +65,14 @@ class OcclusionScenarioTests(unittest.TestCase):
                     patch.object(occlusion, "_above_state", side_effect=lambda *a: state["above"], create=True), \
                     patch.object(occlusion.x11, "set_above", side_effect=lambda t, w, on: state.update(above=on)), \
                     patch.object(occlusion.x11, "stacking", side_effect=lambda *a: list(state["stack"])), \
-                    patch.object(occlusion.x11, "xid", return_value="0x2"), \
+                    patch.object(occlusion.x11, "xid", side_effect=lambda t, w: xids[w]), \
+                    patch.object(occlusion.x11, "stacking_xids",
+                                 side_effect=lambda *a: [xids[w] for w in state["stack"] if w in mapped]), \
                     patch.object(occlusion.x11, "restore_active", side_effect=restore_active), \
-                    patch.object(occlusion.apps, "stop"), \
+                    patch.object(occlusion.apps, "stop", side_effect=lambda app: mapped.difference_update(app.windows)), \
                     patch("runner.verdict.run_product", side_effect=product):
                     getattr(occlusion, name)(ctx)
                 self.assertEqual(verdict.evaluate(ctx), [])
+                self.assertEqual(mapped, set())
                 self.assertEqual(state, {"document": ("baseline", 8), "above": False,
                                          "stack": ["w-target", "w-cover"]})

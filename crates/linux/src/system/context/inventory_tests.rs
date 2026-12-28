@@ -3,9 +3,9 @@ use serde_json::json;
 
 use super::*;
 use crate::system::process::process_facts::ProcessFacts;
-use crate::system::process::toolkit_id::ToolkitId;
 use crate::system::registry::registry_app::assemble;
 use crate::tree::AtspiElement;
+use crate::tree::properties::toolkit_id::ToolkitId;
 
 fn app(pid: u32, name: &str, aliases: &[&str]) -> RegistryApp {
     let mut app = assemble(
@@ -14,7 +14,7 @@ fn app(pid: u32, name: &str, aliases: &[&str]) -> RegistryApp {
             executable: None,
             comm: name.into(),
             exe_basename: Some(name.into()),
-            instance: format!("boot:{pid}"),
+            instance: format!("0123456789abcdef0123456789abcdef:{pid}"),
         },
         Some(Some(name.into())),
         ToolkitId::default(),
@@ -59,8 +59,8 @@ fn one_inventory_preserves_substring_alias_union_instances_and_incomplete_eviden
             .map(|app| (app.pid.get(), app.process_instance.as_deref()))
             .collect::<Vec<_>>(),
         [
-            (1, Some("boot:1")),
-            (2, Some("boot:2")),
+            (1, Some("0123456789abcdef0123456789abcdef:1")),
+            (2, Some("0123456789abcdef0123456789abcdef:2")),
             (2, Some("boot:replacement"))
         ]
     );
@@ -188,4 +188,34 @@ fn a_substring_match_is_not_replaced_by_an_unrelated_off_bus_diagnostic() {
     .unwrap();
     assert_eq!(inventory.apps.len(), 1);
     assert_eq!(inventory.apps[0].pid.get(), 8);
+}
+
+#[test]
+fn an_exact_lookup_keeps_the_app_named_by_the_query_over_one_that_only_aliases_it() {
+    let registry = Registry {
+        apps: vec![
+            app(1, "calculator", &[]),
+            app(2, "python3", &["calculator"]),
+        ],
+        skipped: Vec::new(),
+    };
+    let inventory = finish(
+        registry,
+        AppInventoryQuery::Exact {
+            name: "calculator",
+            bundle_id: None,
+        },
+        &HashSet::new(),
+        &[],
+    )
+    .unwrap();
+
+    assert_eq!(
+        inventory
+            .apps
+            .iter()
+            .map(|app| app.pid.get())
+            .collect::<Vec<_>>(),
+        [1]
+    );
 }

@@ -16,7 +16,7 @@
 [CmdletBinding()]
 param(
     [ValidateSet('devbox', 'ci')][string]$Label = 'devbox',
-    [string]$UiAutomationVersion = '0.25.0'
+    [string]$UiAutomationVersion = '0.26.0'
 )
 
 $ErrorActionPreference = 'Stop'

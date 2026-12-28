@@ -4,7 +4,7 @@ use crate::AccessibilityNode;
 use crate::commands::query;
 use crate::{
     AppError, IdentityPredicate, LocatorQuery, StatePredicate, adapter::PlatformAdapter,
-    context::CommandContext, tree::search_text,
+    context::CommandContext, locator::live_locator::LocatorSelection, tree::search_text,
 };
 use serde_json::Value;
 
@@ -22,14 +22,80 @@ pub struct FindFilterArgs {
     pub exact: bool,
 }
 
-/// Result-shaping fields: which of the matches to return. Mutually exclusive
-/// at the CLI/batch layer (enforced by [`validate_find_mode`]).
+/// Result-shaping fields: which of the matches to return. `FindSelectionArgs::resolve`
+/// turns them into the one mode they select, and refuses more than one.
 pub struct FindSelectionArgs {
     pub count: bool,
     pub first: bool,
     pub last: bool,
     pub nth: Option<usize>,
     pub limit: Option<usize>,
+}
+
+/// How many matches a find answers with. Resolved once from the flags, so the
+/// traversal and the response shape can never disagree about the mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FindSelection {
+    All,
+    Count,
+    First,
+    Last,
+    Nth(usize),
+    Limit(usize),
+}
+
+impl FindSelectionArgs {
+    /// Reads the mutually exclusive result-shaping flags into the mode they
+    /// select. More than one mode is a caller error, not a precedence rule.
+    pub(crate) fn resolve(&self) -> Result<FindSelection, AppError> {
+        let mode = match (self.count, self.first, self.last, self.nth, self.limit) {
+            (true, false, false, None, None) => FindSelection::Count,
+            (false, true, false, None, None) => FindSelection::First,
+            (false, false, true, None, None) => FindSelection::Last,
+            (false, false, false, Some(index), None) => FindSelection::Nth(index),
+            (false, false, false, None, Some(limit)) => FindSelection::Limit(limit),
+            (false, false, false, None, None) => FindSelection::All,
+            _ => {
+                return Err(AppError::invalid_input_with_suggestion(
+                    "find accepts only one result-shaping mode",
+                    "Use one of --count, --first, --last, --nth, or --limit.",
+                ));
+            }
+        };
+        Ok(mode)
+    }
+}
+
+impl FindSelection {
+    /// The traversal selection this mode asks for. A zero limit is the caller
+    /// asking for every match, and no limit at all means the shipped default.
+    pub(crate) fn locator_selection(self) -> LocatorSelection {
+        match self {
+            Self::Count => LocatorSelection::Count,
+            Self::First => LocatorSelection::First,
+            Self::Last => LocatorSelection::Last,
+            Self::Nth(index) => LocatorSelection::Nth(saturated_u32(index)),
+            Self::Limit(0) => LocatorSelection::All { limit: None },
+            Self::Limit(limit) => LocatorSelection::Limit(saturated_u32(limit)),
+            Self::All => LocatorSelection::All {
+                limit: Some(saturated_u32(DEFAULT_LIMIT)),
+            },
+        }
+    }
+
+    /// Only a count answers without reading the nodes that matched.
+    pub(crate) fn is_count(self) -> bool {
+        matches!(self, Self::Count)
+    }
+
+    /// The modes that answer with the one match they selected.
+    pub(crate) fn answers_with_one_match(self) -> bool {
+        matches!(self, Self::First | Self::Last | Self::Nth(_))
+    }
+}
+
+fn saturated_u32(value: usize) -> u32 {
+    u32::try_from(value).unwrap_or(u32::MAX)
 }
 
 pub struct FindArgs {
@@ -48,27 +114,29 @@ pub fn execute(
     adapter: &dyn PlatformAdapter,
     context: &CommandContext,
 ) -> Result<Value, AppError> {
-    validate_find_mode(&args)?;
+    let selection = args.selection.resolve()?;
     super::surface_scope::reject_root_with_surface("find", args.root.as_deref(), args.surface)?;
     adapter.check_surface_support(args.surface)?;
     let query = locator_query_from_args(&args)?;
     query.validate_states().map_err(AppError::Adapter)?;
 
-    live::execute(&args, &query, adapter, context).map_err(name_the_traversal_remedy)
+    live::execute(&args, &selection, &query, adapter, context).map_err(name_the_traversal_remedy)
 }
 
 /// A traversal that ran out of budget on a large tree is not evidence the
 /// target is unresponsive, which is what the shared timeout suggestion says.
 /// The caller has two real levers here - a bigger budget, or a narrower
 /// search - so this names them instead of sending them to inspect a healthy
-/// app. Applied at this boundary rather than in the shared constructor,
-/// which every other command reaches and whose wording is asserted on
-/// elsewhere.
+/// app. A timeout that declares retrying cannot help keeps its own suggestion,
+/// because a bigger budget is not a lever for it. Applied at this boundary
+/// rather than in the shared constructor, which every other command reaches
+/// and whose wording is asserted on elsewhere.
 fn name_the_traversal_remedy(error: AppError) -> AppError {
     let AppError::Adapter(adapter_error) = error else {
         return error;
     };
-    if adapter_error.code != crate::ErrorCode::Timeout {
+    if adapter_error.code != crate::ErrorCode::Timeout || !adapter_error.permits_retry_by_default()
+    {
         return AppError::Adapter(adapter_error);
     }
     AppError::Adapter(adapter_error.with_suggestion(
@@ -117,25 +185,6 @@ fn locator_query_from_args(args: &FindArgs) -> Result<LocatorQuery, AppError> {
         states: args.states.clone(),
         ..LocatorQuery::default()
     })
-}
-
-fn validate_find_mode(args: &FindArgs) -> Result<(), AppError> {
-    let selector_count = [
-        args.selection.count,
-        args.selection.first,
-        args.selection.last,
-        args.selection.nth.is_some(),
-    ]
-    .into_iter()
-    .filter(|selected| *selected)
-    .count();
-    if selector_count > 1 || (selector_count == 1 && args.selection.limit.is_some()) {
-        return Err(AppError::invalid_input_with_suggestion(
-            "find accepts only one result-shaping mode",
-            "Use one of --count, --first, --last, --nth, or --limit.",
-        ));
-    }
-    Ok(())
 }
 
 #[cfg(test)]

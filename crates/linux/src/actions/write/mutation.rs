@@ -1,8 +1,9 @@
-use agent_desktop_core::{AdapterError, DeliverySemantics, ErrorCode};
+use agent_desktop_core::{AdapterError, DeliveryObservation, DeliverySemantics, ErrorCode};
 use serde_json::{Value, json};
 
+use crate::tree::properties::absence::Failure;
 use crate::tree::properties::absence::{UNKNOWN_OBJECT, failure, failure_of_name};
-use crate::tree::properties::failure::Failure;
+use crate::tree::vocabulary::role_numbers::PASSWORD_TEXT;
 
 const NOT_SUPPORTED: &str = "org.freedesktop.DBus.Error.NotSupported";
 const PROPERTY_READ_ONLY: &str = "org.freedesktop.DBus.Error.PropertyReadOnly";
@@ -199,8 +200,24 @@ pub(crate) fn abort_error(
     }
 }
 
-pub(crate) fn deadline_error(error: AdapterError, sent: bool) -> AdapterError {
-    if sent {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Phase {
+    BeforeSend,
+    InFlight,
+}
+
+impl Phase {
+    pub(crate) fn of(sent: bool) -> Self {
+        if sent {
+            Self::InFlight
+        } else {
+            Self::BeforeSend
+        }
+    }
+}
+
+pub(crate) fn deadline_error(error: AdapterError, phase: Phase) -> AdapterError {
+    if phase == Phase::InFlight {
         error
             .with_suggestion(READ_FIRST)
             .with_disposition(DeliverySemantics::uncertain())
@@ -217,6 +234,74 @@ pub(crate) fn with_value_chars(error: AdapterError, chars: usize) -> AdapterErro
     error.with_details(details)
 }
 
+const SECURE_TOKEN: &str = "secure";
+
+pub(crate) fn is_secure(role: Option<u32>, tokens: Option<&[String]>, flagged: bool) -> bool {
+    flagged
+        || role == Some(PASSWORD_TEXT)
+        || tokens.is_some_and(|words| words.iter().any(|word| word == SECURE_TOKEN))
+}
+
+pub(crate) fn guarded(secure: bool, read: impl FnOnce() -> Option<String>) -> Option<String> {
+    if secure { None } else { read() }
+}
+
+pub(crate) fn scrub(mut error: AdapterError, written: &str, secure: bool) -> AdapterError {
+    if !secure || written.is_empty() {
+        return error;
+    }
+    let redact = |field: &mut String| {
+        if field.contains(written) {
+            *field = field.replace(written, "[withheld]");
+        }
+    };
+    redact(&mut error.message);
+    error.suggestion.iter_mut().for_each(redact);
+    error.platform_detail.iter_mut().for_each(redact);
+    let echoed = error
+        .details
+        .as_ref()
+        .is_some_and(|details| details.to_string().contains(written));
+    if echoed {
+        error.details = None;
+    }
+    error
+}
+
+pub(crate) fn judge_effect<T>(
+    requested: &T,
+    before: Option<&T>,
+    after: Option<&T>,
+    same: impl Fn(&T, &T) -> bool,
+    ignored: impl FnOnce() -> AdapterError,
+) -> Result<DeliveryObservation, AdapterError> {
+    match after {
+        None => Ok(DeliveryObservation::Unread),
+        Some(read) if same(read, requested) => Ok(DeliveryObservation::Verified),
+        Some(read) if before.is_some_and(|old| same(read, old)) => Err(ignored()),
+        Some(_) => Ok(DeliveryObservation::Unverified),
+    }
+}
+
+pub(crate) fn effect_not_observed(message: &str, suggestion: &str) -> AdapterError {
+    AdapterError::new(ErrorCode::ActionFailed, message)
+        .with_suggestion(suggestion)
+        .with_details(serde_json::json!({ "cause": "write_ignored" }))
+        .with_disposition(DeliverySemantics::delivered_unverified())
+}
+
 #[cfg(test)]
 #[path = "mutation_tests.rs"]
-mod tests;
+mod mutation_tests;
+
+#[cfg(test)]
+#[path = "secure_write_tests.rs"]
+mod secure_write_tests;
+
+#[cfg(test)]
+#[path = "secure_rung_tests.rs"]
+mod secure_rung_tests;
+
+#[cfg(test)]
+#[path = "effect_judge_tests.rs"]
+mod effect_judge_tests;

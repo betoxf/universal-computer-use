@@ -1,6 +1,6 @@
 use super::*;
 use crate::system::window::cg_window::WindowRecord;
-use agent_desktop_core::Rect;
+use agent_desktop_core::{Deadline, Rect};
 use rustc_hash::FxHashMap;
 
 #[derive(Clone)]
@@ -81,7 +81,7 @@ fn windows_from_records_marks_single_focused_window_once() {
             record("Mail", 10, "Inbox", 2),
         ],
         false,
-        |_| Ok(ax_state(Some((Some("Inbox".to_string()), Some(2))))),
+        |_, _| Ok(ax_state(Some((Some("Inbox".to_string()), Some(2))))),
         |_, _| Ok(true),
     )
     .unwrap();
@@ -98,7 +98,7 @@ fn windows_from_records_focus_only_filters_unfocused_windows() {
             record("Mail", 10, "Sent", 2),
         ],
         true,
-        |_| Ok(ax_state(Some((Some("Sent".to_string()), Some(2))))),
+        |_, _| Ok(ax_state(Some((Some("Sent".to_string()), Some(2))))),
         |_, _| Ok(true),
     )
     .unwrap();
@@ -121,7 +121,7 @@ fn windows_from_records_preserve_capture_bounds() {
     let windows = windows_from_records_with_focus(
         vec![source],
         false,
-        |_| Ok(ax_state(None)),
+        |_, _| Ok(ax_state(None)),
         |_, _| Ok(true),
     )
     .unwrap();
@@ -134,7 +134,7 @@ fn cg_window_without_an_ax_element_is_labelled_inaccessible() {
     let windows = windows_from_records_with_focus(
         vec![record("Clock", 10, "Untitled", 7)],
         false,
-        |_| Ok(ax_state(None)),
+        |_, _| Ok(ax_state(None)),
         |_, _| Ok(true),
     )
     .unwrap();
@@ -152,7 +152,7 @@ fn visible_windows_survive_ax_inventory_failure() {
     let mut windows = windows_from_records_with_focus(
         vec![visible, panel],
         false,
-        |_| Err(AdapterError::timeout("AX unavailable")),
+        |_, _| Err(AdapterError::timeout("AX unavailable")),
         |_, _| Ok(true),
     )
     .unwrap();
@@ -170,7 +170,7 @@ fn offscreen_only_inventory_requires_ax_classification() {
     let error = windows_from_records_with_focus(
         vec![offscreen],
         false,
-        |_| Err(AdapterError::timeout("AX unavailable")),
+        |_, _| Err(AdapterError::timeout("AX unavailable")),
         |_, _| Ok(true),
     )
     .unwrap_err();
@@ -183,7 +183,7 @@ fn windows_from_records_never_publish_zero_window_ids() {
     let windows = windows_from_records_with_focus(
         vec![record("Preview", 10, "Unverified", 0)],
         false,
-        |_| Ok(ax_state(None)),
+        |_, _| Ok(ax_state(None)),
         |_, _| Ok(true),
     )
     .unwrap();
@@ -197,7 +197,7 @@ fn window_inventory_rejects_owner_generation_change_around_focus_read() {
     let error = windows_from_records_with_focus(
         vec![record("Preview", 10, "Document", 7)],
         false,
-        |_| Ok(ax_state(None)),
+        |_, _| Ok(ax_state(None)),
         |_, _| {
             checks += 1;
             Ok(checks == 1)
@@ -233,7 +233,7 @@ fn deadline_window_inventory_rejects_expiry_before_native_reads() {
         focused_only: false,
     };
 
-    let error = list_windows_until(&filter, Instant::now()).unwrap_err();
+    let error = list_windows_until(&filter, Deadline::after(0).unwrap()).unwrap_err();
 
     assert_eq!(error.code.as_str(), "TIMEOUT");
 }
@@ -367,4 +367,34 @@ fn narrowing_leaves_nothing_when_an_application_has_only_panels() {
     narrow_to_real_windows(&mut windows);
 
     assert!(windows.is_empty());
+}
+
+#[test]
+fn the_accessibility_read_is_told_which_windows_are_hidden_from_the_screen() {
+    let mut first_hidden = record("Mail", 10, "Hidden one", 2);
+    first_hidden.visible = false;
+    let mut second_hidden = record("Mail", 10, "Hidden two", 3);
+    second_hidden.visible = false;
+    let mut other_app = record("Preview", 11, "Other", 9);
+    other_app.visible = false;
+    let mut seen = Vec::new();
+
+    windows_from_records_with_focus(
+        vec![
+            record("Mail", 10, "Shown", 1),
+            first_hidden,
+            second_hidden,
+            other_app,
+        ],
+        false,
+        |pid, hidden| {
+            seen.push((pid, hidden.to_vec()));
+            Ok(ax_state(None))
+        },
+        |_, _| Ok(true),
+    )
+    .unwrap();
+
+    seen.sort();
+    assert_eq!(seen, vec![(10, vec![2, 3]), (11, vec![9])]);
 }

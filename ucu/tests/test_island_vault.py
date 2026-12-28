@@ -260,6 +260,17 @@ class FakeIslandProxy(WatchingProxy):
 
 
 class IslandApprovalAndPasskeyTest(unittest.TestCase):
+    def test_numbered_input_keeps_the_typed_text_out_of_the_activity_preview(self):
+        proxy = FakeIslandProxy(self)
+        proxy.initialize()
+        proxy.look()
+        for verb in ("type", "set-value", "select"):
+            result = proxy.act({"do": verb, "on": 2, "text": "private example"})
+            self.assertFalse(result["result"]["isError"], proxy.text(result))
+            proxy.wait_until(lambda: any(r.get("action", "").startswith(verb.capitalize())
+                                         for r in proxy.island_requests if r.get("action")))
+        self.assertNotIn("private example", json.dumps(proxy.island_requests))
+
     def test_codex_title_only_goes_to_the_active_preview(self):
         proxy = FakeIslandProxy(self)
         proxy.initialize("codex-mcp-client")

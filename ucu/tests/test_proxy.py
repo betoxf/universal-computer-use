@@ -132,7 +132,12 @@ class Proxy:
         return [call for call in calls if command in (None, call[0])]
 
     def batched(self):
-        return [entry for call in self.engine_calls("batch") for entry in json.loads(call[1])]
+        lines = self.engine_log.read_text().splitlines() if self.engine_log.exists() else []
+        return [entry for call in map(json.loads, lines) if call["args"][0] == "batch"
+                for entry in json.loads(call["stdin"])]
+
+    def next_batch(self, *results, **details):
+        self.engine_log.with_name("next-batch").write_text(json.dumps({"results": results, **details}))
 
     def wait_until(self, predicate):
         deadline = time.monotonic() + 10
@@ -275,6 +280,86 @@ class ServerTest(unittest.TestCase):
         self.assertEqual([entry["args"]["ref_id"] for entry in self.server.batched()],
                          ["@s1:e71", "@s1:e1", "@s1:e72", "@s1:e1"])
 
+    def test_partial_typing_never_replays_the_string_or_sends_the_next_step(self):
+        self.server.look()
+        self.server.next_batch({"ok": False, "error": {
+            "code": "TEXT_DROPPED", "message": "Only part arrived",
+            "disposition": {"delivery": "delivered_unverified", "retry": "unsafe"},
+            "details": {"confirmed_units": 1, "requested_units": 3}}})
+        result = self.server.act({"do": "type", "name": "Note", "text": "abc"}, {"do": "press", "keys": "Return"})
+        self.assertTrue(result["result"]["isError"])
+        self.assertIn("missing text", self.server.text(result))
+        self.assertEqual([step["command"] for step in self.server.batched()], ["type"])
+        self.assertGreater(len(self.server.engine_calls("snapshot")), 1)
+
+    def test_a_name_or_a_stale_ref_never_overrides_uncertain_delivery(self):
+        for disposition in ({}, {"delivery": "delivery_uncertain", "retry": "unsafe"},
+                            {"delivery": "unknown", "retry": "unknown"},
+                            {"delivery": "delivered_verified", "retry": "safe"}):
+            with self.subTest(disposition=disposition):
+                before = len(self.server.batched())
+                self.server.next_batch({"ok": False, "error": {
+                    "code": "STALE_REF", "message": "Window changed", "disposition": disposition}})
+                result = self.server.act({"do": "click", "name": "Add"})
+                self.assertTrue(result["result"]["isError"])
+                self.assertEqual(len(self.server.batched()), before + 1)
+
+    def test_never_falls_back_to_coordinates_after_uncertain_delivery(self):
+        self.server.next_batch({"ok": False, "error": {
+            "code": "ACTION_NOT_SUPPORTED", "message": "Cannot click",
+            "disposition": {"delivery": "delivery_uncertain", "retry": "unsafe"},
+            "details": {"checks": [{"check": "supported_action", "status": "fail",
+                                    "reason": "physical fallback is denied"}]}}})
+        result = self.server.act({"do": "double-click", "on": 1})
+        self.assertTrue(result["result"]["isError"])
+        self.assertEqual([step["command"] for step in self.server.batched()], ["double-click"])
+
+    def test_a_short_batch_reports_the_first_missing_step_without_repeating_anything(self):
+        self.server.next_batch({"ok": True, "index": 0}, stopped={"reason": "deadline", "after_index": 0},
+                               total_entries=2, completed_entries=1, not_started_entries=1)
+        result = self.server.act({"do": "click", "name": "Add"}, {"do": "click", "name": "Add"})
+        self.assertTrue(result["result"]["isError"])
+        self.assertIn("Step 2 failed", self.server.text(result))
+        self.assertEqual(len(self.server.engine_calls("batch")), 1)
+
+    def test_a_rewritten_field_stops_before_return(self):
+        for details in ({"typing": {"echo": "contradicted"}},
+                        {"typing": {"echo": "confirmed"}, "verification_reason": "postcondition_mismatch"},
+                        {"verification_reason": "postcondition_mismatch"}):
+            with self.subTest(details=details):
+                before = len(self.server.batched())
+                self.server.next_batch({"ok": True, "data": {"details": details}})
+                result = self.server.act({"do": "type", "name": "Note", "text": "xyz"},
+                                         {"do": "press", "keys": "Return"})
+                self.assertTrue(result["result"]["isError"])
+                self.assertIn("different text", self.server.text(result))
+                self.assertEqual([step["command"] for step in self.server.batched()[before:]], ["type"])
+
+    def test_distinguishes_a_verified_click_from_one_with_no_observed_effect(self):
+        self.server.next_batch({"ok": True, "data": {"effect": "observed",
+                                "disposition": {"delivery": "delivered_verified", "retry": "unsafe"}}},
+                               {"ok": True, "data": {"effect": "not_observed",
+                                "disposition": {"delivery": "delivered_unverified", "retry": "unsafe"}}})
+        result = self.server.act({"do": "click", "name": "Add"}, {"do": "click", "name": "Add"})
+        self.assertFalse(result["result"]["isError"])
+        self.assertIn("Step 2", self.server.text(result))
+        self.assertNotIn("Step 1", self.server.text(result))
+        self.assertEqual(len(self.server.batched()), 2)
+
+    def test_batch_text_only_reaches_the_engine_on_stdin(self):
+        text = "A line with spaces\nCafé and a quote \""
+        result = self.server.act({"do": "type", "name": "Note", "text": text})
+        self.assertFalse(result["result"]["isError"], self.server.text(result))
+        self.assertEqual(self.server.engine_calls("batch"), [["batch", "-", "--stop-on-error"]])
+        self.assertEqual(self.server.batched()[0]["args"]["text"], text)
+
+    def test_unverified_click_without_an_effect_witness_still_gets_a_note(self):
+        self.server.next_batch({"ok": True, "data": {
+            "disposition": {"delivery": "delivered_unverified", "retry": "unsafe"}}})
+        result = self.server.act({"do": "click", "name": "Add"})
+        self.assertIn("Step 1", self.server.text(result))
+        self.assertEqual(len(self.server.batched()), 1)
+
     def test_asks_which_one_when_a_name_fits_several(self):
         reply = self.server.act({"do": "click", "name": "Add"}, app="Twins")
         self.assertTrue(reply["result"]["isError"])
@@ -294,11 +379,39 @@ class ServerTest(unittest.TestCase):
         late = self.server.act({"do": "wait", "text": "never there", "amount": 1})
         self.assertIn('didn\'t show "never there" within 1 seconds', self.server.text(late))
 
+    def test_waits_for_the_app_instance_that_owns_the_seen_window(self):
+        self.server.look()
+        result = self.server.act({"do": "wait", "surface": "any", "amount": 3})
+        self.assertFalse(result["result"]["isError"], self.server.text(result))
+        self.assertIn("sheet", self.server.text(result))
+        self.assertEqual(self.server.engine_calls("wait"), [
+            ["wait", "--app", "Calculator", "--window-id", "w-1", "--surface", "any", "--timeout", "3000"]])
+
+    def test_surface_wait_stops_on_timeout_and_distinguishes_an_unread_window(self):
+        for kind, reason in (("popover", "didn't appear"), ("alert", "couldn't read")):
+            result = self.server.act({"do": "wait", "surface": kind, "amount": 1}, {"do": "click", "name": "Add"})
+            self.assertTrue(result["result"]["isError"])
+            self.assertIn(reason, self.server.text(result))
+        self.assertEqual(self.server.batched(), [])
+
+    def test_a_sheet_cannot_satisfy_a_menu_wait(self):
+        result = self.server.act({"do": "wait", "surface": "menu"}, app="Other surface")
+        self.assertTrue(result["result"]["isError"])
+        self.assertIn("couldn't confirm", self.server.text(result))
+
+    def test_rejects_ambiguous_and_invalid_surface_waits_before_acting(self):
+        for target in ({"surface": "menu", "text": "Open"}, {"surface": "bad"}, {"surface": "menu", "amount": -1}):
+            result = self.server.act({"do": "click", "name": "Add"}, {"do": "wait", **target})
+            self.assertTrue(result["result"]["isError"])
+        self.assertEqual(self.server.engine_calls("wait"), [])
+        self.assertEqual(self.server.batched(), [])
+
     def test_shows_only_the_lines_with_a_text(self):
         text = self.server.text(self.server.look(find="add"))
         self.assertEqual(text.splitlines(), ['Window: "Calculator". Lines with "add":', "window Calculator",
                                              "\t1 button Add"])
-        self.assertIn('Nothing in "Calculator" contains "zzz"', self.server.text(self.server.look(find="zzz")))
+        self.assertEqual(self.server.text(self.server.look(find="zzz")), 'Nothing in "Calculator" contains "zzz".')
+        self.assertIn("scroll it for its other rows", self.server.text(self.server.look("Processes", find="zzz")))
 
     def test_keeps_a_long_window_short_and_says_how_to_see_the_rest(self):
         lines = self.server.text(self.server.look("Long")).splitlines()
@@ -479,7 +592,7 @@ class ServerTest(unittest.TestCase):
     def test_gives_the_chat_an_engine_session_of_its_own_and_ends_it(self):
         self.server.look()
         lines = [json.loads(line) for line in self.server.engine_log.read_text().splitlines()]
-        self.assertEqual(lines[0]["args"], ["session", "start"])
+        self.assertEqual(lines[0]["args"], ["session", "start", "--no-trace"])
         self.assertEqual(lines[1]["session"], "run-1")
         self.server.process.stdin.close()
         self.server.process.wait(10)

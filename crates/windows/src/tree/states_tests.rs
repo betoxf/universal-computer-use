@@ -231,3 +231,37 @@ fn legacy_state_haspopup_bit_alongside_an_unrelated_bit_emits_haspopup() {
     assert!(states.contains(&state::HASPOPUP.to_string()));
     assert!(!states.contains(&state::BUSY.to_string()));
 }
+
+#[test]
+fn a_chosen_radio_without_a_toggle_pattern_is_checked() {
+    let chosen = resolved(
+        vec![
+            flag(TreeProperty::ToggleAvailable, false),
+            flag(TreeProperty::SelectionItemAvailable, true),
+            flag(TreeProperty::SelectionItemIsSelected, true),
+        ],
+        "radiobutton",
+    );
+    assert!(chosen.contains(&state::CHECKED.to_string()));
+    let unchosen = resolved(
+        vec![
+            flag(TreeProperty::ToggleAvailable, false),
+            flag(TreeProperty::SelectionItemAvailable, true),
+            flag(TreeProperty::SelectionItemIsSelected, false),
+        ],
+        "radiobutton",
+    );
+    assert!(!unchosen.contains(&state::CHECKED.to_string()));
+}
+
+#[test]
+fn a_selected_item_that_is_not_a_radio_is_not_checked() {
+    let states = resolved(
+        vec![
+            flag(TreeProperty::SelectionItemAvailable, true),
+            flag(TreeProperty::SelectionItemIsSelected, true),
+        ],
+        "listitem",
+    );
+    assert!(!states.contains(&state::CHECKED.to_string()));
+}

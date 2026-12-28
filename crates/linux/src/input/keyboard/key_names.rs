@@ -1,9 +1,13 @@
 use agent_desktop_core::{AdapterError, DeliverySemantics, ErrorCode, Modifier};
 
 pub(crate) const KEYSYM_SHIFT_L: u32 = 0xffe1;
+pub(crate) const KEYSYM_SHIFT_R: u32 = 0xffe2;
 pub(crate) const KEYSYM_CONTROL_L: u32 = 0xffe3;
+pub(crate) const KEYSYM_CONTROL_R: u32 = 0xffe4;
 pub(crate) const KEYSYM_ALT_L: u32 = 0xffe9;
+pub(crate) const KEYSYM_ALT_R: u32 = 0xffea;
 pub(crate) const KEYSYM_SUPER_L: u32 = 0xffeb;
+pub(crate) const KEYSYM_SUPER_R: u32 = 0xffec;
 pub(crate) const KEYSYM_RETURN: u32 = 0xff0d;
 pub(crate) const KEYSYM_TAB: u32 = 0xff09;
 
@@ -87,10 +91,14 @@ fn function_key_number(lowered: &str) -> Option<u32> {
 
 pub(crate) fn modifier_keysym(modifier: &Modifier) -> u32 {
     match modifier {
-        Modifier::Shift => KEYSYM_SHIFT_L,
-        Modifier::Ctrl => KEYSYM_CONTROL_L,
-        Modifier::Alt => KEYSYM_ALT_L,
-        Modifier::Meta => KEYSYM_SUPER_L,
+        Modifier::Shift | Modifier::LeftShift => KEYSYM_SHIFT_L,
+        Modifier::RightShift => KEYSYM_SHIFT_R,
+        Modifier::Ctrl | Modifier::LeftCtrl => KEYSYM_CONTROL_L,
+        Modifier::RightCtrl => KEYSYM_CONTROL_R,
+        Modifier::Alt | Modifier::LeftAlt => KEYSYM_ALT_L,
+        Modifier::RightAlt => KEYSYM_ALT_R,
+        Modifier::Meta | Modifier::LeftMeta => KEYSYM_SUPER_L,
+        Modifier::RightMeta => KEYSYM_SUPER_R,
     }
 }
 

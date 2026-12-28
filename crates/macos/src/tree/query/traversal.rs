@@ -1,31 +1,34 @@
 use super::{arena::TraversalArena, child_read::ChildRead, node_read::read_node};
 use crate::tree::AXElement;
 use agent_desktop_core::{
-    AdapterError, ErrorCode, ObservationRequest, ObservationSource, ObservedSubtree, ObservedTree,
+    AdapterError, Deadline, ErrorCode, ObservationRequest, ObservationSource, ObservedSubtree,
+    ObservedTree,
 };
 use serde_json::json;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub(crate) struct LocatorTraversal {
     request: ObservationRequest,
     context: crate::tree::TreeBuildContext,
-    deadline: Instant,
+    deadline: Deadline,
     arena: TraversalArena,
     usage: crate::tree::observation_usage::ObservationUsage,
+    early_stop: agent_desktop_core::EarlyStopProgress,
 }
 
 impl LocatorTraversal {
     pub(crate) fn new(
         request: &ObservationRequest,
         context: crate::tree::TreeBuildContext,
-        deadline: Instant,
+        deadline: Deadline,
     ) -> Self {
         Self {
-            request: *request,
+            request: request.clone(),
             context,
             deadline,
             arena: TraversalArena::new(),
             usage: crate::tree::observation_usage::ObservationUsage::new(request.budget),
+            early_stop: agent_desktop_core::EarlyStopProgress::default(),
         }
     }
 
@@ -33,11 +36,13 @@ impl LocatorTraversal {
         mut self,
         root: AXElement,
         source: ObservationSource,
-    ) -> Result<(ObservedTree, bool, agent_desktop_core::LocatorStats), AdapterError> {
+    ) -> Result<(ObservedTree, bool, bool, agent_desktop_core::LocatorStats), AdapterError> {
+        let _processes = crate::tree::resolve::retained::ObservedProcesses::open();
         self.arena.add_handles(1);
         let root = self.visit(root, 0, 0)?;
         let complete = self.arena.structurally_complete;
         let renderer_ready = self.arena.stats.activation.ready;
+        let native_content = self.arena.native_content_observed;
         let stats = self.arena.finish()?;
         let root = root.ok_or_else(|| {
             let code = if stats.reads.health.deadline_exhausted > 0 {
@@ -56,7 +61,7 @@ impl LocatorTraversal {
             }))
         })?;
         let tree = ObservedTree::from_roots(vec![root], source, stats.clone(), complete)?;
-        Ok((tree, renderer_ready, stats))
+        Ok((tree, renderer_ready, native_content, stats))
     }
 
     fn visit(
@@ -85,13 +90,14 @@ impl LocatorTraversal {
         }
         self.note_visit(logical_depth, raw_depth);
         let requirements = self.request.evidence_for_raw_depth(raw_depth);
-        let boundary_elements = boundary_label_elements(self.request, raw_depth);
+        let boundary_elements = boundary_label_elements(&self.request, raw_depth);
         let child_plan = super::child_read_plan::ChildReadPlan::boundary_aware(
             self.usage.child_capacity(),
             boundary_elements,
             logical_depth,
             self.request.max_logical_depth,
-        );
+        )
+        .with_visible_rows(self.request.observation_mode.visible_rows);
         let read = read_node(
             &element,
             super::node_read_context::NodeReadContext {
@@ -99,10 +105,17 @@ impl LocatorTraversal {
                 stats: &mut self.arena.stats,
                 usage: &mut self.usage,
                 requirements,
+                value_mode:
+                    crate::tree::properties::node_attribute_names::ValueReadMode::RoleFiltered,
                 deadline: self.deadline,
                 child_plan,
             },
         )?;
+        if read.evidence.role.known().is_some_and(|role| {
+            crate::tree::renderer_evidence::is_native_content_role(role.as_ref())
+        }) {
+            self.arena.native_content_observed = true;
+        }
         let renderer_surface_observed = read
             .evidence
             .role
@@ -125,6 +138,7 @@ impl LocatorTraversal {
             self.arena.mark_incomplete();
             return Ok(None);
         }
+        self.note_match(&read.evidence);
         let child_logical_depth = logical_depth + u8::from(!read.web_wrapper);
         if read.web_wrapper {
             self.arena.stats.traversal.web_wrapper_nodes += 1;
@@ -134,7 +148,10 @@ impl LocatorTraversal {
         let loaded_child_count = read.child_read.elements.len();
         self.arena.add_handles(loaded_child_count);
         let at_requested_boundary = child_logical_depth > self.request.max_logical_depth;
-        let (children, children_count, subtree_complete) = if at_requested_boundary {
+        let (children, children_count, subtree_complete) = if self.early_stop.stopped() {
+            self.arena.drop_handles(loaded_child_count);
+            (Vec::new(), None, false)
+        } else if at_requested_boundary {
             self.arena.drop_handles(loaded_child_count);
             (
                 Vec::new(),
@@ -144,17 +161,24 @@ impl LocatorTraversal {
                 read.child_read.complete,
             )
         } else {
+            let children_count = published_child_count(&read.child_read);
             self.usage.claim_edges(loaded_child_count);
             let original_viewport = self.context.window_bounds;
             self.context.window_bounds = crate::tree::element_bounds::clipped_viewport(
                 original_viewport,
                 read.attrs.role.as_deref().unwrap_or(""),
-                read.attrs.bounds,
+                read.attrs.subrole.as_deref(),
+                crate::tree::scroll_clip::clip_bounds(
+                    read.attrs.role.as_deref().unwrap_or(""),
+                    read.attrs.bounds,
+                    read.attrs.bars.horizontal,
+                    read.attrs.bars.vertical,
+                ),
             );
             let result = self.visit_children(read.child_read, (child_logical_depth, raw_depth));
             self.context.window_bounds = original_viewport;
             let (children, complete) = result?;
-            (children, None, complete)
+            (children, children_count, complete)
         };
         self.arena.ancestors.remove(&pointer);
         self.arena.drop_handles(1);
@@ -183,9 +207,15 @@ impl LocatorTraversal {
             return Ok((Vec::new(), false));
         }
         let total = read.elements.len();
+        let source_indices = read.source_indices;
         let mut children = Vec::new();
         let mut predecessors_complete = read.prefix_certain;
         for (child_index, child) in read.elements.into_iter().enumerate() {
+            if self.early_stop.stopped() {
+                self.arena.drop_handles(total.saturating_sub(child_index));
+                complete = false;
+                break;
+            }
             if self.remaining_budget().is_none() {
                 self.note_deadline_exhausted();
                 self.arena.drop_handles(total.saturating_sub(child_index));
@@ -198,7 +228,7 @@ impl LocatorTraversal {
                     let edge_complete = retained_edge_certainty(&mut predecessors_complete, true);
                     children.push(
                         subtree
-                            .with_source_child_index(child_index)
+                            .with_source_child_index(source_indices.index_of(child_index))
                             .with_predecessors_complete(edge_complete),
                     );
                 }
@@ -215,10 +245,17 @@ impl LocatorTraversal {
     }
 
     fn remaining_budget(&self) -> Option<Duration> {
-        self.deadline
-            .checked_duration_since(Instant::now())
-            .map(|remaining| remaining.min(crate::tree::locator_deadline::MAX_IPC_SLICE))
-            .filter(|remaining| !remaining.is_zero())
+        Some(
+            self.deadline
+                .remaining()
+                .min(crate::tree::properties::ax_ipc::MAX_IPC_SLICE),
+        )
+        .filter(|remaining| !remaining.is_zero())
+    }
+
+    fn note_match(&mut self, evidence: &agent_desktop_core::LocatorEvidence) {
+        self.early_stop
+            .note(self.request.early_stop.as_ref(), evidence);
     }
 
     fn note_deadline_exhausted(&mut self) {
@@ -239,6 +276,15 @@ impl LocatorTraversal {
     }
 }
 
+/// A read that stopped at its element budget knows the true total. A saturated
+/// read with no count carries a one-past sentinel and is not `complete`, so it
+/// publishes nothing.
+fn published_child_count(read: &ChildRead) -> Option<u32> {
+    (read.truncated() && read.complete)
+        .then(|| u32::try_from(read.total_count).ok())
+        .flatten()
+}
+
 fn retained_edge_certainty(prefix_certain: &mut bool, retained: bool) -> bool {
     let edge_certain = *prefix_certain;
     *prefix_certain &= retained;
@@ -250,7 +296,7 @@ fn retained_edge_certainty(prefix_certain: &mut bool, retained: bool) -> bool {
 /// only at its own boundary; a skeleton observation clamps depth everywhere,
 /// so every boundary node in the walk needs the same chance to name itself,
 /// not only the root.
-fn boundary_label_elements(request: ObservationRequest, raw_depth: u8) -> usize {
+fn boundary_label_elements(request: &ObservationRequest, raw_depth: u8) -> usize {
     let hydrates_selected_root = raw_depth == 0 && request.hydrates_root_name_from_children();
     if hydrates_selected_root || request.observation_mode.skeleton {
         crate::tree::child_labels::MAX_LABEL_ELEMENTS
@@ -267,13 +313,13 @@ mod tests {
     fn omitted_child_cannot_leave_its_parent_subtree_complete() {
         let mut request = ObservationRequest::snapshot(
             &agent_desktop_core::TreeOptions::default(),
-            agent_desktop_core::Deadline::after(1_000).unwrap(),
+            Deadline::after(1_000).unwrap(),
         );
         request.budget.max_nodes = 1;
         let mut traversal = LocatorTraversal::new(
             &request,
             crate::tree::TreeBuildContext::empty(false),
-            Instant::now() + Duration::from_secs(1),
+            Deadline::after(1000).unwrap(),
         );
         assert!(traversal.usage.claim_node());
         traversal.arena.add_handles(1);
@@ -287,6 +333,16 @@ mod tests {
         assert!(!complete);
         assert!(!traversal.arena.structurally_complete);
         assert!(traversal.arena.finish().is_ok());
+    }
+
+    #[test]
+    fn a_saturated_read_without_a_count_publishes_no_children_count() {
+        let mut read = ChildRead::empty(false);
+        read.elements.push(AXElement(std::ptr::null_mut()));
+        read.total_count = 2;
+        assert_eq!(published_child_count(&read), None);
+        read.complete = true;
+        assert_eq!(published_child_count(&read), Some(2));
     }
 
     #[test]
@@ -310,7 +366,7 @@ mod tests {
                 skeleton: true,
                 ..agent_desktop_core::TreeOptions::default()
             },
-            agent_desktop_core::Deadline::after(1_000).unwrap(),
+            Deadline::after(1_000).unwrap(),
         )
     }
 
@@ -319,11 +375,11 @@ mod tests {
         let request = skeleton_request();
 
         assert_eq!(
-            boundary_label_elements(request, 0),
+            boundary_label_elements(&request, 0),
             crate::tree::child_labels::MAX_LABEL_ELEMENTS
         );
         assert_eq!(
-            boundary_label_elements(request, 2),
+            boundary_label_elements(&request, 2),
             crate::tree::child_labels::MAX_LABEL_ELEMENTS
         );
     }
@@ -332,10 +388,10 @@ mod tests {
     fn non_skeleton_snapshot_only_hydrates_a_selected_root_not_every_boundary() {
         let request = ObservationRequest::snapshot(
             &agent_desktop_core::TreeOptions::default(),
-            agent_desktop_core::Deadline::after(1_000).unwrap(),
+            Deadline::after(1_000).unwrap(),
         );
 
-        assert_eq!(boundary_label_elements(request, 0), 0);
-        assert_eq!(boundary_label_elements(request, 2), 0);
+        assert_eq!(boundary_label_elements(&request, 0), 0);
+        assert_eq!(boundary_label_elements(&request, 2), 0);
     }
 }

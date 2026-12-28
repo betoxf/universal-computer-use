@@ -10,10 +10,10 @@
 use std::path::Path;
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_SHARING_VIOLATION, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE,
+    CloseHandle, ERROR_SHARING_VIOLATION, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE,
+    BY_HANDLE_FILE_INFORMATION, CreateFileW, DELETE, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE,
     FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, GetFileInformationByHandle, GetFileType,
     OPEN_EXISTING,
 };
@@ -37,17 +37,31 @@ pub(super) fn file_identity(handle: HANDLE) -> std::io::Result<FileIdentity> {
     ))
 }
 
-/// Opens `path` with `GENERIC_READ` and full sharing and reports whether
-/// that open was refused with `ERROR_SHARING_VIOLATION` - the signal that
-/// some handle currently holds the file exclusively. Any other outcome
-/// (success, or a different error) means adoption cannot trust the inherited
-/// handle as exclusive.
+/// The access modes an exclusive holder must refuse all at once. A holder
+/// that shares only some of them - a writable handle opened with
+/// `FILE_SHARE_WRITE` and no read sharing, for instance - refuses a read
+/// probe while still letting another writer in, so one probe cannot decide it.
+const PROBED_ACCESS: [u32; 3] = [GENERIC_READ, GENERIC_WRITE, DELETE];
+
+/// Whether a full-sharing open succeeds for every access mode a lease holder
+/// must exclude. `ERROR_SHARING_VIOLATION` is the expected answer for all
+/// three against an exclusive holder; any other open outcome, or a different
+/// error, means adoption cannot trust the inherited handle as exclusive.
 pub(super) fn probes_as_exclusively_held(path: &Path) -> std::io::Result<bool> {
-    let wide = to_wide(path);
+    let wide = crate::system::private_directory::wide_null(path)?;
+    for access in PROBED_ACCESS {
+        if another_open_succeeds(&wide, access)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn another_open_succeeds(wide: &[u16], access: u32) -> std::io::Result<bool> {
     let handle = unsafe {
         CreateFileW(
             wide.as_ptr(),
-            GENERIC_READ,
+            access,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             std::ptr::null(),
             OPEN_EXISTING,
@@ -57,22 +71,13 @@ pub(super) fn probes_as_exclusively_held(path: &Path) -> std::io::Result<bool> {
     };
     if handle != INVALID_HANDLE_VALUE {
         unsafe { CloseHandle(handle) };
-        return Ok(false);
+        return Ok(true);
     }
     let error = std::io::Error::last_os_error();
     if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) {
-        return Ok(true);
+        return Ok(false);
     }
     Err(error)
-}
-
-pub(super) fn to_wide(path: &Path) -> Vec<u16> {
-    use std::os::windows::ffi::OsStrExt;
-
-    path.as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect()
 }
 
 /// `SetHandleInformation(HANDLE_FLAG_INHERIT)`, the primitive a guarded CLI

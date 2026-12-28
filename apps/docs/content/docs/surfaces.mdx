@@ -32,7 +32,7 @@ Each platform supports a subset:
     <tr><th>Platform</th><th>Supported surfaces</th></tr>
   </thead>
   <tbody>
-    <tr><td>macOS</td><td><code>window</code>, <code>focused</code>, <code>menu</code>, <code>menubar</code>, <code>sheet</code>, <code>popover</code>, <code>alert</code>, <code>dock</code>, <code>menu-bar-extras</code></td></tr>
+    <tr><td>macOS</td><td><code>window</code>, <code>focused</code>, <code>menu</code>, <code>menubar</code>, <code>sheet</code>, <code>popover</code>, <code>alert</code>, <code>dock</code>, <code>menu-bar-extras</code>, <code>notification-center</code></td></tr>
     <tr><td>Windows</td><td><code>window</code>, <code>focused</code>, <code>sheet</code>, <code>menu</code>, <code>start-menu</code>, <code>taskbar</code>, <code>system-tray</code>, <code>system-tray-overflow</code>, <code>action-center</code></td></tr>
     <tr><td>Linux</td><td><code>window</code>, <code>sheet</code>, <code>alert</code>, <code>menu</code>, plus GNOME Shell kinds the session can resolve</td></tr>
   </tbody>
@@ -63,7 +63,7 @@ You rarely need to poll for a surface. `click`, `double-click`, `right-click`, `
 }
 ```
 
-A `menu`, `sheet`, or `alert` entry means the app is waiting on that overlay. Observe it next with `snapshot --surface` or `find --surface`. The field is omitted when nothing is open or the read failed.
+A `menu`, `sheet`, or `alert` entry means the app is waiting on that overlay. Observe it next with `snapshot --surface` or `find --surface`. The field is omitted when nothing is open or the read failed. On macOS, a click on a status-bar extra reports the menu or system panel it opens in `data.surfaces`, including a panel opened in Control Center or Notification Center. Control Center dismisses the whole panel on Escape, even from inside a module view.
 
 ## Snapshot or search a surface
 
@@ -88,7 +88,7 @@ To reach one item, `find --surface` is cheaper than a dump:
 
 ```json
 {
-  "version": "2.6",
+  "version": "2.7",
   "ok": true,
   "command": "find",
   "data": {
@@ -109,11 +109,13 @@ To reach one item, `find --surface` is cheaper than a dump:
 How agent-desktop selects an owner depends on the kind and platform:
 
 - `sheet`, `popover`, and `alert`: the app's accessible windows in order, focused first and then visible, and the first that presents one wins. With no `--app`, the frontmost process.
-- `sheet`, `popover`, and `alert`: the app's accessible windows in order, focused first and then visible, and the first that presents one wins. With no `--app`, the frontmost process.
+- On Windows, a popover is a window of its own that the window inventory leaves out: `list-surfaces` reports its `w-<id>`, and `--window-id` with that id plus `--app` reads that exact popover. With several open and none named, the read is refused with `AMBIGUOUS_TARGET` and lists their ids rather than reading another popover.
 - On macOS, `menu` and `menubar` are application-owned and do not require a document window. If you pass `--window-id`, it selects the app that owns the surface. Snapshot data includes `app` and omits `window`. A complete lookup with no open menu or menu bar returns `ELEMENT_NOT_FOUND` with `details.kind: "surface_absent"` and `details.complete: true`. To read an application menu, snapshot `menubar` when it exists, click its item without `--headed`, then snapshot `--surface menu`. An absent menu bar can mean the app exposes none.
 - On implementations where `menu`, `menubar`, and `focused` are window-owned, any app window identifies the process, so several open windows are not ambiguous.
 - On macOS, `window`, `menubar`, and `menu-bar-extras` can read a background app with no window through its process. The result omits `window`. A regular app that has not shown a window returns `WINDOW_NOT_FOUND`; `focused` requires a focused window.
-- A shell kind needs no `--app`, because no application owns it. On macOS, `menu-bar-extras` with `--app` reads that app's own status item.
+- On macOS, `notification-center` reads the open Notification Center panel and includes its `w-<id>` in `data.window`. A closed center returns `WINDOW_NOT_FOUND` with a suggestion to open it with `open-system-surface --surface notification-center` or the Clock item in `menu-bar-extras`. Detection checks the panel's `AXSystemDialog` window, so desktop widgets that share the Notification Center process do not count as an open center.
+- A shell kind needs no `--app`, because no application owns it. On macOS, `menu-bar-extras` with `--app` reads that app's own status item when it has one.
+- On macOS, open status-bar menus under `AXExtrasMenuBar`, directly or inside a grouping wrapper, are reported by `list-surfaces` and can be read with `snapshot --surface menu --app <app>`, found with `find --surface menu --app <app>`, or waited for with `wait --surface menu --app <app>` and `wait --menu --app <app>`; `press escape --app <app>` closes one.
 - For window-owned surfaces, `--window-id` pins the read to that window.
 
 A missing `complete`, `complete: false`, a timeout, or an incomplete accessibility read leaves menu absence unknown. After a delivery with `retry: unsafe`, inspect the current UI before taking another action.
@@ -123,7 +125,12 @@ A surface that is not open returns an error. On Linux, a closed menu returns `EL
 {
   "code": "ELEMENT_NOT_FOUND",
   "message": "The window does not present an open menu",
-  "suggestion": "Open the menu first, then snapshot the menu surface"
+  "suggestion": "Open the menu, then take a fresh snapshot with --surface menu",
+  "details": {
+    "kind": "surface_absent",
+    "complete": true,
+    "surface": "menu"
+  }
 }
 ```
 
@@ -137,7 +144,7 @@ agent-desktop list-surfaces --app gtk3-widget-factory
 
 ```json
 {
-  "version": "2.6",
+  "version": "2.7",
   "ok": true,
   "command": "list-surfaces",
   "data": {
@@ -150,15 +157,17 @@ agent-desktop list-surfaces --app gtk3-widget-factory
 }
 ```
 
-`list-surfaces` returns the overlays an app presents now, which are the kinds `snapshot --surface` accepts for it. Shell surfaces belong to the OS and never appear here. An entry can carry `"unclassified": ["sheet"]` or `["menu"]` when the check could not read that window, often because the app was busy. Treat the missing entry as unknown, not absent.
+`list-surfaces` returns the open menus and overlay or panel surfaces the selected application instance presents now, which are the kinds `snapshot --surface` accepts for it. On macOS this includes window-owned sheets, popovers, and alerts across the application's windows, status-bar menus under `AXExtrasMenuBar`, and system panels such as Control Center and Notification Center; the Notification Center panel and a system service panel such as AirDrop from a share are `alert` surfaces. Ordinary application windows are listed by `list-windows`; a `window` entry here names a window that anchors an overlay. Every `w-<id>` surface the command reports is readable with `snapshot --surface <type> --app <app>` or `--window-id <id>`, `snapshot --surface window --window-id <id>`, `list-surfaces --window-id <id>`, `find --surface <type> --app <app>`, and `wait --surface <type> --app <app>`. `list-surfaces`, `wait --surface`, `snapshot --surface`, and saved-ref resolution share one surface classifier. An entry can carry `"unclassified": ["sheet"]`, `["menu"]` or `["popover"]` when the check could not read that window, often because the app was busy or a search stopped at its bound. Treat the missing entry as unknown, not absent.
 
 ## Open an OS shell surface
 
-`open-system-surface` raises a shell surface. On Windows and Linux it returns the window it presents, in the `w-<id>` form that `list-windows` uses. On macOS it returns only `{"surface": "dock"}`, because no window owns these surfaces:
+`open-system-surface` opens a shell surface. On Windows and Linux it returns the window it presents, in the `w-<id>` form that `list-windows` uses. On macOS it opens Notification Center and returns the panel window:
 
 ```bash
-agent-desktop --headed open-system-surface --surface action-center
-agent-desktop snapshot --surface action-center -i --compact
+agent-desktop --headed open-system-surface --surface notification-center
+agent-desktop snapshot --surface notification-center -i --compact
 ```
 
-It takes the foreground, so on Windows and Linux headless mode refuses it with `POLICY_DENIED`; pass `--headed` (see [Headed mode](/desktop/guides/headed-mode)). An already-present surface returns without being raised again. A kind the OS does not expose returns `INVALID_ARGS`, and the suggestion or `platform_detail` names the kinds to use instead. On macOS, `dock` and `menu-bar-extras` are always on screen, so the command returns them at once, headless, with no `--headed`; open Control Center or Notification Center by clicking its `menu-bar-extras` item. Which kinds open on Windows and Linux is on their platform pages.
+On Windows and Linux the command takes the foreground, so headless mode refuses it with `POLICY_DENIED`; pass `--headed` (see [Headed mode](/desktop/guides/headed-mode)). An already-present surface returns without being raised again; `data.disposition` is `not_delivered` (`retry: "safe"`) then, and `delivered_verified` (`retry: "unsafe"`) when the surface was raised and observed presented.
+
+On macOS, a closed Notification Center is opened through the Clock menu bar item and needs `--headed`; the command returns `delivered_verified` with `data.window`. When Notification Center is already open, the command succeeds headless with `not_delivered` and `data.window`. The Dock and the menu bar extras are always visible and cannot be opened: `--surface dock` and `--surface menu-bar-extras` return `INVALID_ARGS` with `not_delivered`. Read them with `snapshot --surface dock` or `snapshot --surface menu-bar-extras`. A kind the OS does not expose returns `INVALID_ARGS`, and the suggestion or `platform_detail` names the kinds to use instead. Which kinds open on Windows and Linux is on their platform pages.

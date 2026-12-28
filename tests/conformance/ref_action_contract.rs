@@ -1,6 +1,6 @@
 use agent_desktop_core::{
-    PlatformAdapter, RefEntry, RefMap, RefStore,
-    commands::{click, helpers::RefArgs, wait},
+    Action, PlatformAdapter, RefEntry, RefMap, RefStore,
+    commands::{helpers::RefArgs, ref_action_command, wait},
     context::CommandContext,
 };
 use std::sync::{Mutex, MutexGuard};
@@ -13,11 +13,12 @@ pub fn run_click_command(
 ) -> Result<serde_json::Value, agent_desktop_core::AppError> {
     let context = CommandContext::default();
     with_saved_entry(entry, &context, |snapshot_id| {
-        click::execute(
+        ref_action_command::execute(
             RefArgs {
                 ref_id: format!("@{}:e1", snapshot_id),
                 timeout_ms: None,
             },
+            Action::Click,
             adapter,
             &context,
         )

@@ -242,7 +242,7 @@ Invoke-SelfTest 'a freshly-created lease directory validates against the real pr
         $negativeEnvelope['ok'] -eq $false -and
         $negativeEnvelope['error']['code'] -eq 'INTERNAL' -and
         $negativeEnvelope['error']['details']['kind'] -eq 'lease_directory_untrusted'
-    ) "NEGATIVE CONTROL: a plainly-created directory (inheriting the world-writable ProgramData ACE) must be refused as lease_directory_untrusted - saw: $($negative.StdOut.Trim())"
+    ) "NEGATIVE CONTROL: a plainly-created directory (lacking a protected DACL) must be refused as lease_directory_untrusted - saw: $($negative.StdOut.Trim())"
 
     Remove-Item -LiteralPath $leaf -Recurse -Force
     New-PrivateLeaseDirectory -LeafDirectory $leaf

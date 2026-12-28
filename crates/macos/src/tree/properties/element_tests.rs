@@ -20,6 +20,56 @@ fn generic_child_sources_prefer_exhaustive_navigation_order_before_content_subse
 }
 
 #[test]
+fn atomic_leaves_skip_the_child_sources_that_cannot_answer_for_them() {
+    let leaves = [
+        "AXStaticText",
+        "AXImage",
+        "AXCheckBox",
+        "AXRadioButton",
+        "AXSlider",
+        "AXProgressIndicator",
+        "AXValueIndicator",
+        "AXBusyIndicator",
+        "AXSplitter",
+        "AXHandle",
+        "AXSecureTextField",
+    ];
+
+    for role in leaves {
+        assert_eq!(
+            super::child_attributes(Some(role)),
+            ["AXChildren"],
+            "{role} cannot publish navigation-order or content children; asking for them is a \
+             guaranteed-empty round trip per node"
+        );
+    }
+}
+
+#[test]
+fn containers_and_text_fields_keep_every_child_source() {
+    let containers = [
+        "AXGroup",
+        "AXScrollArea",
+        "AXWindow",
+        "AXList",
+        "AXTable",
+        "AXWebArea",
+    ];
+
+    for role in containers {
+        assert_eq!(
+            super::child_attributes(Some(role)),
+            ["AXChildren", "AXChildrenInNavigationOrder", "AXContents"],
+            "{role} can publish children through any of the three sources"
+        );
+    }
+    assert_eq!(
+        super::child_attributes(Some("AXTextField")),
+        ["AXChildren", "AXChildrenInNavigationOrder", "AXContents"]
+    );
+}
+
+#[test]
 fn readonly_derivation_has_a_single_owner() {
     let editable_role_check_sites = READONLY_SOURCE.matches("editable_ax_role(role)").count();
     assert_eq!(

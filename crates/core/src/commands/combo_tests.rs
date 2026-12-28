@@ -90,3 +90,60 @@ fn bare_uppercase_letter_means_the_shifted_key() {
             .is_empty()
     );
 }
+
+#[test]
+fn parse_combo_names_all_eight_side_modifiers() {
+    let names = [
+        ("lcmd", Modifier::LeftMeta, Modifier::Meta),
+        ("rcmd", Modifier::RightMeta, Modifier::Meta),
+        ("lopt", Modifier::LeftAlt, Modifier::Alt),
+        ("ropt", Modifier::RightAlt, Modifier::Alt),
+        ("lctrl", Modifier::LeftCtrl, Modifier::Ctrl),
+        ("rctrl", Modifier::RightCtrl, Modifier::Ctrl),
+        ("lshift", Modifier::LeftShift, Modifier::Shift),
+        ("rshift", Modifier::RightShift, Modifier::Shift),
+    ];
+    for (name, side, generic) in names {
+        let combo = parse_combo(&format!("{name}+a")).expect(name);
+        assert_eq!(combo.modifiers, vec![side.clone()], "{name}");
+        assert_eq!(side.generic(), generic, "{name}");
+        assert!(side.is_side_specific(), "{name}");
+        let only = parse_combo(&format!("lcmd+{name}")).expect(name);
+        assert_eq!(only.key, name);
+        assert_eq!(only.modifiers, vec![Modifier::LeftMeta]);
+    }
+}
+
+#[test]
+fn parse_combo_normalized_lowercases_side_modifier_names() {
+    let combo = parse_combo_normalized("RCmd + A").expect("mixed case");
+    assert_eq!(combo.modifiers, vec![Modifier::RightMeta]);
+    assert_eq!(combo.key, "a");
+}
+
+#[test]
+fn side_modifier_names_take_any_platform_neutral_alias() {
+    for (raw, expected) in [
+        ("lwin+a", Modifier::LeftMeta),
+        ("rwin+a", Modifier::RightMeta),
+        ("lalt+f4", Modifier::LeftAlt),
+        ("ralt+tab", Modifier::RightAlt),
+        ("lsuper+l", Modifier::LeftMeta),
+        ("lcontrol+c", Modifier::LeftCtrl),
+        ("roption+x", Modifier::RightAlt),
+        ("lcommand+k", Modifier::LeftMeta),
+    ] {
+        let combo = parse_combo(raw).expect(raw);
+        assert_eq!(combo.modifiers, vec![expected], "{raw}");
+    }
+    assert_eq!(
+        Modifier::side_from_name("LWin"),
+        Some(Modifier::LeftMeta),
+        "side names ignore ASCII case"
+    );
+    assert_eq!(
+        Modifier::side_from_name("RShift"),
+        Some(Modifier::RightShift)
+    );
+    assert_eq!(Modifier::side_from_name("win"), None);
+}

@@ -34,8 +34,10 @@ ALIASES = {
     "Zoo GTK3": ("zoo gtk3", "zoo_gtk3.py"),
     "Zoo GTK4": ("zoo gtk4", "zoo_gtk4.py"),
     "Zoo Qt": ("zoo qt", "zoo_qt.py"),
+    "Qt Twins": ("qt twins", "qt_twins.py"),
+    "Replace GTK4": ("replace gtk4", "replace_gtk4.py"),
 }
-ZOOS = {"Zoo GTK3": "zoo_gtk3", "Zoo GTK4": "zoo_gtk4", "Zoo Qt": "zoo_qt"}
+ZOOS = {"Zoo GTK3": "zoo_gtk3", "Zoo GTK4": "zoo_gtk4", "Zoo Qt": "zoo_qt", "Qt Twins": "qt_twins", "Replace GTK4": "replace_gtk4"}
 _TIERS = {}
 _SPAWNED = {}
 SHELL_HELPERS = frozenset({"gnome-shell", "mutter-x11-fram", "mutter-x11-frames"})
@@ -108,15 +110,20 @@ def _display_verified(tier, app) -> bool:
         raise AssertionError(f"{app.name} mapped on {app.display}, expected {tier.display}")
     mapped = []
     for xid in x11.stacking_xids(tier):
-        text = tool(tier, ["xprop", "-id", xid, "_NET_WM_PID"])
-        match = re.search(r"=\s*(\d+)", text)
-        if match and int(match[1]) == app.pid:
-            x11.geometry(tier, xid)
-            mapped.append(xid)
+        try:
+            text = tool(tier, ["xprop", "-id", xid, "_NET_WM_PID"])
+            match = re.search(r"=\s*(\d+)", text)
+            if match and int(match[1]) == app.pid:
+                x11.geometry(tier, xid)
+                mapped.append(xid)
+        except RuntimeError as error:
+            if "BadWindow" not in str(error):
+                raise
     return len(mapped) >= len(app.windows)
 
 
-def launch(tier: Tier, app: str, args: tuple[str, ...] = (), *, settle_s: float = 5.0) -> OwnedApp:
+def launch(tier: Tier, app: str, args: tuple[str, ...] = (), *, settle_s: float = 5.0,
+           env_extra: dict[str, str] | None = None) -> OwnedApp:
     from runner.readiness import wait_ready
 
     names = ALIASES.get(app, (Path(app).name.casefold(),))
@@ -125,6 +132,7 @@ def launch(tier: Tier, app: str, args: tuple[str, ...] = (), *, settle_s: float 
     env = dict(tier.env)
     # Let toolkits discover accessibility through the owned session bus.
     env.pop("AT_SPI_BUS_ADDRESS", None)
+    env.update(env_extra or {})
     if app in ZOOS:
         slug = ZOOS[app]
         app = str(Path(__file__).resolve().parents[1] / "apps" / (slug + ".py"))
@@ -132,11 +140,11 @@ def launch(tier: Tier, app: str, args: tuple[str, ...] = (), *, settle_s: float 
         if event_log.exists():
             event_log.unlink()
         args = args or (str(event_log),)
-    if app.endswith(("qt_window.py", "zoo_qt.py")):
+    if app.endswith(("qt_window.py", "zoo_qt.py", "qt_twins.py")):
         command = [os.environ.get("AGENT_DESKTOP_QT_PYTHON", "python3"), app]
         env.update(QT_ACCESSIBILITY="1", QT_LINUX_ACCESSIBILITY_ALWAYS_ON="1",
-                   QT_QPA_PLATFORM="wayland" if tier.name == "wayland" else "xcb")
-    elif app.endswith(("zoo_gtk3.py", "zoo_gtk4.py")):
+                   QT_QPA_PLATFORM="wayland" if tier.name in ("wayland", "wayland-wlr") else "xcb")
+    elif app.endswith(("zoo_gtk3.py", "zoo_gtk4.py", "replace_gtk4.py")):
         command = ["python3", app]
         env["GTK_USE_PORTAL"] = "0"
     else:
@@ -222,12 +230,12 @@ def stop(app: OwnedApp) -> None:
             del _SPAWNED[pid]
 
 
-def launch_qt(tier: Tier) -> OwnedApp:
+def launch_qt(tier: Tier, env_extra: dict[str, str] | None = None) -> OwnedApp:
     path = Path(__file__).resolve().parents[1] / "apps/qt_window.py"
     log = tier.runtime_dir / "qt-window.log"
     if log.exists():
         log.unlink()
-    return launch(tier, str(path), (str(tier.runtime_dir / "qt-window.log"),))
+    return launch(tier, str(path), (str(tier.runtime_dir / "qt-window.log"),), env_extra=env_extra)
 
 
 def prime_desktop(tier: Tier) -> None:

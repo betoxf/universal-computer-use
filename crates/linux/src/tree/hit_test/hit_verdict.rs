@@ -74,3 +74,13 @@ pub(crate) fn decide(standing: Standing, landing: Landing, occlusion: Occlusion)
         | Landing::NotRead => Verdict::Unknown,
     }
 }
+
+/// A calibration that rests on the screen rectangle alone reaches the target
+/// only when the descent landed on the target itself.
+pub(crate) fn require_self_hit(screen_only: bool, landing: Landing, verdict: Verdict) -> Verdict {
+    if screen_only && !(landing == Landing::OnTarget && verdict == Verdict::Reaches) {
+        Verdict::Unknown
+    } else {
+        verdict
+    }
+}

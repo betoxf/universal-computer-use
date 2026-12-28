@@ -3,17 +3,15 @@ use x11rb::errors::ReplyError;
 use x11rb::protocol::xproto::{Atom, ClientMessageEvent, ConnectionExt, EventMask};
 use x11rb::rust_connection::RustConnection;
 
-use super::activate::{request_via, server_time};
-use super::activate_error::ActivateError;
-use super::client_message::{
-    FORMAT_LONGS, MessageData, activate, close, iconify, maximize, move_resize,
+use super::ActivateError;
+use super::activate::OwnedWindow;
+use super::activate::{
+    FORMAT_LONGS, MessageData, activate, close, iconify, maximize, move_resize, restack_below,
 };
-use super::control_grab::ServerGrab;
-use super::control_owner::with_owner;
-use crate::system::process::liveness;
-use crate::system::x11::control::control_error::ControlError;
-use crate::system::x11::control::pid_of;
-use crate::system::x11::control_display::{atoms, connect};
+use super::activate::{request_via, server_time};
+use crate::system::display::session_capabilities::SessionCapabilities;
+use crate::system::x11::control::ControlError;
+use crate::system::x11::protocol::{atoms, connect, x11_display};
 use crate::system::x11::stacking::bounded;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,19 +86,26 @@ fn live(connection: &RustConnection, window: u32) -> Result<(), ControlError> {
     cookie.reply().map(|_| ()).map_err(classify)
 }
 
-fn prepare_write(
+type Prepared = Result<Result<Ready, ControlError>, ActivateError>;
+
+fn prepare(
+    display: Option<String>,
     window: u32,
-    write: WindowWrite,
     owner: ProcessIdentity,
-) -> impl FnOnce(Deadline) -> Result<Result<Ready, ControlError>, ActivateError> + Send + 'static {
-    move |_| {
-        let (connection, root) = connect()?;
+    build: impl FnOnce(
+        &RustConnection,
+        u32,
+        Deadline,
+    ) -> Result<(ClientMessageEvent, Atom), ActivateError>
+    + Send
+    + 'static,
+) -> impl FnOnce(Deadline) -> Prepared + Send + 'static {
+    move |deadline| {
+        let (connection, root) = connect(display.as_deref())?;
         if let Err(error) = live(&connection, window) {
             return Ok(Err(error));
         }
-        let interned = atoms(&connection, names_of(&write)).ok_or(ActivateError::SendFailed)?;
-        let event = event_of(window, &write, &interned).ok_or(ActivateError::SendFailed)?;
-        let pid_atom = single(&connection, b"_NET_WM_PID")?;
+        let (event, pid_atom) = build(&connection, root, deadline)?;
         Ok(Ok(Ready {
             connection,
             root,
@@ -110,25 +115,30 @@ fn prepare_write(
     }
 }
 
+fn prepare_write(
+    display: Option<String>,
+    window: u32,
+    write: WindowWrite,
+    owner: ProcessIdentity,
+) -> impl FnOnce(Deadline) -> Prepared + Send + 'static {
+    prepare(display, window, owner, move |connection, _, _| {
+        let interned = atoms(connection, names_of(&write)).ok_or(ActivateError::SendFailed)?;
+        let event = event_of(window, &write, &interned).ok_or(ActivateError::SendFailed)?;
+        Ok((event, single(connection, b"_NET_WM_PID")?))
+    })
+}
+
 fn prepare_close(
+    display: Option<String>,
     window: u32,
     owner: ProcessIdentity,
-) -> impl FnOnce(Deadline) -> Result<Result<Ready, ControlError>, ActivateError> + Send + 'static {
-    move |deadline| {
-        let (connection, root) = connect()?;
-        if let Err(error) = live(&connection, window) {
-            return Ok(Err(error));
-        }
-        let kind = single(&connection, b"_NET_CLOSE_WINDOW")?;
-        let pid_atom = single(&connection, b"_NET_WM_PID")?;
-        let stamp = server_time(&connection, root, deadline).ok_or(ActivateError::SendFailed)?;
-        Ok(Ok(Ready {
-            connection,
-            root,
-            event: message(window, kind, close(stamp)),
-            owner: (owner, pid_atom),
-        }))
-    }
+) -> impl FnOnce(Deadline) -> Prepared + Send + 'static {
+    prepare(display, window, owner, move |connection, root, deadline| {
+        let kind = single(connection, b"_NET_CLOSE_WINDOW")?;
+        let pid_atom = single(connection, b"_NET_WM_PID")?;
+        let stamp = server_time(connection, root, deadline).ok_or(ActivateError::SendFailed)?;
+        Ok((message(window, kind, close(stamp)), pid_atom))
+    })
 }
 
 /// Runs `send` on a thread the deadline can abandon: a round trip to a server
@@ -154,13 +164,13 @@ fn emit_within(deadline: Deadline) -> impl FnOnce(Ready) -> Result<(), ControlEr
 
 fn emit(ready: Ready, deadline: Deadline) -> Result<(), ControlError> {
     let (owner, atom) = &ready.owner;
-    with_owner(
+    OwnedWindow {
+        connection: &ready.connection,
+        window: ready.event.window,
+        pid_atom: *atom,
         owner,
-        || ServerGrab::acquire(&ready.connection, deadline),
-        || pid_of(&ready.connection, ready.event.window, *atom),
-        liveness::identity,
-        || emit_event(&ready, deadline),
-    )
+    }
+    .run(deadline, || emit_event(&ready, deadline))
 }
 
 fn emit_event(ready: &Ready, deadline: Deadline) -> Result<(), ControlError> {
@@ -200,41 +210,65 @@ pub(in crate::system::x11) fn deliver<P: Send + 'static>(
 /// Asks the window manager to apply `write` to `window`. A destroyed window
 /// is `BadWindow`, where `wmctrl` answered success.
 pub(crate) fn write_window(
+    caps: &SessionCapabilities,
     window: u32,
     write: &WindowWrite,
     owner: &ProcessIdentity,
     deadline: Deadline,
 ) -> Result<(), ControlError> {
+    crate::system::window::surface_share::forget_shared();
     deliver(
         deadline,
-        prepare_write(window, write.clone(), owner.clone()),
+        prepare_write(x11_display(caps), window, write.clone(), owner.clone()),
+        emit_within(deadline),
+    )
+}
+
+fn prepare_restack(
+    display: Option<String>,
+    window: u32,
+    sibling: u32,
+    owner: ProcessIdentity,
+) -> impl FnOnce(Deadline) -> Prepared + Send + 'static {
+    prepare(display, window, owner, move |connection, _, _| {
+        let kind = single(connection, b"_NET_RESTACK_WINDOW")?;
+        let pid_atom = single(connection, b"_NET_WM_PID")?;
+        Ok((message(window, kind, restack_below(sibling)), pid_atom))
+    })
+}
+
+/// Asks the window manager to stack `window` directly below `sibling` without
+/// activating it.
+pub(crate) fn restack_window_below(
+    caps: &SessionCapabilities,
+    window: u32,
+    sibling: u32,
+    owner: &ProcessIdentity,
+    deadline: Deadline,
+) -> Result<(), ControlError> {
+    crate::system::window::surface_share::forget_shared();
+    deliver(
+        deadline,
+        prepare_restack(x11_display(caps), window, sibling, owner.clone()),
         emit_within(deadline),
     )
 }
 
 fn prepare_raise(
+    display: Option<String>,
     window: u32,
     owner: ProcessIdentity,
     stamped: bool,
-) -> impl FnOnce(Deadline) -> Result<Result<Ready, ControlError>, ActivateError> + Send + 'static {
-    move |deadline| {
-        let (connection, root) = connect()?;
-        if let Err(error) = live(&connection, window) {
-            return Ok(Err(error));
-        }
-        let kind = single(&connection, b"_NET_ACTIVE_WINDOW")?;
+) -> impl FnOnce(Deadline) -> Prepared + Send + 'static {
+    prepare(display, window, owner, move |connection, root, deadline| {
+        let kind = single(connection, b"_NET_ACTIVE_WINDOW")?;
         let mut data = activate();
         if stamped {
-            data[1] = server_time(&connection, root, deadline).ok_or(ActivateError::SendFailed)?;
+            data[1] = server_time(connection, root, deadline).ok_or(ActivateError::SendFailed)?;
         }
-        let pid_atom = single(&connection, b"_NET_WM_PID")?;
-        Ok(Ok(Ready {
-            connection,
-            root,
-            event: message(window, kind, data),
-            owner: (owner, pid_atom),
-        }))
-    }
+        let pid_atom = single(connection, b"_NET_WM_PID")?;
+        Ok((message(window, kind, data), pid_atom))
+    })
 }
 
 fn single(connection: &RustConnection, name: &[u8]) -> Result<Atom, ActivateError> {
@@ -249,29 +283,33 @@ fn message(window: u32, kind: Atom, data: MessageData) -> ClientMessageEvent {
 
 /// Activates a window while its owner is held under the server grab.
 pub(crate) fn activate_window(
+    caps: &SessionCapabilities,
     window: u32,
     owner: &ProcessIdentity,
     deadline: Deadline,
     stamped: bool,
 ) -> Result<(), ControlError> {
+    crate::system::window::surface_share::forget_shared();
     deliver(
         deadline,
-        prepare_raise(window, owner.clone(), stamped),
+        prepare_raise(x11_display(caps), window, owner.clone(), stamped),
         emit_within(deadline),
     )
 }
 
 /// Asks the window manager to close `window`, the request `wmctrl -c` sends.
-pub(in crate::system::x11) fn close_window(
+pub(crate) fn close_window(
+    caps: &SessionCapabilities,
     window: u32,
     pid: u32,
     instance: &str,
     deadline: Deadline,
 ) -> Result<(), ControlError> {
+    crate::system::window::surface_share::forget_shared();
     let owner = ProcessIdentity::new(pid, instance);
     deliver(
         deadline,
-        prepare_close(window, owner),
+        prepare_close(x11_display(caps), window, owner),
         emit_within(deadline),
     )
 }

@@ -51,6 +51,14 @@ impl EvidencePlan {
     pub(super) fn hydrates_root_name_from_children(self) -> bool {
         self.root != self.descendants && (self.root.name || self.root.description)
     }
+
+    pub(super) fn with_names_and_values(mut self) -> Self {
+        self.root.name = true;
+        self.root.value = true;
+        self.descendants.name = true;
+        self.descendants.value = true;
+        self
+    }
 }
 
 #[cfg(test)]

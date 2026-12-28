@@ -1,5 +1,8 @@
 use super::*;
-use agent_desktop_core::{AppError, CommandContext, ErrorCode, SnapshotSurface, SystemOps};
+use agent_desktop_core::{
+    AppError, CommandContext, ErrorCode, KeyCombo, ObservationOps, ProcessIdentity,
+    SnapshotSurface, SystemOps,
+};
 
 fn run_without_session_bus(test: &str) -> bool {
     const CHILD: &str = "AD_ADAPTER_NO_BUS_CHILD";
@@ -34,6 +37,7 @@ fn snapshot_args(surface: SnapshotSurface) -> agent_desktop_core::commands::snap
         root_ref: None,
         timeout_ms: None,
         force_electron_a11y: false,
+        since: None,
     }
 }
 
@@ -103,7 +107,6 @@ fn every_live_read_is_the_adapters_own_and_not_the_unsupported_default() {
     let errors = [
         adapter.get_live_value(&foreign, deadline).err(),
         adapter.get_live_state(&foreign, deadline).err(),
-        adapter.get_live_actions(&foreign, deadline).err(),
         adapter.get_live_element(&foreign, deadline).err(),
         adapter.get_element_bounds(&foreign, deadline).err(),
     ];
@@ -146,7 +149,7 @@ fn the_lifecycle_overrides_are_wired_to_the_adapter() {
     let mut options = agent_desktop_core::system::launch_options::LaunchOptions::default();
     options.args.push("a\0b".to_owned());
     let error = adapter
-        .launch_app("anything", &options, &lease())
+        .launch_app("anything", &options, lease())
         .expect_err("a NUL argument is refused");
     assert_eq!(error.code, ErrorCode::InvalidArgs);
 
@@ -160,7 +163,12 @@ fn the_lifecycle_overrides_are_wired_to_the_adapter() {
         state: agent_desktop_core::WindowState::default(),
     };
     let error = adapter
-        .window_op(&window, agent_desktop_core::WindowOp::Minimize, &lease())
+        .window_op(
+            &window,
+            agent_desktop_core::WindowOp::Minimize,
+            agent_desktop_core::InteractionPolicy::headless(),
+            &lease(),
+        )
         .expect_err("a window without its process instance is refused");
     not_the_default(&error);
 

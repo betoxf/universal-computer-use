@@ -27,7 +27,7 @@ desktop reproduction.
 
 Build the CLI, FFI library and clipboard owner from the same checkout. Create
 the CLI and FFI archives using the release workflow layout. Run each of the
-first three commands inside its own private session. `scripts/private-session.sh --wm` starts a
+first three commands inside its own private session. `tests/e2e-linux/session/private-session.sh --wm` starts a
 private session bus, Xvfb display and Openbox; it looks for Openbox at
 `$AGENT_DESKTOP_WM_ROOT/usr/bin/openbox` (`AGENT_DESKTOP_WM_ROOT` defaults to `/`).
 Set it to an alternate installation root when needed. The apt
@@ -36,9 +36,9 @@ packages the checks need are listed in the `linux-consumer` job of
 
 ```sh
 export AGENT_DESKTOP_WM_ROOT=/
-scripts/private-session.sh --wm -- tests/linux-dist/run-consumer.sh <extracted-ffi-directory>
-scripts/private-session.sh --wm -- scripts/ci-ffi-helper-discovery-smoke.sh
-scripts/private-session.sh --wm -- tests/linux-dist/run-npm-install.sh <archives-directory>
+tests/e2e-linux/session/private-session.sh --wm -- tests/linux-dist/run-consumer.sh <extracted-ffi-directory>
+tests/e2e-linux/session/private-session.sh --wm -- scripts/ci-ffi-helper-discovery-smoke.sh
+tests/e2e-linux/session/private-session.sh --wm -- tests/linux-dist/run-npm-install.sh <archives-directory>
 python3 -I -m unittest discover -s tests/ffi-python -p 'test_linux_helper.py'
 python3 -I -m unittest discover -s tests/linux-dist -p 'test_*.py'
 ```

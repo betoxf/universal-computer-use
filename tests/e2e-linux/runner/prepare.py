@@ -9,16 +9,14 @@ from pathlib import Path
 
 HARNESS = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(HARNESS))
-from runner import stage
+from runner import session_base, stage
 
 
 def main(argv: list[str]) -> None:
-    base = Path(
-        os.environ.get("AGENT_DESKTOP_SESSION_BASE")
-        or (Path(os.environ["XDG_RUNTIME_DIR"]) / "agent-desktop-sessions"
-            if os.environ.get("XDG_RUNTIME_DIR") else Path(f"/tmp/agent-desktop-sessions-{os.getuid()}"))
-    )
-    base.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        base = session_base.verified()
+    except session_base.SessionBaseError as error:
+        raise SystemExit(f"e2e: {error}") from error
     suite = Path(os.environ.get("AGENT_DESKTOP_E2E_SUITE")
                  or tempfile.mkdtemp(prefix="e2e-suite-", dir=base)).resolve()
     suite.mkdir(parents=True, exist_ok=True)

@@ -118,10 +118,17 @@ fn a_travel_behind_a_flourish_is_answered_without_waiting_the_flourish_out() {
 /// Points this process at the same state root the CLI calls were given, so the
 /// pipe name derived in-process names the renderer those calls started.
 ///
+/// The private-file operations the CLI installs when it starts are installed
+/// here first, because this process never runs the binary's entry point and
+/// the state root refuses an ownership check it cannot make.
+///
 /// The variable is process-wide, which is safe here only because this target
 /// runs on one test thread: its tests share one desktop and one oracle colour,
 /// so they could never have run beside each other anyway.
 fn with_state_root<T>(scratch: &Scratch, measure: impl FnOnce() -> T) -> T {
+    let _ = agent_desktop_core::install_private_file_ops(Box::new(
+        agent_desktop_windows::WindowsPrivateFile,
+    ));
     unsafe { std::env::set_var("AGENT_DESKTOP_HOME", &scratch.root) };
     let measured = measure();
     unsafe { std::env::remove_var("AGENT_DESKTOP_HOME") };

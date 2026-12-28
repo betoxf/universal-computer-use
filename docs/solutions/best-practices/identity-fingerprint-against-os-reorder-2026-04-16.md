@@ -108,7 +108,7 @@ regardless of which capture path produces the PNG.
 
 ## Related
 
-- `crates/core/src/notifications/notification_identity.rs`
+- `crates/core/src/notifications/mod.rs`
 - `crates/macos/src/notifications/actions.rs`
 - `crates/windows/src/system/window/window_activate.rs`
 - `crates/windows/src/system/display.rs`

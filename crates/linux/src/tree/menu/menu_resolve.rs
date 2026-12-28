@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use agent_desktop_core::{
     AdapterError, Deadline, LocatorEvidence, NativeHandle, RefEntry, SnapshotSurface,
 };
@@ -6,30 +8,24 @@ use zbus::Connection;
 
 use super::menu_context::MenuContext;
 use super::observe_menu::rooted;
+use crate::system::display::session_capabilities::SessionCapabilities;
 use crate::system::menu::menu_surface::popups_at;
 use crate::system::{SharedBus, owner_process_id, process::process_facts, within};
-use crate::tree::live_read::with_reader;
-use crate::tree::observe::node_evidence::read_evidence;
+use crate::tree::AtspiElement;
+use crate::tree::live_read::BusReader;
+use crate::tree::live_read::reader_scope::with_reader;
 use crate::tree::placement::popup_position::{PopupPosition, popup_position_via};
-use crate::tree::properties::liveness::Liveness;
-use crate::tree::properties::read_purpose::ReadPurpose;
+use crate::tree::properties::field::ReadPurpose;
 use crate::tree::resolve::Source;
-use crate::tree::resolve::path_descent::Levels;
-use crate::tree::resolve::resolve_anchor::resolve_anchor;
+use crate::tree::resolve::path_descent::{Levels, read_level};
+use crate::tree::resolve::resolve_anchor::resolve_anchor_from;
 use crate::tree::resolve::resolve_errors::{ambiguous, settle_gone, stopped_app};
 use crate::tree::resolve::resolve_gate::stored_window;
-use crate::tree::resolve::resolve_search::evaluate;
-use crate::tree::resolve::searched::Searched;
+use crate::tree::resolve::resolve_source::{identity_evidence, server_guid};
 use crate::tree::walk::level::Level;
-use crate::tree::walk::walker::walk_tree;
-use crate::tree::{AtspiElement, WalkLimits};
 
 pub(crate) fn is_menu_entry(entry: &RefEntry) -> bool {
     entry.source.source_surface == SnapshotSurface::Menu
-}
-
-fn unanswered() -> AdapterError {
-    AdapterError::timeout("The accessible object did not answer in time")
 }
 
 pub(crate) fn menu_closed() -> AdapterError {
@@ -44,49 +40,55 @@ pub(crate) fn menu_closed() -> AdapterError {
     )
 }
 
-struct MenuSource<'a> {
-    bus: &'a SharedBus,
+struct MenuSource {
     connection: Connection,
     popup: AtspiElement,
     levels: Option<Levels>,
     deadline: Deadline,
 }
 
-impl Source for MenuSource<'_> {
+impl Source for MenuSource {
+    fn bus_guid(&mut self) -> Result<String, AdapterError> {
+        server_guid(&self.connection)
+    }
+
+    fn verify_window(&mut self, entry: &RefEntry) -> Result<AtspiElement, AdapterError> {
+        self.open_window(entry)
+    }
+
+    fn is_shell_frame(&mut self, _frame: &AtspiElement) -> bool {
+        false
+    }
+
     fn open_window(&mut self, _entry: &RefEntry) -> Result<AtspiElement, AdapterError> {
         let root = rooted(&self.popup);
         self.levels = Some(Levels::new(self.connection.clone(), &root, self.deadline));
         Ok(root)
     }
 
-    fn level(&mut self, element: &AtspiElement) -> Result<Level<AtspiElement>, AdapterError> {
-        match self.levels.as_mut() {
-            Some(levels) => levels.read(element),
-            None => Err(AdapterError::internal(
-                "A level was read before the popup was opened",
-            )),
-        }
+    fn level(
+        &mut self,
+        element: &AtspiElement,
+        toward: Option<usize>,
+    ) -> Result<Level<AtspiElement>, AdapterError> {
+        read_level(
+            self.levels.as_mut(),
+            element,
+            toward,
+            "A level was read before the popup was opened",
+        )
     }
 
     fn evidence(&mut self, element: &AtspiElement) -> Result<LocatorEvidence, AdapterError> {
-        let connection = &self.connection;
-        let read = within(
-            self.deadline,
-            read_evidence(
-                connection,
-                element,
-                crate::tree::properties::read_purpose::ReadPurpose::Identity,
-            ),
-        )?;
-        match read.liveness {
-            Liveness::TimedOut => Err(unanswered()),
-            _ => Ok(read.evidence),
-        }
+        identity_evidence(&self.connection, element, self.deadline)
     }
 
-    fn search(&mut self, frame: &AtspiElement, entry: &RefEntry) -> Result<Searched, AdapterError> {
-        let walk = walk_tree(self.bus, frame, &WalkLimits::default(), self.deadline)?;
-        Ok(evaluate(&walk, entry, false))
+    fn role_shows_gone(&mut self, _element: &AtspiElement) -> bool {
+        false
+    }
+
+    fn reads_as_destroyed(&mut self, _element: &AtspiElement) -> bool {
+        false
     }
 
     fn stopped_app(&mut self, pid: u32) -> Option<String> {
@@ -157,42 +159,52 @@ pub(crate) fn resolve_menu(
     }
     resolve_contextual(entry, window.frame(), candidates, |popup, scoped_entry| {
         let mut source = MenuSource {
-            bus,
             connection: connection.clone(),
             popup,
             levels: None,
             deadline,
         };
-        resolve_anchor(&mut source, scoped_entry, deadline)
+        resolve_anchor_from(&mut source, scoped_entry, None, deadline)
     })
-    .and_then(|element| open_handle(element, |element| position_of(bus, element, deadline)))
+    .map(AtspiElement::into_native_handle)
 }
 
-fn position_of(
+/// Refuses an item whose popup the session no longer maps. An item found in a
+/// popup that a session places by its own window, and that no window places
+/// any more, belongs to a popup that has closed since the tree was read. The
+/// proof runs before an action reaches the item, never during resolution.
+pub(crate) fn require_mapped_popup(
     bus: &SharedBus,
-    element: &AtspiElement,
+    caps: &Arc<SessionCapabilities>,
+    handle: &NativeHandle,
     deadline: Deadline,
-) -> Result<PopupPosition, AdapterError> {
-    let handle = element.clone().into_native_handle();
+) -> Result<(), AdapterError> {
+    let Ok(element) = crate::tree::atspi_element(handle) else {
+        return Ok(());
+    };
+    if !element.is_menu_target() {
+        return Ok(());
+    }
     with_reader(
-        bus,
-        &handle,
+        (bus, Some(caps)),
+        handle,
         deadline,
         ReadPurpose::Bounds,
-        |reader, handle| popup_position_via(reader, handle, deadline),
+        |reader, handle| require_mapped_via(reader, handle, deadline),
     )
 }
 
-/// An item that was found in a popup the session places by its own window,
-/// and that no window places any more, belongs to a popup that has closed
-/// since the tree was read. A read of the item after an action that closed
-/// its popup is not held to this: only resolution is.
-fn open_handle(
-    element: AtspiElement,
-    position: impl FnOnce(&AtspiElement) -> Result<PopupPosition, AdapterError>,
-) -> Result<NativeHandle, AdapterError> {
-    match position(&element)? {
-        PopupPosition::Placed | PopupPosition::Unplaceable => Ok(element.into_native_handle()),
+pub(crate) fn require_mapped_via(
+    reader: &mut BusReader<'_>,
+    handle: &NativeHandle,
+    deadline: Deadline,
+) -> Result<(), AdapterError> {
+    refuse_unmapped(popup_position_via(reader, handle, deadline)?)
+}
+
+fn refuse_unmapped(position: PopupPosition) -> Result<(), AdapterError> {
+    match position {
+        PopupPosition::Placed | PopupPosition::Unplaceable => Ok(()),
         PopupPosition::Unmapped => Err(menu_closed()),
     }
 }

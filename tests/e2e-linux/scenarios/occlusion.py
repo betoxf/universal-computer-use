@@ -1,4 +1,8 @@
 import json
+import subprocess
+import sys
+import time
+from pathlib import Path
 
 from oracle import atspi_raw, x11
 from runner import apps
@@ -71,8 +75,28 @@ def _setup(ctx):
     return target, window, cover
 
 
-def _occlusion(ctx, *, above=False, drop=False, refuse=False):
+POPUP_TITLE = "popup-above-cover"
+POPUP_APP = Path(__file__).resolve().parents[1] / "apps" / "or_popup.py"
+
+
+def _spawn_popup(ctx, point):
+    child = subprocess.Popen(
+        ["python3", str(POPUP_APP), POPUP_TITLE, str(point[0] - 20), str(point[1] - 20), "80", "60"],
+        env=dict(ctx.tier.env), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline:
+        found = subprocess.run(["xwininfo", "-root", "-tree"], env=dict(ctx.tier.env),
+                               capture_output=True, text=True).stdout
+        if POPUP_TITLE in found:
+            return child
+        time.sleep(0.2)
+    child.terminate()
+    raise AssertionError("the override-redirect popup never appeared")
+
+
+def _occlusion(ctx, *, above=False, drop=False, refuse=False, popup=False):
     target, window, cover = _setup(ctx)
+    popup_child = None
     initial = _document(ctx, target)
     initial_cover = _cover_display(ctx, cover)
     initial_above = _above_state(ctx, cover)
@@ -88,10 +112,18 @@ def _occlusion(ctx, *, above=False, drop=False, refuse=False):
             x11.set_above(ctx.tier, window_of(cover), False)
             changed(lambda: _above_state(ctx, cover), False)
         ctx.after("x11.cover_above", _above_state(ctx, cover))
+        if popup:
+            field = _document_node(ctx, target)
+            popup_child = _spawn_popup(ctx, expected_point(
+                x11.client_origin(ctx.tier, window), frame_extents(ctx.tier, window),
+                field.extents(window_coords=True)))
+        def cover_above():
+            stack = x11.stacking(ctx.tier)
+            return (window in stack and window_of(cover) in stack
+                    and stack.index(window_of(cover)) > stack.index(window))
+
+        require(atspi_raw.poll(cover_above, 8), "the cover is not above the target before dispatch")
         before_stack = x11.stacking(ctx.tier)
-        require(window in before_stack and window_of(cover) in before_stack
-                and before_stack.index(window_of(cover)) > before_stack.index(window),
-                "the cover is not above the target before dispatch")
         ctx.before("x11.stacking", before_stack)
         response = ctx.product(["click", _target_ref(ctx, target)])
         if refuse:
@@ -100,6 +132,12 @@ def _occlusion(ctx, *, above=False, drop=False, refuse=False):
                     and "occlud" in json.dumps(error).lower()
                     and (error.get("disposition") or {}).get("delivery") == "not_delivered",
                     "the above-layer cover did not refuse the pointer click")
+            if popup:
+                details = error.get("details") or {}
+                named = [(check.get("occluder") or {}).get("name") for check in details.get("checks", [])
+                         if check.get("check") == "receives_events"]
+                named.append((details.get("interceptor") or {}).get("name"))
+                require(POPUP_TITLE in named, f"the cover named is {named!r}, not the popup above it")
             require(_document(ctx, target) == initial, "a refused click changed the editor document or caret")
         else:
             assert_ok(response)
@@ -111,6 +149,9 @@ def _occlusion(ctx, *, above=False, drop=False, refuse=False):
         require(_cover_display(ctx, cover) == initial_cover, "the covering Calculator received input")
         ctx.after("x11.stacking", x11.stacking(ctx.tier))
     finally:
+        if popup_child is not None:
+            popup_child.terminate()
+            popup_child.wait(timeout=5)
         ctx.restored("atspi.document", _restore_document(ctx, target, initial))
         ctx.restored("atspi.cover_display", _cover_display(ctx, cover))
         x11.set_above(ctx.tier, window_of(cover), initial_above)
@@ -119,8 +160,11 @@ def _occlusion(ctx, *, above=False, drop=False, refuse=False):
             if x11.stacking(ctx.tier) != before_stack:
                 x11.restore_active(ctx.tier, x11.xid(ctx.tier, window_of(cover)))
             ctx.restored("x11.stacking", changed(lambda: x11.stacking(ctx.tier), before_stack))
+        opened = [x11.xid(ctx.tier, window_of(cover)), x11.xid(ctx.tier, window)]
         apps.stop(cover)
         apps.stop(target)
+        require(atspi_raw.poll(lambda: not set(opened) & set(x11.stacking_xids(ctx.tier)), 8),
+                "a window this leg opened is still mapped at its end")
 
 
 @implementation("occlusion.ordinary_cover_removed_click_lands")
@@ -136,3 +180,8 @@ def above_cover_refused_no_effect(ctx: LegContext) -> None:
 @implementation("occlusion.above_flag_dropped_click_lands")
 def above_flag_dropped_click_lands(ctx: LegContext) -> None:
     _occlusion(ctx, above=True, drop=True)
+
+
+@implementation("occlusion.popup_above_cover_named")
+def popup_above_cover_named(ctx: LegContext) -> None:
+    _occlusion(ctx, above=True, refuse=True, popup=True)

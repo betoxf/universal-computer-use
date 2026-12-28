@@ -1,5 +1,6 @@
 use agent_desktop_core::{
-    AdapterError, Deadline, InteractionPolicy, NotificationFilter, NotificationInfo,
+    AdapterError, Deadline, DeliverySemantics, InteractionPolicy, NotificationFilter,
+    NotificationInfo,
 };
 
 use super::nc_session::{NcSession, close_session};
@@ -11,7 +12,7 @@ pub fn list_notifications(
 ) -> Result<Vec<NotificationInfo>, AdapterError> {
     let session = NcSession::open(policy, deadline)?;
     let result = list_from_nc(filter, session.pid(), deadline);
-    close_session(session, result)
+    close_session(session, result, |_| DeliverySemantics::not_delivered())
 }
 
 #[cfg(target_os = "macos")]
@@ -78,15 +79,6 @@ pub(super) fn matches_filters(
         }
     }
     true
-}
-
-#[cfg(not(target_os = "macos"))]
-fn list_from_nc(
-    _filter: &NotificationFilter,
-    _pid: i32,
-    _deadline: Deadline,
-) -> Result<Vec<NotificationInfo>, AdapterError> {
-    Err(AdapterError::not_supported("list_notifications"))
 }
 
 #[cfg(test)]

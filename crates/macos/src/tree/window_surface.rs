@@ -1,18 +1,19 @@
-use agent_desktop_core::{AdapterError, ErrorCode, SnapshotSurface, WindowInfo};
-use std::time::Instant;
+use agent_desktop_core::{AdapterError, Deadline, ErrorCode, SnapshotSurface, WindowInfo};
 
 use super::AXElement;
 
 pub(crate) fn surface_for_window(
     window: &WindowInfo,
     surface: SnapshotSurface,
-    deadline: Instant,
+    deadline: Deadline,
 ) -> Result<Option<AXElement>, AdapterError> {
     resolve_owned_surface(
-        crate::system::window::window_resolve::window_element_for_info_with_deadline(
-            window, deadline,
-        ),
-        |owner| super::surfaces::surface_in_window(&owner, surface, deadline),
+        owners_for_surface(window, deadline),
+        |owners| {
+            first_surface_in(&owners, |owner| {
+                super::surfaces::surface_in_window(owner, surface, deadline)
+            })
+        },
         || {
             let pid = crate::system::process::process_identity::to_pid_t(window.pid)?;
             surface_for_pid_with_window_number(
@@ -25,9 +26,36 @@ pub(crate) fn surface_for_window(
     )
 }
 
-fn resolve_owned_surface<T>(
-    owner: Result<T, AdapterError>,
-    in_window: impl FnOnce(T) -> Result<Option<T>, AdapterError>,
+/// The accessibility windows the saved number names. None of them means the
+/// window is not exposed through accessibility, which sends the search to the
+/// children of every window carrying the number.
+fn owners_for_surface(
+    window: &WindowInfo,
+    deadline: Deadline,
+) -> Result<Vec<AXElement>, AdapterError> {
+    let owners =
+        crate::system::window::window_resolve::observation_window_elements(window, deadline)?;
+    if owners.is_empty() {
+        return Err(crate::system::window::window_resolve::window_not_accessible(&window.id));
+    }
+    Ok(owners)
+}
+
+fn first_surface_in<T>(
+    owners: &[T],
+    mut surface_in: impl FnMut(&T) -> Result<Option<T>, AdapterError>,
+) -> Result<Option<T>, AdapterError> {
+    for owner in owners {
+        if let Some(found) = surface_in(owner)? {
+            return Ok(Some(found));
+        }
+    }
+    Ok(None)
+}
+
+fn resolve_owned_surface<O, T>(
+    owner: Result<O, AdapterError>,
+    in_window: impl FnOnce(O) -> Result<Option<T>, AdapterError>,
     fallback: impl FnOnce() -> Result<Option<T>, AdapterError>,
 ) -> Result<Option<T>, AdapterError> {
     match owner {
@@ -50,10 +78,16 @@ pub(super) fn surface_for_pid_with_window_number(
     pid: i32,
     surface: SnapshotSurface,
     expected_number: Option<i64>,
-    deadline: Instant,
+    deadline: Deadline,
 ) -> Result<Option<AXElement>, AdapterError> {
     if expected_number.is_none() {
         return Ok(None);
+    }
+    if !matches!(
+        surface,
+        SnapshotSurface::Sheet | SnapshotSurface::Popover | SnapshotSurface::Alert
+    ) {
+        return Err(AdapterError::not_supported("window-owned surface"));
     }
     let app = super::properties::element::element_for_pid(pid);
     let mut windows = super::surface_read::elements(&app, "AXWindows", deadline)?;
@@ -65,17 +99,7 @@ pub(super) fn surface_for_pid_with_window_number(
         expected_number,
         |window| super::surface_read::elements(window, "AXChildren", deadline),
         |element| {
-            let matches = match surface {
-                SnapshotSurface::Sheet => {
-                    super::surfaces::role_or_subrole_matches(element, "AXSheet", deadline)?
-                }
-                SnapshotSurface::Popover => {
-                    super::surfaces::role_or_subrole_matches(element, "AXPopover", deadline)?
-                }
-                SnapshotSurface::Alert => super::surfaces::is_alert(element, deadline)?,
-                _ => return Err(AdapterError::not_supported("window-owned surface")),
-            };
-            if !matches {
+            if super::surface_kind::element_surface_kind(element, deadline)? != Some(surface) {
                 return Ok(None);
             }
             crate::system::window::window_resolve::ax_window_id_with_deadline(element, deadline)
@@ -239,7 +263,7 @@ mod tests {
     fn missing_ax_window_uses_number_checked_fallback() {
         let error = AdapterError::new(ErrorCode::ActionNotSupported, "no AX window")
             .with_details(serde_json::json!({"kind": "window_without_accessibility_element"}));
-        let result = resolve_owned_surface::<i64>(
+        let result = resolve_owned_surface::<i64, i64>(
             Err(error),
             |_| panic!("no owner"),
             || {
@@ -260,8 +284,9 @@ mod tests {
         for error in [
             AdapterError::timeout("owner"),
             AdapterError::new(ErrorCode::ActionNotSupported, "other"),
+            AdapterError::ambiguous_target("one number, two accessibility windows"),
         ] {
-            let result = resolve_owned_surface::<i64>(
+            let result = resolve_owned_surface::<i64, i64>(
                 Err(error.clone()),
                 |_| panic!("no owner"),
                 || panic!("must propagate"),
@@ -271,5 +296,20 @@ mod tests {
             assert_eq!(actual.message, error.message);
             assert_eq!(actual.details, error.details);
         }
+    }
+
+    #[test]
+    fn a_surface_in_the_second_window_of_one_number_is_found() {
+        let found = first_surface_in(&["standard", "dialog"], |owner| {
+            Ok((*owner == "dialog").then_some(*owner))
+        })
+        .unwrap();
+        assert_eq!(found, Some("dialog"));
+    }
+
+    #[test]
+    fn a_surface_absent_from_every_window_of_one_number_is_not_found() {
+        let found = first_surface_in(&["standard", "dialog"], |_| Ok(None)).unwrap();
+        assert_eq!(found, None);
     }
 }

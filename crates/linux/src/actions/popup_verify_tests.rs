@@ -5,11 +5,11 @@ use agent_desktop_core::DeliveryDisposition;
 
 #[test]
 fn qt_popup_backend_discovery_failure_is_not_a_native_platform_limitation() {
-    use crate::system::x11::window::window_kind::WindowKind;
+    use crate::system::x11::protocol::WindowKind;
 
     require_qt_popup_backend(
         true,
-        ControlRead::Ready(vec![Toplevel {
+        X11Read::Ready(vec![Toplevel {
             id: 1,
             title: String::new(),
             kind: WindowKind::Normal,
@@ -19,11 +19,11 @@ fn qt_popup_backend_discovery_failure_is_not_a_native_platform_limitation() {
     .expect("a proven XWayland window permits semantic opening");
 
     for (configured, windows, native) in [
-        (true, ControlRead::Ready(vec![]), true),
-        (false, ControlRead::NotX11, true),
-        (true, ControlRead::NotX11, false),
-        (true, ControlRead::NoManager, false),
-        (true, ControlRead::Unavailable, false),
+        (true, X11Read::Ready(vec![]), true),
+        (false, X11Read::NotX11, true),
+        (true, X11Read::NotX11, false),
+        (true, X11Read::NoManager, false),
+        (true, X11Read::Unavailable, false),
     ] {
         let error = require_qt_popup_backend(configured, windows).expect_err("refuse opening");
         assert_eq!(error.disposition, DeliverySemantics::not_delivered());

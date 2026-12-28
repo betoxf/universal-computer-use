@@ -4,10 +4,13 @@ use crate::{
     refs::refs_lock::RefStoreLock,
     refs::{RefMap, new_snapshot_id, validate_snapshot_id, write_private_file},
 };
+use latest_snapshot::{LatestSnapshot, classify_latest};
+use prune::SnapshotRetention;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 const LATEST_SNAPSHOT_FILE: &str = "latest_snapshot_id";
+const LATEST_READ_ATTEMPTS: usize = 4;
 
 /// Refs are invalidated by the next UI change, so retention only has to cover
 /// the handful of snapshots an agent drills through within one interaction.
@@ -15,12 +18,14 @@ const LATEST_SNAPSHOT_FILE: &str = "latest_snapshot_id";
 /// save, which otherwise paid it on every snapshot once the cap was reached.
 const MAX_SAVED_SNAPSHOTS: usize = 128;
 pub(crate) const PRUNE_LOW_WATER: usize = 96;
+pub(crate) const SNAPSHOT_TTL_ENV: &str = "AGENT_DESKTOP_SNAPSHOT_TTL_SECS";
 pub(crate) const STALE_TMP_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(60);
 
 #[derive(Debug, Clone)]
 pub struct RefStore {
     base_dir: PathBuf,
     allow_legacy_migration: bool,
+    snapshot_ttl: Option<std::time::Duration>,
 }
 
 impl RefStore {
@@ -35,16 +40,18 @@ impl RefStore {
             return Ok(Self {
                 base_dir: state_root.join("sessions").join(session_id),
                 allow_legacy_migration: false,
+                snapshot_ttl: prune::snapshot_ttl_from_env(),
             });
         }
         Ok(Self {
             base_dir: state_root,
             allow_legacy_migration: true,
+            snapshot_ttl: prune::snapshot_ttl_from_env(),
         })
     }
 
     pub fn save_new_snapshot(&self, refmap: &RefMap) -> Result<String, AppError> {
-        self.with_write_lock(|| self.save_new_snapshot_unlocked_with_id(refmap))
+        self.with_write_lock(|| self.save_new_snapshot_unlocked_with_id(refmap, None))
     }
 
     /// Recovery-path variant of [`save_new_snapshot`]: the ref-store write
@@ -52,12 +59,38 @@ impl RefStore {
     /// deadline. Use it to persist an already-built partial snapshot or a
     /// post-timeout wait result after its command deadline expires.
     pub(crate) fn save_new_snapshot_detached(&self, refmap: &RefMap) -> Result<String, AppError> {
-        self.with_write_lock_detached(|| self.save_new_snapshot_unlocked_with_id(refmap))
+        self.with_write_lock_detached(|| self.save_new_snapshot_unlocked_with_id(refmap, None))
     }
 
-    fn save_new_snapshot_unlocked_with_id(&self, refmap: &RefMap) -> Result<String, AppError> {
+    /// Saves a new snapshot and, when given, its `--since` baseline record in
+    /// the same directory under the same lock, so the retention sweep treats
+    /// them as one unit. `detached` picks the recovery-path lock.
+    pub(crate) fn save_new_snapshot_with_baseline(
+        &self,
+        refmap: &RefMap,
+        baseline: Option<&[u8]>,
+        detached: bool,
+    ) -> Result<String, AppError> {
+        let save = || self.save_new_snapshot_unlocked_with_id(refmap, baseline);
+        if detached {
+            self.with_write_lock_detached(save)
+        } else {
+            self.with_write_lock(save)
+        }
+    }
+
+    fn save_new_snapshot_unlocked_with_id(
+        &self,
+        refmap: &RefMap,
+        baseline: Option<&[u8]>,
+    ) -> Result<String, AppError> {
         let snapshot_id = new_snapshot_id();
         self.save_snapshot_unlocked(&snapshot_id, refmap)?;
+        if let Some(bytes) = baseline {
+            let file = self.snapshots_dir().join(&snapshot_id);
+            let file = file.join(crate::snapshot::since::BASELINE_FILE);
+            let _ = crate::storage::private_file::write_cache_atomic(&file, bytes);
+        }
         self.set_latest_unlocked(&snapshot_id)?;
         self.prune_old_snapshots_unlocked(&snapshot_id)?;
         Ok(snapshot_id)
@@ -124,8 +157,20 @@ impl RefStore {
         snapshot_id: &str,
     ) -> Result<RefMap, AppError> {
         validate_snapshot_id(snapshot_id)?;
+        self.active_snapshot_dir(snapshot_id)?;
         self.read_snapshot_if_present(base_dir, snapshot_id)?
-            .ok_or_else(|| AppError::Adapter(AdapterError::snapshot_not_found(snapshot_id)))
+            .ok_or_else(|| SnapshotRetention::Pruned.not_found(snapshot_id))
+    }
+
+    /// The directory of a snapshot that has not expired; with no age limit it
+    /// is returned unchecked.
+    pub(crate) fn active_snapshot_dir(&self, snapshot_id: &str) -> Result<PathBuf, AppError> {
+        validate_snapshot_id(snapshot_id)?;
+        let dir = self.snapshots_dir().join(snapshot_id);
+        match self.retention_of(&dir) {
+            SnapshotRetention::Active => Ok(dir),
+            gone => Err(gone.not_found(snapshot_id)),
+        }
     }
 
     fn read_snapshot_if_present(
@@ -155,6 +200,26 @@ impl RefStore {
         self.read_latest_snapshot_id()
     }
 
+    /// Reads the latest snapshot as one of `Absent` or `Present`. A snapshot
+    /// pruned between the pointer read and the load is read again when the
+    /// pointer moved, because a newer snapshot replaced it, and is `Absent`
+    /// when the pointer did not move. A snapshot that cannot be read is the
+    /// returned error.
+    pub(crate) fn read_latest_snapshot(&self) -> Result<LatestSnapshot, AppError> {
+        let mut pointer = self.read_latest_snapshot_id()?;
+        for _ in 0..LATEST_READ_ATTEMPTS {
+            if let Some(state) = classify_latest(pointer.clone(), |id| self.load_snapshot(id))? {
+                return Ok(state);
+            }
+            let current = self.read_latest_snapshot_id()?;
+            if current == pointer {
+                return Ok(LatestSnapshot::Absent);
+            }
+            pointer = current;
+        }
+        Ok(LatestSnapshot::Absent)
+    }
+
     pub fn retained_object_tokens(&self) -> Result<std::collections::HashSet<String>, AppError> {
         self.with_write_lock(|| {
             let entries = match std::fs::read_dir(self.snapshots_dir()) {
@@ -176,6 +241,9 @@ impl RefStore {
                         "Snapshot inventory exceeds retention limit",
                     ));
                 }
+                if self.retention_of(&entry.path()) != SnapshotRetention::Active {
+                    continue;
+                }
                 let map = self.load_snapshot(&id)?;
                 tokens.extend(map.retained_object_tokens().map(str::to_owned));
             }
@@ -186,6 +254,15 @@ impl RefStore {
     fn save_snapshot_unlocked(&self, snapshot_id: &str, refmap: &RefMap) -> Result<(), AppError> {
         validate_snapshot_id(snapshot_id)?;
         let json = refmap.serialize_with_size_check()?;
+        let baseline = self
+            .snapshots_dir()
+            .join(snapshot_id)
+            .join(crate::snapshot::since::BASELINE_FILE);
+        match std::fs::remove_file(baseline) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
         let path = self.snapshot_path(snapshot_id);
         write_private_file(&path, json.as_bytes())
     }
@@ -290,6 +367,9 @@ impl RefStore {
 /// helper is reachable from other commands that need the same TTL sweep.
 #[path = "refs_store_prune.rs"]
 pub(crate) mod prune;
+
+#[path = "latest_snapshot.rs"]
+pub(crate) mod latest_snapshot;
 
 #[cfg(test)]
 #[path = "refs_store_tests.rs"]

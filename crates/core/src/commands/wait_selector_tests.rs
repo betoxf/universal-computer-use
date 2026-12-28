@@ -147,7 +147,10 @@ impl InputOps for FlippingTreeAdapter {}
 
 impl SystemOps for FlippingTreeAdapter {}
 
-struct ErrorThenTreeAdapter;
+#[derive(Default)]
+struct ErrorThenTreeAdapter {
+    calls: AtomicUsize,
+}
 
 impl ObservationOps for ErrorThenTreeAdapter {
     fn list_windows(
@@ -155,6 +158,7 @@ impl ObservationOps for ErrorThenTreeAdapter {
         _filter: &WindowFilter,
         _deadline: crate::Deadline,
     ) -> Result<Vec<WindowInfo>, AdapterError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
         Err(AdapterError::new(ErrorCode::AppNotFound, "app missing"))
     }
 }
@@ -329,7 +333,7 @@ fn retryable_app_not_found_swallowed_until_timeout() {
             timeout_ms: 50,
             ..base_input("button:saved", false)
         },
-        &ErrorThenTreeAdapter,
+        &ErrorThenTreeAdapter::default(),
         &CommandContext::default(),
     )
     .unwrap_err();
@@ -344,12 +348,13 @@ fn retryable_app_not_found_swallowed_until_timeout() {
 #[test]
 fn gone_true_with_app_not_found_returns_immediately() {
     let _guard = HomeGuard::new();
+    let adapter = ErrorThenTreeAdapter::default();
     let value = execute(
         WaitSelectorInput {
             timeout_ms: 30_000,
             ..base_input("button:spinner", true)
         },
-        &ErrorThenTreeAdapter,
+        &adapter,
         &CommandContext::default(),
     )
     .expect("app gone satisfies a wait-for-gone");
@@ -380,3 +385,6 @@ mod retry_tests;
 
 #[path = "wait_selector_ref_owner_tests.rs"]
 mod ref_owner_tests;
+
+#[path = "wait_selector_incomplete_tests.rs"]
+mod incomplete_tests;

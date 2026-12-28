@@ -34,6 +34,9 @@ pub(crate) fn resolve_window_strict(
     live_window_info(handle, expected)
 }
 
+/// Builds live evidence for an exact stored id. A verified open popover is
+/// admitted even though the census leaves its tool window out, because a
+/// reference captured on the popover surface names that window directly.
 fn live_window_info(
     handle: super::window_enum::WindowHandle,
     expected: &WindowInfo,
@@ -52,7 +55,10 @@ fn live_window_info(
             "window handle is no longer present in the top-level inventory",
         )
     })?;
-    if !passes_filter(&window) && !window.iconic {
+    let reachable = passes_filter(&window)
+        || window.iconic
+        || crate::tree::popover_inventory::is_popover_window(&window, expected.pid);
+    if !reachable {
         return Err(AdapterError::new(
             ErrorCode::WindowNotFound,
             "window is no longer an agent-visible top-level window",

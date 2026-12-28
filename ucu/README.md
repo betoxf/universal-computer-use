@@ -237,10 +237,20 @@ no `look` first:
 
 `do` is `click`, `double-click`, `right-click`, `triple-click`, `focus`, `toggle`, `check`, `uncheck`, `expand`,
 `collapse`, `clear`, `scroll-to`, `type` or `set-value` (with `text`), `select` (with `text`), `scroll` (with `direction`
-and `amount`), `press` (with `keys`), `menu` (with `text` such as `File > New Window`) or `wait` (until `text` shows in
-the window, for up to `amount` seconds; without `text` it pauses for `amount` seconds). For a click where there is
-neither number nor name, pass `xy` with pixels from a `look` screenshot: `click` and its kin, `scroll`, or `drag` with
-`to`, the place it ends.
+and `amount`), `press` (with `keys`), `menu` (with `text` such as `File > New Window`) or `wait`. To click or scroll
+at a point, pass `xy` in pixels from a `look` screenshot. For `drag`, pass the endpoint in `to`.
+
+Use `wait` with `text` to wait for words in the window, or with `surface` to wait for a `sheet`, `alert`, `popover`,
+or `menu`. Use `any` for the first of those UCU sees. The window selects the running copy of the app to check.
+An already open surface counts. A surface wait defaults to 10 seconds and accepts 1 to 120 seconds in `amount`.
+Without `text` or `surface`, the step pauses for `amount` seconds.
+
+```json
+{"do": "wait", "surface": "sheet", "amount": 3}
+```
+
+When a table is too large to read in full, `look` reports how many rows it listed and the total when known.
+Scroll the table or search in the app to reach rows outside the current view.
 
 UCU sends scrolls and drags by `xy` to the window in the last reading. Both ends of a drag must fit in that
 window. The real pointer stays where it is. Some controls ignore a mouse-down in an inactive window, so check
@@ -267,13 +277,14 @@ changed under it. A name that fits several elements fails with their numbers. `m
 even a hidden one, and a wrong path answers with what that menu holds. An `act` on a window the model hasn't read
 returns the window, not a diff. A text that only repeats the element it is in, as a link's does, is left out.
 
-A number means the element the model saw under it. If the window was rebuilt since, UCU finds that element in the window
-as it is now and tries the step once more. A step that still fails says which element and why, in terms of these tools
-and not the engine's. When steps before it ran, or its number is out of date, the window as it is now comes with the
-error, so the model goes on without a `look`. `double-click`, `triple-click` and `right-click` go to where an element is
-when it takes no such action of its own, still in the background. A step that closes its window answers that it
-closed. A window named by its title is found once per call, so a step that changes the title, as a page that loads
-does, doesn't lose it.
+A number names the element the model saw. If the window changes, UCU can find the element again. UCU retries a
+failed step or falls back to a click by position only when the engine confirms the first attempt never reached the
+app. Check the result of an unconfirmed click before repeating it. A window named by title keeps its identity even
+if a step changes the title.
+
+UCU passes batches to the engine through standard input so typed text stays out of process arguments.
+If the engine detects dropped or rewritten text, UCU stops before the next step. Check the field and add only
+what's missing. Some fields, including password fields, cannot be read back. Use `vault` for secrets.
 
 A screenshot is the window without its shadow, as a JPEG of one pixel per point. A window larger than models read as it
 is (1568 pixels on the long side, 1.15 megapixels) gets fewer. So a client doesn't shrink the picture, and `xy` is the

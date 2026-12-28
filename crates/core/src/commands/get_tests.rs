@@ -67,6 +67,40 @@ impl InputOps for LiveBoundsAdapter {}
 
 impl SystemOps for LiveBoundsAdapter {}
 
+struct UrlAdapter {
+    url: Option<String>,
+    supported: bool,
+}
+
+impl ObservationOps for UrlAdapter {
+    fn resolve_element_strict(
+        &self,
+        _entry: &RefEntry,
+        _deadline: crate::Deadline,
+    ) -> Result<NativeHandle, AdapterError> {
+        Ok(NativeHandle::null())
+    }
+
+    fn get_element_url(
+        &self,
+        _handle: &NativeHandle,
+        _deadline: crate::Deadline,
+    ) -> Result<Option<String>, AdapterError> {
+        if !self.supported {
+            return Err(AdapterError::not_supported("get_element_url"));
+        }
+        Ok(self.url.clone())
+    }
+
+    crate::adapter::saved_ref_scope!(nodes: &[("link", Some("Help"), None)]);
+}
+
+impl ActionOps for UrlAdapter {}
+
+impl InputOps for UrlAdapter {}
+
+impl SystemOps for UrlAdapter {}
+
 fn save_entry(entry: RefEntry) -> String {
     let mut refmap = RefMap::new();
     refmap.allocate(entry);
@@ -115,6 +149,7 @@ fn bounds_prefers_a_live_read_over_the_stale_snapshot_geometry() {
 
     let result = execute(
         GetArgs {
+            timeout_ms: None,
             ref_id: format!("@{}:e1", snapshot_id),
             property: GetProperty::Bounds,
         },
@@ -138,6 +173,7 @@ fn bounds_falls_back_to_snapshot_geometry_when_no_live_read_is_available() {
 
     let result = execute(
         GetArgs {
+            timeout_ms: None,
             ref_id: format!("@{}:e1", snapshot_id),
             property: GetProperty::Bounds,
         },
@@ -163,6 +199,7 @@ fn bounds_reports_null_not_the_snapshot_rect_when_a_live_read_finds_no_bounds() 
 
     let result = execute(
         GetArgs {
+            timeout_ms: None,
             ref_id: format!("@{}:e1", snapshot_id),
             property: GetProperty::Bounds,
         },
@@ -198,6 +235,7 @@ fn text_reads_the_name_on_a_labelled_button_and_the_value_on_a_textfield() {
     let read = |snapshot: &str, property| {
         execute(
             GetArgs {
+                timeout_ms: None,
                 ref_id: format!("@{}:e1", snapshot.to_owned()),
                 property,
             },
@@ -247,6 +285,7 @@ fn each_preference_falls_back_across_when_its_own_half_is_empty() {
     let read = |snapshot: &str| {
         execute(
             GetArgs {
+                timeout_ms: None,
                 ref_id: format!("@{}:e1", snapshot.to_owned()),
                 property: GetProperty::Text,
             },
@@ -266,4 +305,91 @@ fn each_preference_falls_back_across_when_its_own_half_is_empty() {
         "42",
         "a nameless cell answers the content its value carries"
     );
+}
+
+/// A link's destination is not in the snapshot, so `get --property url` can
+/// only answer it from a live read. The raw value is what the element
+/// exposes, unchanged: the caller decides what the destination means.
+#[test]
+fn url_reads_the_destination_a_link_exposes() {
+    let _guard = HomeGuard::new();
+    let mut link = entry_with_bounds(None);
+    link.identity.role = "link".into();
+    link.identity.name = Some("Help".into());
+    let snapshot_id = save_entry(link);
+    let adapter = UrlAdapter {
+        url: Some("https://example.com/help".into()),
+        supported: true,
+    };
+
+    let result = execute(
+        GetArgs {
+            timeout_ms: None,
+            ref_id: format!("@{}:e1", snapshot_id),
+            property: GetProperty::Url,
+        },
+        &adapter,
+        &CommandContext::default(),
+    )
+    .unwrap();
+
+    assert_eq!(result["property"], "url");
+    assert_eq!(result["value"], "https://example.com/help");
+}
+
+/// A link with no destination answers `null`. It is not a failure, and not an
+/// empty string a caller could mistake for a destination.
+#[test]
+fn url_is_null_when_the_element_carries_no_destination() {
+    let _guard = HomeGuard::new();
+    let mut link = entry_with_bounds(None);
+    link.identity.role = "link".into();
+    link.identity.name = Some("Help".into());
+    let snapshot_id = save_entry(link);
+    let adapter = UrlAdapter {
+        url: None,
+        supported: true,
+    };
+
+    let result = execute(
+        GetArgs {
+            timeout_ms: None,
+            ref_id: format!("@{}:e1", snapshot_id),
+            property: GetProperty::Url,
+        },
+        &adapter,
+        &CommandContext::default(),
+    )
+    .unwrap();
+
+    assert_eq!(result["property"], "url");
+    assert!(result["value"].is_null());
+}
+
+/// A platform with no URL read answers with the adapter's own error, not a
+/// `null` that looks like a link without a destination.
+#[test]
+fn url_fails_as_not_supported_when_the_platform_cannot_read_it() {
+    let _guard = HomeGuard::new();
+    let mut link = entry_with_bounds(None);
+    link.identity.role = "link".into();
+    link.identity.name = Some("Help".into());
+    let snapshot_id = save_entry(link);
+    let adapter = UrlAdapter {
+        url: Some("https://example.com/help".into()),
+        supported: false,
+    };
+
+    let error = execute(
+        GetArgs {
+            timeout_ms: None,
+            ref_id: format!("@{}:e1", snapshot_id),
+            property: GetProperty::Url,
+        },
+        &adapter,
+        &CommandContext::default(),
+    )
+    .unwrap_err();
+
+    assert_eq!(error.code(), "PLATFORM_NOT_SUPPORTED");
 }

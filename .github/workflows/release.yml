@@ -19,8 +19,9 @@ jobs:
   check-release:
     name: Check for new version
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 70
     permissions:
+      actions: read
       contents: write
     outputs:
       tag_name: ${{ steps.prepare.outputs.tag_name }}
@@ -44,7 +45,7 @@ jobs:
           fetch-depth: 0
           ref: ${{ github.sha }}
 
-      - name: Validate release metadata and create immutable tag
+      - name: Validate metadata, wait for checks, and create immutable tag
         id: prepare
         env:
           GH_TOKEN: ${{ github.token }}
@@ -205,7 +206,10 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          & "target/${{ matrix.target }}/release/agent-desktop.exe" version
+          $binary = "target/${{ matrix.target }}/release/agent-desktop.exe"
+          & scripts/check-windows-crt-imports.ps1 $binary
+          if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $binary version
           if ($LASTEXITCODE -ne 0) {
             Write-Host "FAIL: agent-desktop version exited $LASTEXITCODE on the freshly built binary"
             exit $LASTEXITCODE
@@ -274,7 +278,7 @@ jobs:
           "$hash  $tarball" | Out-File -Encoding ascii "$tarball.sha256"
 
       - name: Upload artifact
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: binary-${{ matrix.target }}
           path: |
@@ -460,7 +464,7 @@ jobs:
             # shellcheck disable=SC2016
             echo '- `lib/agent-desktop-macos-helper` — required helper, colocated for dylib-image discovery' >> "$STAGE/README.md"
           elif [ "$RUNNER_OS" = "Linux" ]; then
-            cat scripts/ffi-archive-readme-linux.md >> "$STAGE/README.md"
+            cat crates/ffi/archive-readme-linux.md >> "$STAGE/README.md"
             # shellcheck disable=SC2016
             echo '- `lib/agent-desktop-linux-clipboard-owner` — clipboard owner helper, colocated for library-image discovery' >> "$STAGE/README.md"
           elif [ "$RUNNER_OS" = "Windows" ]; then
@@ -516,7 +520,7 @@ jobs:
           "$hash  ${env:STAGE}.zip" | Out-File -Encoding ascii "${env:STAGE}.zip.sha256"
 
       - name: Upload artifact
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ffi-${{ matrix.target }}
           path: |
@@ -690,7 +694,7 @@ jobs:
         run: bash scripts/checkout-release-source.sh
 
       - name: Download this target's CLI and FFI archives
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: "{binary,ffi}-${{ matrix.target }}"
           merge-multiple: true
@@ -722,8 +726,19 @@ jobs:
       id-token: write        # Sigstore OIDC exchange
       attestations: write    # write provenance bundle back to GitHub
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          ref: ${{ github.sha }}
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
       - name: Download all artifacts
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: "{binary,ffi}-*"
           merge-multiple: true
@@ -733,21 +748,14 @@ jobs:
           cat ./*.sha256 > checksums.txt
           cat checksums.txt
 
-      - name: Upload assets to GitHub Release
+      - name: Publish the tagged changelog and release assets
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG_NAME: ${{ needs.check-release.outputs.tag_name }}
-        run: |
-          if ! gh release view "$TAG_NAME" >/dev/null 2>&1; then
-            gh release create "$TAG_NAME" \
-              --verify-tag \
-              --title "$TAG_NAME" \
-              --generate-notes
-          fi
-          gh release upload "$TAG_NAME" \
-            ./*.tar.gz ./*.zip checksums.txt \
-            --clobber
+          RELEASE_VERSION: ${{ needs.check-release.outputs.version }}
+          RELEASE_SOURCE_SHA: ${{ needs.check-release.outputs.source_sha }}
+          RELEASE_WORKFLOW_SHA: ${{ github.sha }}
+        run: bash scripts/publish-github-release.sh
 
       - name: Assert the release's exact asset set
         env:
@@ -798,7 +806,7 @@ jobs:
           RELEASE_WORKFLOW_SHA: ${{ github.sha }}
         run: bash scripts/checkout-release-source.sh
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
           registry-url: https://registry.npmjs.org
@@ -820,7 +828,7 @@ jobs:
           cp ../CHANGELOG.md CHANGELOG.md 2>/dev/null || true
 
       - name: Download built release archives
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: "{binary,ffi}-*"
           merge-multiple: true

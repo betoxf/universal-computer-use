@@ -5,7 +5,10 @@ use serde_json::{Value, json};
 use crate::{
     AppError, NotificationFilter, NotificationInfo,
     adapter::PlatformAdapter,
-    commands::{wait::is_retryable_wait_poll_error, wait_timeout},
+    commands::{
+        wait_poll::{self, PollOutcome},
+        wait_timeout,
+    },
     context::CommandContext,
 };
 
@@ -33,54 +36,40 @@ pub(crate) fn wait_for_notification(
         deadline,
     );
     let mut baseline: Option<std::collections::HashMap<NotificationFingerprint, usize>> = None;
-    let mut last_error = None;
 
-    loop {
-        if deadline.is_expired() {
-            return wait_timeout::notification(app.as_ref(), text.as_ref(), timeout_ms, last_error);
-        }
-        match super::notification_policy::list_with_foreground_lease(
-            &filter, deadline, adapter, context,
-        ) {
-            Ok(current) => match &baseline {
-                None => {
-                    baseline = Some(notification_counts(&current));
-                }
-                Some(baseline) => {
-                    if let Some(notif) = first_new_notification(&current, baseline) {
-                        let elapsed = start.elapsed().as_millis();
-                        return Ok(json!({
+    wait_poll::PollLoop::scheduler(deadline, &mut scheduler)
+        .checked_before_step()
+        .run(
+            || match super::notification_policy::list_with_foreground_lease(
+                &filter, deadline, adapter, context,
+            ) {
+                Ok(current) => match &baseline {
+                    None => {
+                        baseline = Some(notification_counts(&current));
+                        PollOutcome::Retry(None)
+                    }
+                    Some(baseline) => match first_new_notification(&current, baseline) {
+                        Some(notif) => PollOutcome::Ready(json!({
                             "condition": "notification",
                             "matched": true,
                             "notification": notif,
-                            "elapsed_ms": elapsed,
-                        }));
-                    }
+                            "elapsed_ms": start.elapsed().as_millis(),
+                        })),
+                        None => PollOutcome::Retry(None),
+                    },
+                },
+                Err(AppError::Adapter(err)) if wait_timeout::is_deadline_expired(&err) => {
+                    PollOutcome::Timeout
                 }
+                Err(AppError::Adapter(err)) if err.is_retryable_poll_failure() => {
+                    PollOutcome::Retry(Some(wait_poll::retry_detail(&err)))
+                }
+                Err(err) => PollOutcome::Fatal(err),
             },
-            Err(AppError::Adapter(err)) if wait_timeout::is_deadline_expired(&err) => {
-                return wait_timeout::notification(
-                    app.as_ref(),
-                    text.as_ref(),
-                    timeout_ms,
-                    last_error,
-                );
-            }
-            Err(AppError::Adapter(err)) if is_retryable_wait_poll_error(&err.code) => {
-                last_error = Some(json!({
-                    "code": err.code.as_str(),
-                    "message": err.message
-                }));
-            }
-            Err(err) => return Err(err),
-        }
-
-        let remaining = deadline.remaining();
-        if remaining.is_zero() {
-            return wait_timeout::notification(app.as_ref(), text.as_ref(), timeout_ms, last_error);
-        }
-        scheduler.wait(deadline);
-    }
+            |last_error| {
+                wait_timeout::notification(app.as_ref(), text.as_ref(), timeout_ms, last_error)
+            },
+        )
 }
 
 #[derive(Clone, Eq, Hash, PartialEq)]

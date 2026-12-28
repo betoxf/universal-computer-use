@@ -1,5 +1,5 @@
 use super::*;
-use crate::actions::native_menu::native_menu_search::strip_mnemonic;
+use crate::actions::native_menu::native_menu_model::strip_mnemonic;
 use std::sync::{Arc, Mutex};
 use zbus::zvariant::Value;
 

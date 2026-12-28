@@ -27,10 +27,13 @@ pub(crate) fn verify_burst(
         let deadline = crate::Deadline::after(1_000).ok()?;
         adapter.get_live_element(handle, deadline).ok()
     };
+    let shows = |live: &crate::LiveElement, text: &str| {
+        crate::value_matches(&live.state.role, text, live.state.value.as_deref())
+    };
     let started = std::time::Instant::now();
     let mut live = read();
-    while expected.is_some()
-        && live.as_ref().and_then(|live| live.state.value.as_deref()) != expected
+    while let Some(text) = expected
+        && !live.as_ref().is_some_and(|live| shows(live, text))
         && started.elapsed() < SETTLE
     {
         std::thread::sleep(POLL);
@@ -43,7 +46,7 @@ pub(crate) fn verify_burst(
         Some(live) => {
             object.insert("post_state".into(), json!(live.state));
             match expected {
-                Some(text) if live.state.value.as_deref() == Some(text) => return,
+                Some(text) if shows(live, text) => return,
                 Some(_) => "postcondition_mismatch",
                 None => "insufficient_evidence",
             }

@@ -93,6 +93,30 @@ fn a_label_near_the_screen_edge_stays_on_screen() {
     );
 }
 
+/// The pill the host draws comes from `Presentation::label_pill`, so this
+/// drives the production sizer, measured with the real font, at several cursor
+/// sizes. A sizer that scaled the label by `--size` makes the card differ.
+#[cfg(target_os = "windows")]
+#[test]
+fn the_pill_the_host_sizes_keeps_its_card_whatever_the_cursor_size() {
+    use crate::system::cursor_overlay::presentation::Presentation;
+    let card_at = |size: f64| {
+        let mut presentation = Presentation::resting_at(Point { x: 0.0, y: 0.0 });
+        presentation.style.set_size(size);
+        presentation.label = Some("Checking bubble size".to_owned());
+        let sized = presentation.label_pill().expect("a measurable label");
+        let composed = compose(&frame(&presentation.style, Some(sized)));
+        let card = composed.card_rect.expect("a card");
+        let text = composed.text_rect.expect("a text rectangle");
+        ((card.width, card.height), (text.width, text.height))
+    };
+    let at_default = card_at(1.0);
+
+    for size in [0.5, 2.0, 4.0] {
+        assert_eq!(card_at(size), at_default, "size {size}");
+    }
+}
+
 /// A label wider than the screen is clamped with its pill, so the text and
 /// its ellipsis stay inside the pill rather than running past its end.
 #[test]

@@ -4,7 +4,7 @@ use super::*;
 fn unproven_pointer_receiver_refuses_once_before_any_move() {
     for timeout_ms in [None, Some(5_000)] {
         let _guard = HomeGuard::new();
-        let snapshot_id = ref_snapshot(42);
+        let snapshot_id = ref_snapshot(42, None);
         let adapter = HoverCaptureAdapter::new().refusing_receiver();
 
         let error = execute(
@@ -32,7 +32,7 @@ fn unproven_pointer_receiver_refuses_once_before_any_move() {
 #[test]
 fn the_pointer_receiver_is_confirmed_on_the_element_core_resolved() {
     let _guard = HomeGuard::new();
-    let snapshot_id = ref_snapshot(42);
+    let snapshot_id = ref_snapshot(42, None);
     let adapter = HoverCaptureAdapter::new();
 
     execute(

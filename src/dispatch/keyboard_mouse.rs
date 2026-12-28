@@ -3,8 +3,8 @@ use agent_desktop_core::{
     commands::{
         drag as drag_command, helpers, hover as hover_command, key_down as key_down_command,
         key_up as key_up_command, mouse_click as mouse_click_command,
-        mouse_down as mouse_down_command, mouse_move as mouse_move_command,
-        mouse_up as mouse_up_command, mouse_wheel as mouse_wheel_command, press as press_command,
+        mouse_hold as mouse_hold_command, mouse_move as mouse_move_command,
+        mouse_wheel as mouse_wheel_command, press as press_command,
     },
     context::CommandContext,
 };
@@ -116,7 +116,20 @@ pub(super) fn mouse_click(
     adapter: &dyn PlatformAdapter,
     context: &CommandContext,
 ) -> Result<Value, AppError> {
-    let (x, y) = parse_xy(&args.xy)?;
+    let (x, y, window_id) = args.resolved_point()?;
+    if let Some(app) = args.app {
+        return agent_desktop_core::commands::mouse_click_app::execute(
+            agent_desktop_core::commands::mouse_click_app::MouseClickAppArgs {
+                app,
+                window_id,
+                point: agent_desktop_core::Point { x, y },
+                button: parse_mouse_button(&args.button)?,
+                count: args.count,
+                modifiers: parse_modifiers(&args.modifiers)?,
+            },
+            adapter,
+        );
+    }
     mouse_click_command::execute(
         mouse_click_command::MouseClickArgs {
             x,
@@ -124,45 +137,28 @@ pub(super) fn mouse_click(
             button: parse_mouse_button(&args.button)?,
             count: args.count,
             modifiers: parse_modifiers(&args.modifiers)?,
-            app: args.app,
-            window_id: args.window_id,
+            window_id,
         },
         adapter,
         context,
     )
 }
 
-pub(super) fn mouse_down(
+pub(super) fn mouse_hold(
     args: MousePointArgs,
+    hold: mouse_hold_command::MouseHold,
     adapter: &dyn PlatformAdapter,
     context: &CommandContext,
 ) -> Result<Value, AppError> {
     let (x, y) = parse_xy(&args.xy)?;
-    mouse_down_command::execute(
-        mouse_down_command::MouseDownArgs {
+    mouse_hold_command::execute(
+        mouse_hold_command::MouseHoldArgs {
             x,
             y,
             button: parse_mouse_button(&args.button)?,
             modifiers: parse_modifiers(&args.modifiers)?,
         },
-        adapter,
-        context,
-    )
-}
-
-pub(super) fn mouse_up(
-    args: MousePointArgs,
-    adapter: &dyn PlatformAdapter,
-    context: &CommandContext,
-) -> Result<Value, AppError> {
-    let (x, y) = parse_xy(&args.xy)?;
-    mouse_up_command::execute(
-        mouse_up_command::MouseUpArgs {
-            x,
-            y,
-            button: parse_mouse_button(&args.button)?,
-            modifiers: parse_modifiers(&args.modifiers)?,
-        },
+        hold,
         adapter,
         context,
     )
@@ -185,3 +181,7 @@ pub(super) fn mouse_wheel(
         context,
     )
 }
+
+#[cfg(test)]
+#[path = "keyboard_mouse_tests.rs"]
+mod tests;

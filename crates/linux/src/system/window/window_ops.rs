@@ -1,42 +1,36 @@
+use std::cmp::Reverse;
+use std::sync::Arc;
+
 use agent_desktop_core::{AdapterError, Deadline, DeliverySemantics, WindowFilter, WindowInfo};
 use serde_json::json;
 
-use super::window_order::front_to_back;
-use super::window_position::place_windows;
+use super::surface_state::{Stacking, SurfaceState};
+use super::window_listing::project;
 use crate::system::SharedBus;
+use crate::system::display::session_capabilities::SessionCapabilities;
 use crate::system::process::proc_scan::find_running;
 use crate::system::process::proc_stat;
-use crate::system::process::unresponsive::{require_known_target, settle_scoped, stopped_target};
-use crate::system::registry::app_outcome::AppOutcome;
-use crate::system::registry::app_query::AppQuery;
+use crate::system::process::process_state::{require_known_target, stopped_target};
 use crate::system::registry::listed_window::ListedWindow;
-use crate::system::registry::registry_app::RegistryApp;
+use crate::system::registry::registry_app::AppQuery;
+use crate::system::registry::registry_app::{RegistryApp, named_pids};
+use crate::system::registry::registry_frames::AppOutcome;
 use crate::system::registry::registry_frames::RootRead;
-use crate::system::registry::{Registry, read_registry_for, read_registry_query};
-use crate::system::signal::signal_inventory::{Pass, read_selected, run_pass_with};
-use crate::system::x11::stacking::client_stack;
-use crate::system::x11::window::desktops::{self, Desktops};
-use crate::system::x11::{self, DisplayReader, X11Source, X11State};
+use crate::system::registry::{read_registry_for, read_registry_query};
+use crate::system::signal::signal_inventory::run_pass_with;
 
-/// The windows of the applications `select` accepts, in registry order.
-pub(crate) fn windows_of(
-    bus: &SharedBus,
-    registry: &Registry,
-    select: impl Fn(&RegistryApp) -> bool,
-    deadline: Deadline,
-) -> Result<Vec<ListedWindow>, AdapterError> {
-    read_selected(bus, registry, select, deadline).map(|(windows, _)| windows)
-}
-
-/// Places the windows of a pass, trims the client-side shadows the toolkit
-/// drew, marks the minimized ones, those on another desktop and the focused
-/// one, and returns the index of the focused window.
-fn finish_listing(pass: &mut Pass, state: &X11State, desktops: Option<&Desktops>) -> Option<usize> {
-    place_windows(&mut pass.windows, state, desktops);
-    if let Some(index) = pass.focused {
-        pass.windows[index].info.state.is_focused = true;
+/// Marks the focused window and writes what the display servers say into the
+/// reported windows.
+fn finish_listing(
+    windows: &mut [ListedWindow],
+    states: &[SurfaceState],
+    native: &crate::system::x11::X11Read<crate::system::x11::ClientList>,
+    focused: Option<usize>,
+) {
+    project(windows, states, native);
+    if let Some(index) = focused {
+        windows[index].info.state.is_focused = true;
     }
-    pass.focused
 }
 
 /// The windows of a pass that named its application, unless none were listed
@@ -72,22 +66,29 @@ pub(crate) fn require_complete_frames(read: RootRead) -> Result<(), AdapterError
 /// Lists top-level windows, marking the one the sources agree is focused.
 pub(crate) fn list_windows(
     bus: &SharedBus,
+    caps: &Arc<SessionCapabilities>,
     filter: &WindowFilter,
     deadline: Deadline,
 ) -> Result<Vec<WindowInfo>, AdapterError> {
-    let pending = x11::start(|| DisplayReader.read());
-    let desktops = x11::start(desktops::read);
-    let stack = x11::start(client_stack::read);
-    let select = |app: &RegistryApp| filter.app.as_deref().is_none_or(|query| app.matches(query));
+    let admits = |app: &RegistryApp| filter.app.as_deref().is_none_or(|query| app.matches(query));
     let registry = read_registry_query(
         bus,
         &AppQuery {
             pid: None,
-            select: &select,
+            select: &admits,
             enrich: true,
         },
         deadline,
     )?;
+    let named = filter
+        .app
+        .as_deref()
+        .map(|query| named_pids(&registry.apps, query));
+    let select = |app: &RegistryApp| {
+        named
+            .as_ref()
+            .is_none_or(|pids| pids.contains(&app.root.pid()))
+    };
     let stopped = match filter.app.as_deref() {
         Some(query) => {
             require_known_target(&registry, select, query, find_running)?;
@@ -95,83 +96,98 @@ pub(crate) fn list_windows(
         }
         None => None,
     };
-    let finish = |deadline| pending.finish(deadline).unwrap_or(X11State::Unavailable);
-    let (mut pass, state) = run_pass_with(bus, &registry, select, finish, deadline)?;
-    let windows = settle_scoped(pass.windows, stopped)?;
+    let (mut pass, states, native) = run_pass_with(bus, caps, &registry, select, deadline)?;
+    let windows = stopped.map_or(Ok(std::mem::take(&mut pass.windows)), Err)?;
     pass.windows = require_answered(windows, &pass.outcomes, filter.app.is_some())?;
-    finish_listing(
-        &mut pass,
-        &state,
-        desktops.finish(deadline).flatten().as_ref(),
-    );
-    let mut windows = pass.windows;
+    finish_listing(&mut pass.windows, &states, &native, pass.focused);
+    let mut ranked: Vec<(ListedWindow, SurfaceState)> =
+        pass.windows.into_iter().zip(states).collect();
     if filter.focused_only {
-        windows.retain(|window| window.info.state.is_focused);
+        ranked.retain(|(window, _)| window.info.state.is_focused);
     }
-    let stack = stack.finish(deadline).flatten();
-    Ok(front_to_back(windows, &state, stack.as_deref())
+    Ok(front_to_back(ranked)
         .into_iter()
         .map(|window| window.info)
         .collect())
 }
 
-/// The windows of one process, placed as `list_windows` places them. Only
-/// that process is read, so an unrelated stopped application costs nothing.
-pub(crate) fn windows_of_process(
-    bus: &SharedBus,
-    pid: u32,
-    deadline: Deadline,
-) -> Result<(Vec<WindowInfo>, RootRead), AdapterError> {
-    let pending = x11::start(|| DisplayReader.read());
-    let desktops = x11::start(desktops::read);
-    let registry = read_registry_for(bus, Some(pid), deadline)?;
-    let select = |app: &RegistryApp| app.root.pid() == pid;
-    let finish = |deadline| pending.finish(deadline).unwrap_or(X11State::Unavailable);
-    let (mut pass, state) = run_pass_with(bus, &registry, select, finish, deadline)?;
-    pass.windows = settle_scoped(
-        pass.windows,
-        stopped_target(&registry, select, proc_stat::is_stopped),
-    )?;
-    Ok(finish_process_listing(
-        pass,
-        &state,
-        desktops.finish(deadline).flatten().as_ref(),
-    ))
-}
-
-fn finish_process_listing(
-    mut pass: Pass,
-    state: &X11State,
-    desktops: Option<&Desktops>,
-) -> (Vec<WindowInfo>, RootRead) {
-    let read = if pass
-        .outcomes
+fn process_read(outcomes: &[AppOutcome]) -> RootRead {
+    if outcomes
         .iter()
         .any(|outcome| outcome.read == RootRead::TimedOut)
     {
         RootRead::TimedOut
     } else {
         RootRead::Read
-    };
-    finish_listing(&mut pass, state, desktops);
-    (
+    }
+}
+
+/// The windows of one process, placed as `list_windows` places them. Only
+/// that process is read, so an unrelated stopped application costs nothing.
+pub(crate) fn windows_of_process(
+    bus: &SharedBus,
+    caps: &Arc<SessionCapabilities>,
+    pid: u32,
+    deadline: Deadline,
+) -> Result<(Vec<WindowInfo>, RootRead), AdapterError> {
+    let registry = read_registry_for(bus, Some(pid), deadline)?;
+    let select = |app: &RegistryApp| app.root.pid() == pid;
+    let (mut pass, states, native) = run_pass_with(bus, caps, &registry, select, deadline)?;
+    pass.windows = stopped_target(&registry, select, proc_stat::is_stopped)
+        .map_or(Ok(std::mem::take(&mut pass.windows)), Err)?;
+    let read = process_read(&pass.outcomes);
+    finish_listing(&mut pass.windows, &states, &native, pass.focused);
+    Ok((
         pass.windows.into_iter().map(|window| window.info).collect(),
         read,
-    )
+    ))
 }
 
 /// The focused window, or none when the available sources do not agree.
 pub(crate) fn focused_window(
     bus: &SharedBus,
+    caps: &Arc<SessionCapabilities>,
     deadline: Deadline,
 ) -> Result<Option<WindowInfo>, AdapterError> {
     let filter = WindowFilter {
         focused_only: true,
         app: None,
     };
-    Ok(list_windows(bus, &filter, deadline)?.into_iter().next())
+    Ok(list_windows(bus, caps, &filter, deadline)?
+        .into_iter()
+        .next())
+}
+
+/// The windows from front to back: the focused window first, then the others
+/// from the top of the stacking order to the bottom. A window with no single
+/// client in the stack follows those that have one, in the order it was
+/// listed; without a stacking order the listing order follows the focused
+/// window.
+pub(crate) fn front_to_back(windows: Vec<(ListedWindow, SurfaceState)>) -> Vec<ListedWindow> {
+    let mut ranked: Vec<(ListedWindow, Option<usize>)> = windows
+        .into_iter()
+        .map(|(window, state)| {
+            let height = match state.stacking {
+                Stacking::Height(height) => Some(height),
+                Stacking::Unknown => None,
+            };
+            (window, height)
+        })
+        .collect();
+    ranked.sort_by_key(|(window, height)| {
+        (
+            !window.info.state.is_focused,
+            height.is_none(),
+            Reverse(height.unwrap_or_default()),
+        )
+    });
+    ranked.into_iter().map(|(window, _)| window).collect()
 }
 
 #[cfg(test)]
 #[path = "window_ops_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "window_ops_order_tests.rs"]
+mod order_tests;

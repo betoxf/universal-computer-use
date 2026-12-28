@@ -1,9 +1,9 @@
 use super::live_bench::{Bench, Scripts, Toolkit};
 use super::live_click_tests::{act, find, open, state};
-use crate::actions::disclosure::set_expanded;
-use crate::tree::live::live_launch::nonce;
+use crate::actions::toggle_state::set_expanded;
+use crate::tree::test_support::live_launch::nonce;
 use crate::tree::vocabulary::role_numbers::PUSH_BUTTON;
-use crate::tree::vocabulary::state_bits::{EXPANDABLE, EXPANDED};
+use crate::tree::vocabulary::states::{EXPANDABLE, EXPANDED};
 use agent_desktop_core::{Action, DeliveryDisposition};
 use std::path::PathBuf;
 use std::process::Command;
@@ -167,7 +167,7 @@ app.run([])
 "#;
 
 #[test]
-#[ignore = "drives GTK in scripts/private-session.sh --wm"]
+#[ignore = "drives GTK in tests/e2e-linux/session/private-session.sh --wm"]
 fn a_menu_button_popover_with_only_a_label_expands_and_collapses_in_both_directions() {
     let scripts = Scripts {
         gtk3: "",

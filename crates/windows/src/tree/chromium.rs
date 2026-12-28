@@ -1,4 +1,6 @@
-use agent_desktop_core::{AdapterError, LocatorStats, ObservationRequest, ObservationRoot};
+use agent_desktop_core::{
+    AdapterError, LocatorStats, ObservationRequest, ObservationRoot, ObservedTree,
+};
 
 use super::element::UIAElement;
 #[cfg(target_os = "windows")]
@@ -14,8 +16,8 @@ const CHROMIUM_WINDOW_CLASS: &str = "Chrome_WidgetWin_1";
 
 /// The pre-activation shell shape A16-11 censused: a full-depth walk of a
 /// not-yet-settled Chromium root lands in the tens of nodes, against a settled
-/// tree of 165. A shell under this line is the connection-triggered-build's
-/// before state, not a genuinely small window.
+/// tree of 165. A tree at or under this line with no populated document is the
+/// connection-triggered-build's before state.
 const SHELL_NODE_CEILING: usize = 32;
 
 /// Whether the root window is Chromium/Electron provenance.
@@ -40,15 +42,23 @@ pub(crate) fn is_chromium_root(_root: &UIAElement) -> bool {
     false
 }
 
-/// Whether a full-depth walk of a detected-Chromium root landed on the shell
-/// shape.
+/// Whether a full-depth walk of a detected-Chromium root landed on the
+/// pre-activation shell shape.
 ///
-/// A depth-clamped observation never claims this: the walk stopped above the
-/// web content by design (the #117 lesson), so its small tree says nothing
-/// about the renderer (a depth-clamped walk never demands activation). This is
-/// only consulted for a **full-depth** walk.
-pub(crate) fn is_shell_shaped(stats: &LocatorStats, request: &ObservationRequest) -> bool {
-    reached_full_depth(stats, request) && stats.traversal.nodes_visited <= SHELL_NODE_CEILING as u64
+/// A shell is a tiny tree with no populated `document`: a renderer that
+/// published its page exposes a `document` with children, so a small but
+/// complete page is not a shell. A depth-clamped observation never claims
+/// this: the walk stopped above the web content by design (the #117 lesson),
+/// so its small tree says nothing about the renderer. This is only consulted
+/// for a **full-depth** walk.
+pub(crate) fn is_shell_shaped(
+    tree: &ObservedTree,
+    stats: &LocatorStats,
+    request: &ObservationRequest,
+) -> bool {
+    reached_full_depth(stats, request)
+        && stats.traversal.nodes_visited <= SHELL_NODE_CEILING as u64
+        && !tree.has_populated_node("document")
 }
 
 /// Whether a walk genuinely ran out of tree rather than being depth-clamped.
@@ -128,6 +138,18 @@ mod tests {
         stats
     }
 
+    fn tree(document: bool, children: &[i32]) -> ObservedTree {
+        use crate::tree::properties::property_ids::TreeProperty;
+        use crate::tree::test_support::number;
+        use crate::tree::walk::walker_fake::{FakeTree, budget, walk};
+        let mut fake = FakeTree::default().with_children(1, &[2]);
+        fake = fake.with_children(2, children);
+        if document {
+            fake = fake.reading(2, &[number(TreeProperty::ControlType, 50030)]);
+        }
+        walk(&fake, budget(50)).tree
+    }
+
     fn window_root() -> ObservationRoot<'static> {
         let window: &'static WindowInfo = Box::leak(Box::new(WindowInfo {
             id: "w-1".into(),
@@ -145,26 +167,44 @@ mod tests {
     /// claims the shell shape, so it never demands activation.
     #[test]
     fn a_depth_clamped_walk_never_looks_shell_shaped() {
-        let request = request(3);
-        let stats = stats(12, 3);
-
-        assert!(!is_shell_shaped(&stats, &request));
+        assert!(!is_shell_shaped(
+            &tree(false, &[]),
+            &stats(12, 3),
+            &request(3)
+        ));
     }
 
     #[test]
-    fn a_full_depth_shell_is_shell_shaped() {
-        let request = request(50);
-        let stats = stats(12, 12);
-
-        assert!(is_shell_shaped(&stats, &request));
+    fn a_small_walk_without_a_document_is_a_shell() {
+        assert!(is_shell_shaped(
+            &tree(false, &[]),
+            &stats(12, 12),
+            &request(50)
+        ));
     }
 
     #[test]
-    fn a_full_depth_settled_tree_is_not_shell_shaped() {
-        let request = request(50);
-        let stats = stats(165, 20);
+    fn a_small_walk_with_a_childless_document_is_a_shell() {
+        assert!(is_shell_shaped(
+            &tree(true, &[]),
+            &stats(12, 12),
+            &request(50)
+        ));
+    }
 
-        assert!(!is_shell_shaped(&stats, &request));
+    #[test]
+    fn a_small_page_with_a_populated_document_is_published() {
+        let published = tree(true, &[3, 4]);
+        assert!(!is_shell_shaped(&published, &stats(22, 12), &request(50)));
+    }
+
+    #[test]
+    fn a_large_walk_with_an_empty_document_is_not_a_shell() {
+        assert!(!is_shell_shaped(
+            &tree(true, &[]),
+            &stats(120, 20),
+            &request(50)
+        ));
     }
 
     /// Depth is not this predicate's business: `reached_full_depth` and
@@ -210,7 +250,7 @@ mod tests {
                     value: None,
                     description: None,
                     native_id: None,
-                    unique_at_capture: false,
+                    proof: agent_desktop_core::IdentityProof::Unproven,
                 },
                 geometry: agent_desktop_core::RefGeometry {
                     bounds_space: None,
@@ -233,6 +273,7 @@ mod tests {
                     root_ref: None,
                     path_is_absolute: true,
                     path: agent_desktop_core::refs::RefPath::default(),
+                    chain: Default::default(),
                 },
             }));
         let handle: &'static agent_desktop_core::NativeHandle =

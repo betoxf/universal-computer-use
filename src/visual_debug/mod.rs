@@ -147,7 +147,7 @@ impl DebugCapture {
             }
             data["debug"] = metadata;
         } else {
-            eprintln!("agent-desktop debug: {metadata}");
+            crate::diagnostic::note(format_args!("agent-desktop debug: {metadata}"));
         }
     }
 }

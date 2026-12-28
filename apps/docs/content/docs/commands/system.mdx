@@ -51,7 +51,7 @@ agent-desktop permissions [--request] [--guide]
 
 ```json
 {
-  "version": "2.6",
+  "version": "2.7",
   "ok": true,
   "command": "permissions",
   "data": {
@@ -69,7 +69,7 @@ Each state is `granted`, `denied` (with a `suggestion`), `not_required`, or `unk
 Prints the version, CPU architecture, and OS. It takes no flags.
 
 ```json
-{ "version": "2.6", "ok": true, "command": "version", "data": { "os": "linux", "target": "x86_64", "version": "1.0.1" } }
+{ "version": "2.7", "ok": true, "command": "version", "data": { "os": "linux", "target": "x86_64", "version": "1.0.1" } }
 ```
 
 The envelope's `version` is the JSON contract version; `data.version` is the release.
@@ -115,7 +115,7 @@ agent-desktop session gc [--older-than SECONDS] [--ended]
 
 ## cursor-overlay
 
-Configures the presentation-only cursor overlay for a session. The overlay draws an agent cursor, a click ripple, and an element highlight, and never changes what an action does. On macOS and Windows, after `type` or `set-value` lands, it also draws a caret at the field's insertion point, and moves it after a `press` that moves the insertion point. It needs an active session, and it cannot run inside a [batch](/desktop/commands/batch).
+Configures the presentation-only cursor overlay for a session. The overlay draws an agent cursor, a click ripple, and an element highlight, and never changes what an action does. On macOS, Windows, and Linux under X11, after `type` or `set-value` lands, it also draws a caret at the field's insertion point, and moves it after a `press` that moves the insertion point. It needs an active session, and it cannot run inside a [batch](/desktop/commands/batch).
 
 ```bash
 agent-desktop --session "$AGENT_DESKTOP_SESSION" cursor-overlay enable [STYLE FLAGS]
@@ -131,20 +131,21 @@ agent-desktop --session "$AGENT_DESKTOP_SESSION" cursor-overlay disable
     <tr><td><code>--label TEXT</code>, <code>--max-words N</code></td><td>none, <code>6</code></td><td>Intent text beside the cursor, limited to 1 to 12 words, drawn as a black pill sized to the text.</td></tr>
     <tr><td><code>--accent HEX</code></td><td><code>#4299FF</code></td><td>Cursor body, ripple, element outline and caret color.</td></tr>
     <tr><td><code>--fill HEX</code>, <code>--rim HEX</code></td><td>the accent, <code>#111318</code></td><td>Cursor body and outline colors. <code>--fill</code> sets a body color other than the accent.</td></tr>
-    <tr><td><code>--size N</code></td><td><code>1.0</code></td><td>Size multiplier, 0.5 to 4.0.</td></tr>
+    <tr><td><code>--size N</code></td><td><code>1.0</code></td><td>Size multiplier for the cursor, 0.5 to 4.0. The label keeps its own size.</td></tr>
     <tr><td><code>--no-ripple</code>, <code>--no-highlight</code></td><td>off</td><td>Turn off the click ripple or the element outline.</td></tr>
-    <tr><td><code>--image PATH</code>, <code>--hotspot X,Y</code></td><td>built-in arrow</td><td>Draw the cursor from a PNG (at most 2 MiB and 1024 pixels per side) with its click point.</td></tr>
+    <tr><td><code>--image PATH</code>, <code>--hotspot X,Y</code></td><td>built-in arrow</td><td>Draw the cursor from a PNG (at most 2 MiB and 1024 pixels per side) with its click point. A PNG that records its pixel density is sized in points, so a 2x export is drawn at half its pixel size, and the hotspot is in those points.</td></tr>
     <tr><td><code>--pointer-image PATH</code>, <code>--pointer-hotspot X,Y</code></td><td>none</td><td>PNG shown over pressable controls, with its click point.</td></tr>
     <tr><td><code>--travel-ms MIN,MAX</code></td><td><code>90,320</code></td><td>Travel time range for short to long moves.</td></tr>
     <tr><td><code>--bow N</code>, <code>--overshoot N</code>, <code>--tremor PX</code></td><td><code>1</code>, <code>0.035</code>, <code>1.1</code></td><td>Path curvature (0 to 3), overshoot fraction (0 to 0.15), and tremor in points (0 to 4).</td></tr>
     <tr><td><code>--dwell-ms N</code></td><td><code>0</code></td><td>Pause on the target before the action, 0 to 300. Maximum travel plus dwell must not exceed 700 ms.</td></tr>
     <tr><td><code>--motion-seed N</code></td><td>none</td><td>Vary each move deterministically.</td></tr>
+    <tr><td><code>--rest-ms N</code></td><td><code>6000</code></td><td>Time the cursor stays after its last action before it fades. <code>0</code> keeps it until the session ends or the overlay is disabled. On macOS and Windows. Linux draws no fade, so it has no effect there.</td></tr>
   </tbody>
 </table>
 
 ```json
 {
-  "version": "2.6",
+  "version": "2.7",
   "ok": true,
   "command": "cursor-overlay",
   "data": {
@@ -161,7 +162,7 @@ agent-desktop --session "$AGENT_DESKTOP_SESSION" cursor-overlay disable
 }
 ```
 
-`rendered: false` means the setting was saved but nothing was drawn, as on Linux Wayland. With `--agent-id`, `enable` saves the style as that agent's profile. `disable` stops every cursor in the session; if teardown cannot be confirmed, the setting is still saved and the error's disposition is `delivery_uncertain`. How headed actions and the overlay interact is in [Headed mode](/desktop/guides/headed-mode#see-where-actions-land).
+`rendered: true` means a renderer started from this binary, the endpoint that answered belongs to that renderer, and it acknowledged a control after it committed its first frame. It does not read a pixel back from the screen. `rendered: false` means the setting was saved but nothing was drawn, as on Linux Wayland, or when the running binary is not `agent-desktop` or the npm platform name `agent-desktop-<darwin|win32>-<x64|arm64>`. With `--agent-id`, `enable` saves the style as that agent's profile. `disable` stops every cursor in the session; if teardown cannot be confirmed, the setting is still saved and the error's disposition is `delivery_uncertain`. How headed actions and the overlay interact is in [Headed mode](/desktop/guides/headed-mode#see-where-actions-land).
 
 ## trace
 
@@ -188,7 +189,7 @@ agent-desktop --session "$AGENT_DESKTOP_SESSION" trace export [--out PATH] [--li
 
 ```json
 {
-  "version": "2.6",
+  "version": "2.7",
   "ok": true,
   "command": "trace",
   "data": {

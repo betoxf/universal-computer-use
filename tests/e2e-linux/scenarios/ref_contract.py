@@ -30,11 +30,27 @@ def expected_outcomes(node):
     return [(action, expected) for action in actions] or [("click", "refuse")]
 
 
+DOCUMENTED_REFUSALS = {("POLICY_DENIED", "opens_popup"), ("POLICY_DENIED", "shows_menu"), ("POLICY_DENIED", "pointer_required"),
+                       ("ACTION_NOT_SUPPORTED", "selection_index_unproven")}
+
+
+class SetupRefused(NotImplementedError):
+    pass
+
+
+def documented_refusal(error):
+    # Headless refusals that docs/json-output.md or the Linux skill name: the action is not sent.
+    return (bool(error) and error.get("disposition", {}).get("delivery") == "not_delivered"
+            and (error.get("code"), error.get("details", {}).get("kind")) in DOCUMENTED_REFUSALS)
+
+
 def unsupported(error):
     if not error or error.get("disposition", {}).get("delivery") != "not_delivered":
         return False
     details = error.get("details", {})
-    return ((error.get("code") == "ACTION_NOT_SUPPORTED" and
+    return (documented_refusal(error) or
+            (error.get("code") == "AMBIGUOUS_TARGET" and details.get("kind") == "identity_not_unique") or
+            (error.get("code") == "ACTION_NOT_SUPPORTED" and
              (details.get("kind") in ("selection_index_unproven", "native_popup_requires_input") or
               details.get("semantic_verb") == "absent")) or
             (error.get("code") == "POLICY_DENIED" and
@@ -43,9 +59,12 @@ def unsupported(error):
                   for check in details.get("checks", ())))))
 
 
-def row_verdict(expected, *, succeeded, refused, log_effect, raw_effect, log_unchanged, raw_unchanged):
+def row_verdict(expected, *, succeeded, refused, log_effect, raw_effect, log_unchanged, raw_unchanged,
+                documented=False):
     landed = succeeded and log_effect and raw_effect
     clean_refusal = refused and log_unchanged and raw_unchanged
+    if expected == "land" and documented and clean_refusal:
+        return "refused"
     return "pass" if ((expected == "land" and landed)
                       or (expected == "refuse" and clean_refusal)
                       or (expected == "land-or-refuse" and (landed or clean_refusal))) else "fail"
@@ -102,10 +121,29 @@ def act(ctx, node, action, value=None):
     return ctx.product(argv, headed=False)
 
 
+def zoo_toolkit(ctx):
+    return ctx.leg.id.split("zoo_", 1)[1].removesuffix("_windows")
+
+
+TOKEN_TOOLKITS = {"gtk3": "GTK3", "gtk4": "GTK4"}
+
+
+def token_problem(toolkit, rows):
+    acted = [row for row in rows if row["action"]]
+    if toolkit in TOKEN_TOOLKITS:
+        if any(row["token"] for row in acted):
+            return None
+        return f"no acted {TOKEN_TOOLKITS[toolkit]} zoo ref carried an element token; token resolution was not exercised"
+    carrier = next((row for row in acted if row["token"]), None)
+    if carrier is None:
+        return None
+    return f"{toolkit} refs resolve from the capture proof, but the ref for {carrier['name']!r} ({carrier['role']}) carried an element token"
+
+
 @contextlib.contextmanager
 def zoo(ctx):
     # Supply the log argument explicitly instead of depending on a launch default.
-    toolkit = ctx.leg.id.split("zoo_", 1)[1].removesuffix("_windows")
+    toolkit = zoo_toolkit(ctx)
     label = {"gtk3": "GTK3", "gtk4": "GTK4", "qt": "Qt"}[toolkit]
     path = ctx.tier.runtime_dir / f"ref-contract-{toolkit}-{uuid4().hex}.log"
     with managed(ctx, "Zoo " + label, (str(path),)) as app:
@@ -204,7 +242,8 @@ def prepare(ctx, app, tree, node, action):
     if action in opposite:
         response = act(ctx, node, opposite[action])
         if unsupported(response.error):
-            raise NotImplementedError(f"{action} not exercised: setup {opposite[action]} refused: {response.error}")
+            refusal = SetupRefused if documented_refusal(response.error) else NotImplementedError
+            raise refusal(f"{action} not exercised: setup {opposite[action]} refused: {response.error}")
         if name == "zoo-menubutton":
             require(poll(lambda: any(n.name == "zoo-menu-item" and "SHOWING" in n.states
                                      for n in tree.walk()) == (action == "collapse"), 3))
@@ -233,7 +272,7 @@ def prepare(ctx, app, tree, node, action):
 
 
 def print_rows(ctx, rows):
-    columns = ("name", "role", "states", "action", "expected", "observed", "verdict")
+    columns = ("name", "role", "states", "action", "expected", "observed", "verdict", "token")
     table = " | ".join(columns) + "\n" + "\n".join(
         " | ".join(str(row.get(key, "")) for key in columns) for row in rows)
     print(table, flush=True)
@@ -280,7 +319,8 @@ def refs(ctx):
             for original in initial:
                 key = original.get("name"), original.get("role")
                 row = dict(name=key[0], role=key[1], states=original.get("states", []),
-                           action=[], expected=[], observed=[], verdict="pass")
+                           action=[], expected=[], observed=[], verdict="pass",
+                           token=bool(original.get("_token")))
                 rows.append(row)
                 if closes_fixture(original) and expected_outcomes(original) == [("click", "land")]:
                     row["verdict"] = "fail"
@@ -336,12 +376,21 @@ def refs(ctx):
                             refused = refused and unsupported(response.error)
                         verdict = row_verdict(expected, succeeded=response.ok, refused=refused, log_effect=log_effect,
                                               raw_effect=raw_effect, log_unchanged=log_after == log_before,
-                                              raw_unchanged=after == before)
+                                              raw_unchanged=after == before,
+                                              documented=documented_refusal(response.error))
                         row["observed"].append(dict(action=action, refused=refused,
                                                     log=log_effect, raw=raw_effect))
                         if verdict == "fail":
                             row["verdict"] = "fail"
+                        elif verdict == "refused" and row["verdict"] == "pass":
+                            row["verdict"] = "refused"
                         ctx.after("atspi." + channel, after)
+                        ctx.after("applog." + channel, since_reset(path))
+                    except SetupRefused as error:
+                        if row["verdict"] == "pass":
+                            row["verdict"] = "refused"
+                        row["observed"].append(dict(action=action, setup_refused=str(error)))
+                        ctx.after("atspi." + channel, raw_state(tree))
                         ctx.after("applog." + channel, since_reset(path))
                     except NotImplementedError as error:
                         if row["verdict"] != "fail":
@@ -365,5 +414,7 @@ def refs(ctx):
     finally:
         print_rows(ctx, rows)
     require(not any(row["verdict"] == "fail" for row in rows), "ref-contract table has failures")
+    problem = token_problem(zoo_toolkit(ctx), rows)
+    require(problem is None, problem or "")
     if any(row["verdict"] == "not-exercised" for row in rows):
         raise NotImplementedError("ref-contract table has actions not exercised because setup refused")

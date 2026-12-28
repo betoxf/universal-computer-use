@@ -35,11 +35,24 @@ pub(crate) struct SidBuffer {
 }
 
 impl SidBuffer {
-    pub(crate) fn copied_from_valid(sid: PSID) -> std::io::Result<Self> {
-        Self::copied_from_valid_with_limit(sid, SECURITY_MAX_SID_SIZE as usize)
+    /// Copies a SID that is at most [`SECURITY_MAX_SID_SIZE`] bytes long.
+    ///
+    /// # Safety
+    ///
+    /// `sid` must address a readable, complete SID: the validation reads at
+    /// least the SID header and then exactly the bytes `GetLengthSid` reports.
+    pub(crate) unsafe fn copied_from_valid(sid: PSID) -> std::io::Result<Self> {
+        unsafe { Self::copied_from_valid_with_limit(sid, SECURITY_MAX_SID_SIZE as usize) }
     }
 
-    pub(crate) fn copied_from_valid_with_limit(
+    /// Copies a SID, refusing one longer than `maximum_length`.
+    ///
+    /// # Safety
+    ///
+    /// `sid` must address a readable, complete SID. Nothing here can prove
+    /// that; it can only refuse a pointer that is not a SID of a length this
+    /// crate is willing to read.
+    pub(crate) unsafe fn copied_from_valid_with_limit(
         sid: PSID,
         maximum_length: usize,
     ) -> std::io::Result<Self> {
@@ -81,11 +94,22 @@ impl SidBuffer {
         if created == 0 {
             return Err(std::io::Error::last_os_error());
         }
-        Self::copied_from_valid(storage.as_mut_ptr().cast())
+        unsafe { Self::copied_from_valid(storage.as_mut_ptr().cast()) }
     }
 
     pub(crate) fn as_psid(&self) -> PSID {
         self.storage.as_ptr().cast::<core::ffi::c_void>().cast_mut()
+    }
+
+    /// The SID's bytes, exactly [`len`](Self::len) of them, so a caller that
+    /// builds an ACL from a validated slice never handles a raw pointer.
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        let length = self.len();
+        unsafe { std::slice::from_raw_parts(self.storage.as_ptr().cast::<u8>(), length) }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        unsafe { windows_sys::Win32::Security::GetLengthSid(self.as_psid()) as usize }
     }
 
     pub(crate) fn matches(&self, other: &SidBuffer) -> bool {
@@ -138,7 +162,7 @@ pub(crate) fn token_user_sid(token: TokenSource) -> std::io::Result<SidBuffer> {
         TokenSource::Handle(handle) => read_token_information(handle, TokenUser)?,
     };
     let user: TOKEN_USER = unsafe { std::ptr::read(buffer.as_ptr().cast()) };
-    SidBuffer::copied_from_valid(user.User.Sid)
+    unsafe { SidBuffer::copied_from_valid(user.User.Sid) }
 }
 
 /// The owner a token names. See [`token_user_sid`] - same probe, `TokenOwner`
@@ -149,7 +173,7 @@ pub(crate) fn token_owner_sid(token: TokenSource) -> std::io::Result<SidBuffer> 
         TokenSource::Handle(handle) => read_token_information(handle, TokenOwner)?,
     };
     let owner: TOKEN_OWNER = unsafe { std::ptr::read(buffer.as_ptr().cast()) };
-    SidBuffer::copied_from_valid(owner.Owner)
+    unsafe { SidBuffer::copied_from_valid(owner.Owner) }
 }
 
 /// The owner `GetSecurityInfo` reports for an already-open file or directory
@@ -173,7 +197,7 @@ pub(crate) fn read_owner_sid(file: &File) -> std::io::Result<SidBuffer> {
     if status != 0 {
         return Err(std::io::Error::from_raw_os_error(status as i32));
     }
-    let copied = SidBuffer::copied_from_valid(owner);
+    let copied = unsafe { SidBuffer::copied_from_valid(owner) };
     if !descriptor.is_null() {
         unsafe { LocalFree(descriptor) };
     }

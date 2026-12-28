@@ -9,7 +9,7 @@ fn verified(result: &ActionResult) -> Vec<Option<bool>> {
 }
 
 #[test]
-#[ignore = "needs lane A's write engine; run through scripts/private-session.sh --wm"]
+#[ignore = "needs lane A's write engine; run through tests/e2e-linux/session/private-session.sh --wm"]
 fn set_value_and_clear_land_on_a_text_field_in_every_toolkit() {
     each_toolkit(|toolkit, bench| {
         let field = bench.named("field");
@@ -26,7 +26,7 @@ fn set_value_and_clear_land_on_a_text_field_in_every_toolkit() {
 }
 
 #[test]
-#[ignore = "needs lane A's write engine and lane B's caret read; run through scripts/private-session.sh --wm"]
+#[ignore = "needs lane A's write engine and lane B's caret read; run through tests/e2e-linux/session/private-session.sh --wm"]
 fn type_inserts_non_ascii_text_into_an_empty_field_exactly() {
     each_toolkit(|toolkit, bench| {
         let field = bench.named("field");
@@ -49,7 +49,7 @@ fn type_inserts_non_ascii_text_into_an_empty_field_exactly() {
 }
 
 #[test]
-#[ignore = "needs lane A's write engine and lane B's caret read; run through scripts/private-session.sh --wm"]
+#[ignore = "needs lane A's write engine and lane B's caret read; run through tests/e2e-linux/session/private-session.sh --wm"]
 fn type_after_a_wide_character_lands_at_the_caret_exactly() {
     each_toolkit(|toolkit, bench| {
         let field = bench.named("field");
@@ -74,7 +74,7 @@ fn type_after_a_wide_character_lands_at_the_caret_exactly() {
 }
 
 #[test]
-#[ignore = "needs lane A's write engine; run through scripts/private-session.sh --wm"]
+#[ignore = "needs lane A's write engine; run through tests/e2e-linux/session/private-session.sh --wm"]
 fn a_password_field_write_lands_and_the_result_never_carries_the_text() {
     const SECRET: &str = "zx-secret-7731";
     each_toolkit(|toolkit, bench| {

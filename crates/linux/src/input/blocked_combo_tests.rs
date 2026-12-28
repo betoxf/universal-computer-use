@@ -34,3 +34,23 @@ fn blocked_shortcuts_and_nonblocked_controls() {
         assert!(!blocked(key, &modifiers), "{key} {modifiers:?}");
     }
 }
+
+#[test]
+fn side_specific_modifiers_block_as_their_generic_modifier() {
+    for (key, modifiers) in [
+        ("f4", vec![Modifier::LeftAlt]),
+        ("l", vec![Modifier::RightMeta]),
+        ("delete", vec![Modifier::LeftCtrl, Modifier::RightAlt]),
+        ("lcmd", vec![]),
+        ("rcmd", vec![]),
+    ] {
+        assert!(blocked(key, &modifiers), "{key} {modifiers:?}");
+    }
+    for (key, modifiers) in [
+        ("lctrl", vec![]),
+        ("rshift", vec![]),
+        ("c", vec![Modifier::LeftCtrl]),
+    ] {
+        assert!(!blocked(key, &modifiers), "{key} {modifiers:?}");
+    }
+}

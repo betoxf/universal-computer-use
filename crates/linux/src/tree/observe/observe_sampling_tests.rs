@@ -1,5 +1,6 @@
 use super::settle_tests::{request, walk_of, window};
 use super::*;
+use crate::tree::ReadPurpose;
 use std::cell::Cell;
 
 #[test]
@@ -15,8 +16,10 @@ fn settling_places_only_the_returned_full_payload() {
         ObservationRoot::Window(&window),
         &request(5000),
         SettleHost {
+            guid: "",
             walker: &mut walker,
             is_web_process: &|_| Ok(true),
+            reports_view_ids: &|_| false,
             stopped: &|_| false,
             pause: &mut |_| {},
             place: &mut |_| {
@@ -31,9 +34,9 @@ fn settling_places_only_the_returned_full_payload() {
     assert!(
         purposes.borrow().as_slice()
             == [
-                super::ReadPurpose::Snapshot,
-                super::ReadPurpose::Sampling,
-                super::ReadPurpose::Snapshot
+                ReadPurpose::Snapshot,
+                ReadPurpose::Sampling,
+                ReadPurpose::Snapshot
             ]
     );
 }
@@ -47,8 +50,8 @@ fn busy_document_samples_cannot_certify_a_completed_tree() {
         let mut walk = walk_of(2, true)?;
         if calls.get() <= 3 {
             walk.root.payload.node.traits.states =
-                crate::tree::Field::Present(crate::tree::live::test_support::words(&[
-                    crate::tree::vocabulary::state_bits::BUSY,
+                crate::tree::Field::Present(crate::tree::test_support::helpers::words(&[
+                    crate::tree::vocabulary::states::BUSY,
                 ]));
         }
         Ok(walk)
@@ -57,8 +60,10 @@ fn busy_document_samples_cannot_certify_a_completed_tree() {
         ObservationRoot::Window(&window),
         &request(5000),
         SettleHost {
+            guid: "",
             walker: &mut walker,
             is_web_process: &|_| Ok(true),
+            reports_view_ids: &|_| false,
             stopped: &|_| false,
             pause: &mut |_| {},
             place: &mut |_| Ok(()),
@@ -91,8 +96,10 @@ fn an_interrupted_narrow_sample_returns_the_full_payload_as_incomplete() {
         ObservationRoot::Window(&window),
         &request(5000),
         SettleHost {
+            guid: "",
             walker: &mut walker,
             is_web_process: &|_| Ok(true),
+            reports_view_ids: &|_| false,
             stopped: &|_| false,
             pause: &mut |_| {},
             place: &mut |_| Ok(()),
@@ -118,8 +125,10 @@ fn an_identity_only_read_skips_extents_actions_and_placement() {
         ObservationRoot::Window(&window),
         &identity_only,
         SettleHost {
+            guid: "",
             walker: &mut walker,
             is_web_process: &|_| Ok(true),
+            reports_view_ids: &|_| false,
             stopped: &|_| false,
             pause: &mut |_| {},
             place: &mut |_| panic!("an identity-only read must not place"),

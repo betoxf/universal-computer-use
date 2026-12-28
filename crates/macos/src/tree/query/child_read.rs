@@ -1,7 +1,13 @@
 use crate::tree::AXElement;
+use agent_desktop_core::Deadline;
 
 use super::{
-    child_page::read_paged_prefix, child_read_status::ChildReadStatus,
+    child_page::{
+        PrefixReadError, is_absent_for_read, is_absent_leaf_prefix, is_leaf_children_read,
+        read_paged_prefix,
+    },
+    child_read_status::ChildReadStatus,
+    child_source::ChildIndices,
     child_source_availability::ChildSourceAvailability,
 };
 
@@ -9,6 +15,7 @@ pub(crate) struct ChildRead {
     pub(crate) elements: Vec<AXElement>,
     pub(crate) total_count: usize,
     pub(crate) complete: bool,
+    pub(crate) source_indices: ChildIndices,
     pub(crate) source_availability: ChildSourceAvailability,
     pub(crate) prefix_certain: bool,
     pub(crate) status: ChildReadStatus,
@@ -20,6 +27,7 @@ impl ChildRead {
             elements: Vec::new(),
             total_count: 0,
             complete,
+            source_indices: ChildIndices::Contiguous(0),
             source_availability: if complete {
                 ChildSourceAvailability::Available
             } else {
@@ -32,23 +40,16 @@ impl ChildRead {
 
     fn failed(status: ChildReadStatus) -> Self {
         Self {
-            elements: Vec::new(),
-            total_count: 0,
-            complete: false,
-            source_availability: ChildSourceAvailability::Unknown,
-            prefix_certain: false,
             status,
+            ..Self::empty(false)
         }
     }
 
-    fn unavailable(status: ChildReadStatus) -> Self {
+    pub(crate) fn unavailable(status: ChildReadStatus) -> Self {
         Self {
-            elements: Vec::new(),
-            total_count: 0,
-            complete: true,
             source_availability: ChildSourceAvailability::Unavailable,
-            prefix_certain: true,
             status,
+            ..Self::empty(true)
         }
     }
 
@@ -70,6 +71,7 @@ impl ChildRead {
             elements,
             total_count: final_count,
             complete,
+            source_indices: ChildIndices::Contiguous(0),
             source_availability: ChildSourceAvailability::Available,
             prefix_certain: complete,
             status,
@@ -83,12 +85,13 @@ impl ChildRead {
 
 #[cfg(target_os = "macos")]
 mod imp {
-    use super::super::{child_read_budget::ChildReadBudget, child_read_telemetry as telemetry};
+    use super::super::{
+        child_page::copy_page, child_read_budget::ChildReadBudget,
+        child_read_telemetry as telemetry,
+    };
     use super::*;
-    use crate::{tree::properties::ax_value, tree::properties::cf_type::created_cf_array};
-    use accessibility_sys::{kAXErrorAttributeUnsupported, kAXErrorNoValue, kAXErrorSuccess};
+    use crate::tree::properties::ax_absence;
     use core_foundation::{base::TCFType, string::CFString};
-    use core_foundation_sys::base::{CFIndex, CFTypeRef};
 
     const CHILD_PAGE_SIZE: usize = 128;
 
@@ -96,12 +99,12 @@ mod imp {
         element: &AXElement,
         role: Option<&str>,
         budget: ChildReadBudget,
-        deadline: std::time::Instant,
+        deadline: Deadline,
     ) -> ChildRead {
         super::super::child_source::read_resilient(
             crate::tree::properties::element::child_attributes(role),
             deadline,
-            |attribute| read_attribute_children(element, attribute, budget, deadline),
+            |attribute| read_attribute_children_for(element, attribute, role, budget, deadline),
         )
     }
 
@@ -109,12 +112,12 @@ mod imp {
         element: &AXElement,
         role: Option<&str>,
         index: usize,
-        deadline: std::time::Instant,
+        deadline: Deadline,
     ) -> ChildRead {
         super::super::child_source::read_resilient(
             crate::tree::properties::element::child_attributes(role),
             deadline,
-            |attribute| read_attribute_child_at(element, attribute, index, deadline),
+            |attribute| read_attribute_child_at_for(element, attribute, role, index, deadline),
         )
     }
 
@@ -122,7 +125,17 @@ mod imp {
         element: &AXElement,
         attribute: &str,
         budget: impl Into<ChildReadBudget>,
-        deadline: std::time::Instant,
+        deadline: Deadline,
+    ) -> ChildRead {
+        read_attribute_children_for(element, attribute, None, budget, deadline)
+    }
+
+    fn read_attribute_children_for(
+        element: &AXElement,
+        attribute: &str,
+        role: Option<&str>,
+        budget: impl Into<ChildReadBudget>,
+        deadline: Deadline,
     ) -> ChildRead {
         let budget = budget.into();
         let (max_elements, boundary) = (budget.max_elements, budget.boundary);
@@ -134,32 +147,45 @@ mod imp {
         status.attempts += 1;
         let count = match child_count(element, attribute, count_deadline) {
             Ok(count) => count,
-            Err(error) if is_absent_error(error) => {
+            Err(error) if is_absent_for_read(attribute, role, error) => {
                 return ChildRead::unavailable(status);
             }
             Err(error) => {
                 telemetry::record(&mut status, attribute, "initial_count", error, None);
-                return read_without_count(element, attribute, max_elements, deadline, status);
+                return read_without_count(
+                    element,
+                    (attribute, role),
+                    max_elements,
+                    deadline,
+                    status,
+                );
             }
         };
         let requested = count.min(max_elements);
         let mut complete = true;
         let mut elements = match read_prefix(element, attribute, requested, deadline, &mut status) {
             Ok(elements) => elements,
+            Err(error) if is_absent_leaf_prefix(attribute, role, count, error) => {
+                return ChildRead::unavailable(status);
+            }
             Err(error) => {
-                telemetry::record(&mut status, attribute, "prefix", error, Some(count));
+                telemetry::record(&mut status, attribute, "prefix", error.error, Some(count));
                 complete = false;
                 Vec::new()
             }
         };
         complete &= elements.len() == requested;
-        let final_count = match stable_count(element, attribute, deadline, &mut status) {
-            Ok(final_count) => final_count,
-            Err(error) => {
-                telemetry::record(&mut status, attribute, "stable_count", error, Some(count));
-                complete = false;
-                count
+        let final_count = if super::super::child_read_plan::needs_recount(requested) {
+            match stable_count(element, attribute, deadline, &mut status) {
+                Ok(final_count) => final_count,
+                Err(error) => {
+                    telemetry::record(&mut status, attribute, "stable_count", error, Some(count));
+                    complete = false;
+                    count
+                }
             }
+        } else {
+            count
         };
         if count != final_count {
             status.count_changed = true;
@@ -170,17 +196,19 @@ mod imp {
             elements,
             total_count: final_count,
             complete,
+            source_indices: ChildIndices::Contiguous(0),
             source_availability: ChildSourceAvailability::Available,
             prefix_certain: complete,
             status,
         }
     }
 
-    fn read_attribute_child_at(
+    fn read_attribute_child_at_for(
         element: &AXElement,
         attribute: &str,
+        role: Option<&str>,
         index: usize,
-        deadline: std::time::Instant,
+        deadline: Deadline,
     ) -> ChildRead {
         let mut status = ChildReadStatus::default();
         if check_deadline(deadline, &mut status).is_err() {
@@ -189,7 +217,9 @@ mod imp {
         status.attempts += 1;
         let initial_count = match child_count(element, attribute, deadline) {
             Ok(count) => count,
-            Err(error) if is_absent_error(error) => return ChildRead::unavailable(status),
+            Err(error) if is_absent_for_read(attribute, role, error) => {
+                return ChildRead::unavailable(status);
+            }
             Err(error) => {
                 telemetry::record(&mut status, attribute, "initial_count", error, None);
                 return ChildRead::failed(status);
@@ -199,6 +229,14 @@ mod imp {
             status.attempts += 1;
             match copy_page(element, attribute, index, 1, deadline) {
                 Ok(elements) => elements,
+                Err(error)
+                    if initial_count == 1
+                        && index == 0
+                        && is_leaf_children_read(attribute, role)
+                        && ax_absence::is_absent_attribute_error(error) =>
+                {
+                    return ChildRead::unavailable(status);
+                }
                 Err(error) => {
                     telemetry::record(
                         &mut status,
@@ -235,18 +273,22 @@ mod imp {
     /// it returned; only a full page leaves the tail unknown.
     pub(super) fn read_without_count(
         element: &AXElement,
-        attribute: &str,
+        target: (&str, Option<&str>),
         max_elements: usize,
-        deadline: std::time::Instant,
+        deadline: Deadline,
         mut status: ChildReadStatus,
     ) -> ChildRead {
+        let (attribute, role) = target;
         if max_elements == 0 {
             return ChildRead::failed(status);
         }
         let elements = match read_prefix(element, attribute, max_elements, deadline, &mut status) {
             Ok(elements) => elements,
             Err(error) => {
-                telemetry::record(&mut status, attribute, "prefix", error, None);
+                if !error.had_progress && is_absent_for_read(attribute, role, error.error) {
+                    return ChildRead::unavailable(status);
+                }
+                telemetry::record(&mut status, attribute, "prefix", error.error, None);
                 return ChildRead::failed(status);
             }
         };
@@ -255,17 +297,14 @@ mod imp {
             total_count: elements.len() + usize::from(saturated),
             elements,
             complete: !saturated,
+            source_indices: ChildIndices::Contiguous(0),
             source_availability: ChildSourceAvailability::Available,
             prefix_certain: !saturated,
             status,
         }
     }
 
-    fn child_count(
-        element: &AXElement,
-        attribute: &str,
-        deadline: std::time::Instant,
-    ) -> Result<usize, i32> {
+    fn child_count(element: &AXElement, attribute: &str, deadline: Deadline) -> Result<usize, i32> {
         let attribute = CFString::new(attribute);
         crate::tree::properties::ax_ipc::attribute_value_count(
             element,
@@ -278,9 +317,9 @@ mod imp {
         element: &AXElement,
         attribute: &str,
         requested: usize,
-        deadline: std::time::Instant,
+        deadline: Deadline,
         status: &mut ChildReadStatus,
-    ) -> Result<Vec<AXElement>, i32> {
+    ) -> Result<Vec<AXElement>, PrefixReadError> {
         let result = read_paged_prefix(requested, CHILD_PAGE_SIZE, |index, page_len| {
             check_deadline(deadline, status)
                 .map_err(|_| accessibility_sys::kAXErrorCannotComplete)?;
@@ -294,7 +333,7 @@ mod imp {
     fn stable_count(
         element: &AXElement,
         attribute: &str,
-        deadline: std::time::Instant,
+        deadline: Deadline,
         status: &mut ChildReadStatus,
     ) -> Result<usize, i32> {
         check_deadline(deadline, status).map_err(|_| accessibility_sys::kAXErrorCannotComplete)?;
@@ -302,59 +341,12 @@ mod imp {
         child_count(element, attribute, deadline)
     }
 
-    fn copy_page(
-        element: &AXElement,
-        attribute: &str,
-        index: usize,
-        max_values: usize,
-        deadline: std::time::Instant,
-    ) -> Result<Vec<AXElement>, i32> {
-        let attribute = CFString::new(attribute);
-        let index = CFIndex::try_from(index).map_err(|_| i32::MIN)?;
-        let max_values = CFIndex::try_from(max_values).map_err(|_| i32::MIN)?;
-        let (error, result) = crate::tree::properties::ax_ipc::copy_attribute_values(
-            element,
-            attribute.as_concrete_TypeRef(),
-            index,
-            max_values,
-            deadline,
-        );
-        if error != kAXErrorSuccess {
-            if !result.is_null() {
-                drop(created_cf_array(result as CFTypeRef));
-            }
-            return Err(error);
-        }
-        if result.is_null() {
-            return Ok(Vec::new());
-        }
-        let Some(array) = created_cf_array(result as CFTypeRef) else {
-            return Err(i32::MIN);
-        };
-        let expected = array.len() as usize;
-        let elements = array
-            .into_iter()
-            .filter_map(|value| ax_value::retained_ax_element(&value))
-            .collect::<Vec<_>>();
-        if elements.len() != expected {
-            return Err(i32::MIN);
-        }
-        Ok(elements)
-    }
-
-    fn check_deadline(
-        deadline: std::time::Instant,
-        status: &mut ChildReadStatus,
-    ) -> Result<(), ()> {
+    fn check_deadline(deadline: Deadline, status: &mut ChildReadStatus) -> Result<(), ()> {
         crate::tree::locator_deadline::remaining(deadline)
             .map(|_| ())
             .map_err(|_| {
                 status.health.deadline_exhausted = 1;
             })
-    }
-
-    pub(super) fn is_absent_error(error: i32) -> bool {
-        error == kAXErrorAttributeUnsupported || error == kAXErrorNoValue
     }
 }
 
@@ -367,7 +359,7 @@ mod imp {
         _element: &AXElement,
         _role: Option<&str>,
         _budget: ChildReadBudget,
-        _deadline: std::time::Instant,
+        _deadline: Deadline,
     ) -> ChildRead {
         ChildRead::empty(true)
     }
@@ -376,7 +368,7 @@ mod imp {
         _element: &AXElement,
         _attribute: &str,
         _budget: impl Into<ChildReadBudget>,
-        _deadline: std::time::Instant,
+        _deadline: Deadline,
     ) -> ChildRead {
         ChildRead::empty(true)
     }
@@ -385,7 +377,7 @@ mod imp {
         _element: &AXElement,
         _role: Option<&str>,
         _index: usize,
-        _deadline: std::time::Instant,
+        _deadline: Deadline,
     ) -> ChildRead {
         ChildRead::empty(true)
     }

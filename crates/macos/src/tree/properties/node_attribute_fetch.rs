@@ -12,7 +12,8 @@ mod imp {
             properties::node_attribute_names::copy_node_attribute_values,
             properties::node_attribute_read::NodeAttributeRead,
             properties::node_attribute_status::{
-                AX_DOM_IDENTIFIER, AX_IDENTIFIER, LABEL, NodeAttributeStatus, ROLE, SUBROLE, VALUE,
+                AX_DOM_IDENTIFIER, AX_IDENTIFIER, HORIZONTAL_SCROLLBAR, LABEL, NodeAttributeStatus,
+                ROLE, SUBROLE, VALUE, VERTICAL_SCROLLBAR,
             },
             properties::node_attrs::{parse_bool_attr, parse_enabled},
             properties::node_control_states::NodeControlStates,
@@ -29,7 +30,8 @@ mod imp {
     pub(crate) fn fetch_node_attrs_with_status_for(
         element: &AXElement,
         requirements: EvidenceRequirements,
-        deadline: std::time::Instant,
+        value_mode: crate::tree::properties::node_attribute_names::ValueReadMode,
+        deadline: agent_desktop_core::Deadline,
         usage: &mut crate::tree::observation_usage::ObservationUsage,
     ) -> NodeAttributeRead {
         let mask = crate::tree::properties::node_attribute_names::safe_attribute_mask(requirements);
@@ -71,17 +73,30 @@ mod imp {
         let mut labelled_by_text = None;
         let mut position = None;
         let mut size = None;
-        let mut has_scrollbars = false;
+        let mut vertical_bar = None;
+        let mut horizontal_bar = None;
         let mut subrole = None;
         let mut status = NodeAttributeStatus::default();
         let mut deadline_exhausted = false;
         for (index, item) in crate::tree::properties::node_attribute_names::requested_indices(mask)
             .zip(attributes.into_iter())
         {
+            let bar = match index {
+                VERTICAL_SCROLLBAR => Some(&mut vertical_bar),
+                HORIZONTAL_SCROLLBAR => Some(&mut horizontal_bar),
+                _ => None,
+            };
             if node_attribute_decode::is_null(&item) {
+                if let Some(bar) = bar {
+                    *bar = Some(false);
+                }
                 continue;
             }
             if let Some(error) = node_attribute_decode::slot_error(&item) {
+                if let Some(bar) = bar {
+                    *bar = crate::tree::properties::ax_absence::is_absent_attribute_error(error)
+                        .then_some(false);
+                }
                 status.record_native_slot_error(index, error);
                 continue;
             }
@@ -118,9 +133,13 @@ mod imp {
                     Some(value) => size = Some(value),
                     None => status.record_slot_error(index, kAXErrorFailure),
                 },
-                20 | 21 => {
+                VERTICAL_SCROLLBAR | HORIZONTAL_SCROLLBAR => {
                     if ax_value::retained_ax_element(&item).is_some() {
-                        has_scrollbars = true;
+                        let present = Some(true);
+                        match index {
+                            VERTICAL_SCROLLBAR => vertical_bar = present,
+                            _ => horizontal_bar = present,
+                        }
                     } else {
                         status.record_slot_error(index, kAXErrorFailure);
                     }
@@ -145,6 +164,7 @@ mod imp {
             subrole.as_deref(),
             role_complete,
             subrole_complete,
+            value_mode,
         ) {
             batch_reads += 1;
             requested_count += 1;
@@ -152,56 +172,37 @@ mod imp {
                 deadline_exhausted = true;
                 status.record_slot_error(VALUE, accessibility_sys::kAXErrorCannotComplete);
             } else {
-                let value_mask =
-                    crate::tree::properties::node_attribute_status::attribute_bit(VALUE);
-                let (value_error, value_result) =
-                    copy_node_attribute_values(element, value_mask, deadline);
-                if value_error != kAXErrorSuccess || value_result.is_null() {
-                    if !value_result.is_null() {
-                        drop(created_cf_array(value_result));
-                    }
-                    status.record_slot_error(
-                        VALUE,
-                        if value_error == kAXErrorSuccess {
-                            kAXErrorFailure
+                let mut absent_value = false;
+                match read_value(element, deadline) {
+                    Ok(item) if node_attribute_decode::is_null(&item) => absent_value = true,
+                    Ok(item) => {
+                        if let Some(error) = node_attribute_decode::slot_error(&item) {
+                            status.record_native_slot_error(VALUE, error);
+                            absent_value = error == accessibility_sys::kAXErrorNoValue;
                         } else {
-                            value_error
-                        },
-                    );
-                } else if let Some(values) = created_cf_array(value_result) {
-                    let mut absent_value = false;
-                    match values.into_iter().next() {
-                        Some(item) if node_attribute_decode::is_null(&item) => absent_value = true,
-                        Some(item) => {
-                            if let Some(error) = node_attribute_decode::slot_error(&item) {
-                                status.record_native_slot_error(VALUE, error);
-                                absent_value = error == accessibility_sys::kAXErrorNoValue;
-                            } else {
-                                match node_attribute_decode::text(VALUE, &item, usage) {
-                                    Some(value) if value.complete => {
-                                        texts[VALUE] = Some(value.value)
-                                    }
-                                    Some(_) => status.record_truncated(VALUE),
-                                    None => status.record_slot_error(VALUE, kAXErrorFailure),
-                                }
+                            match node_attribute_decode::text(VALUE, &item, usage) {
+                                Some(value) if value.complete => texts[VALUE] = Some(value.value),
+                                Some(_) => status.record_truncated(VALUE),
+                                None => status.record_slot_error(VALUE, kAXErrorFailure),
                             }
                         }
-                        None => status.record_slot_error(VALUE, kAXErrorFailure),
                     }
-                    if absent_value
-                        && crate::tree::properties::empty_text::eligible(
-                            role.as_deref(),
-                            subrole.as_deref(),
-                        )
-                    {
-                        fallback_reads += 1;
-                        match crate::tree::properties::empty_text::read(element, deadline) {
-                            Ok(value) => texts[VALUE] = value,
-                            Err(error) => status.record_slot_error(VALUE, error),
-                        }
+                    Err(error) => {
+                        status.record_native_slot_error(VALUE, error);
+                        absent_value = error == accessibility_sys::kAXErrorNoValue;
                     }
-                } else {
-                    status.record_slot_error(VALUE, kAXErrorFailure);
+                }
+                if absent_value
+                    && crate::tree::properties::empty_text::eligible(
+                        role.as_deref(),
+                        subrole.as_deref(),
+                    )
+                {
+                    fallback_reads += 1;
+                    match crate::tree::properties::empty_text::read(element, deadline) {
+                        Ok(value) => texts[VALUE] = value,
+                        Err(error) => status.record_slot_error(VALUE, error),
+                    }
                 }
             }
         } else if requirements.value && (!role_complete || !subrole_complete) {
@@ -275,7 +276,10 @@ mod imp {
                 bounds: position
                     .zip(size)
                     .and_then(|(position, size)| rect_from_parts(position, size)),
-                has_scrollbars,
+                bars: crate::tree::scroll_clip::ScrollBars {
+                    horizontal: horizontal_bar,
+                    vertical: vertical_bar,
+                },
             },
             identifiers,
             metrics: crate::tree::properties::node_attribute_metrics::NodeAttributeMetrics {
@@ -287,6 +291,38 @@ mod imp {
             },
             status,
         }
+    }
+
+    /// The element's own `AXValue`, read on its own. A one-attribute batch asks
+    /// the server for the same answer through a slower call, so the safe
+    /// post-role value read uses the single-attribute one.
+    fn read_value(
+        element: &AXElement,
+        deadline: agent_desktop_core::Deadline,
+    ) -> Result<core_foundation::base::CFType, i32> {
+        use accessibility_sys::kAXValueAttribute;
+        use core_foundation::{
+            base::{CFType, TCFType},
+            string::CFString,
+        };
+
+        let attribute = CFString::new(kAXValueAttribute);
+        let (error, value) = crate::tree::properties::ax_ipc::copy_attribute_value(
+            element,
+            attribute.as_concrete_TypeRef(),
+            deadline,
+        );
+        if error != kAXErrorSuccess || value.is_null() {
+            if !value.is_null() {
+                unsafe { core_foundation::base::CFRelease(value) };
+            }
+            return Err(if error == kAXErrorSuccess {
+                kAXErrorFailure
+            } else {
+                error
+            });
+        }
+        Ok(unsafe { CFType::wrap_under_create_rule(value) })
     }
 
     fn failed_node_attribute_read(
@@ -316,7 +352,7 @@ mod imp {
 
     fn title_ui_element_text(
         element: &AXElement,
-        deadline: std::time::Instant,
+        deadline: agent_desktop_core::Deadline,
         usage: &mut crate::tree::observation_usage::ObservationUsage,
     ) -> Result<Option<crate::tree::properties::bounded_string::BoundedString>, i32> {
         let title = crate::tree::properties::attributes::copy_string_attr_bounded_result(
@@ -356,29 +392,6 @@ mod imp {
             deadline,
             usage,
         )
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-mod imp {
-    use crate::tree::{
-        NodeAttrs, ax_element::AXElement, properties::node_attribute_read::NodeAttributeRead,
-        properties::node_identifiers::NodeIdentifiers,
-    };
-
-    pub(crate) fn fetch_node_attrs_with_status_for(
-        _element: &AXElement,
-        _requirements: agent_desktop_core::EvidenceRequirements,
-        _deadline: std::time::Instant,
-        _usage: &mut crate::tree::observation_usage::ObservationUsage,
-    ) -> NodeAttributeRead {
-        NodeAttributeRead {
-            attrs: NodeAttrs::default(),
-            identifiers: NodeIdentifiers::default(),
-            metrics: crate::tree::properties::node_attribute_metrics::NodeAttributeMetrics::default(
-            ),
-            status: crate::tree::properties::node_attribute_status::NodeAttributeStatus::default(),
-        }
     }
 }
 

@@ -1,13 +1,11 @@
-use crate::system::menu::menu_found::Found;
+use crate::system::menu::menu_surface::Found;
 use crate::tree::surfaces::top_level::is_popup_menu_surface;
 use crate::tree::vocabulary::role_numbers::is_web_document;
 use crate::tree::vocabulary::role_numbers::{
-    CHECK_MENU_ITEM, FILLER, FRAME, MENU, MENU_BAR, PANEL, POPUP_MENU, PUSH_BUTTON,
-    RADIO_MENU_ITEM, TOGGLE_BUTTON, WINDOW,
+    CHECK_MENU_ITEM, FILLER, MENU, MENU_BAR, PANEL, POPUP_MENU, PUSH_BUTTON, RADIO_MENU_ITEM,
+    TOGGLE_BUTTON, is_menu_item,
 };
-use crate::tree::vocabulary::state_bits::{
-    CHECKED, EXPANDED, HAS_POPUP, MODAL, PRESSED, SHOWING, StateBits,
-};
+use crate::tree::vocabulary::states::{CHECKED, EXPANDED, HAS_POPUP, MODAL, PRESSED, SHOWING};
 use crate::tree::{ObservedRead, WalkedNode};
 
 pub(in crate::system) type Node = WalkedNode<ObservedRead>;
@@ -15,27 +13,6 @@ pub(in crate::system) type Node = WalkedNode<ObservedRead>;
 const MENU_ITEM: u32 = 35;
 const SEPARATOR: u32 = 50;
 const ITEM_SEARCH_DEPTH: usize = 12;
-
-/// Where a popup lives in the tree, which decides how its root is found. The
-/// family is read from the placement the tree shows, never from the toolkit's
-/// name: one toolkit has both an in-window and a top-level placement.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum MenuFamily {
-    Gtk3Bar,
-    Gtk3Context,
-    Gtk4Popover,
-    Gtk3Popover,
-    Qt,
-    Chromium,
-}
-
-impl MenuFamily {
-    /// Whether popups of the family are top-level windows of the application
-    /// rather than children of the window that opened them.
-    pub(crate) fn is_top_level(self) -> bool {
-        matches!(self, Self::Gtk3Context | Self::Chromium)
-    }
-}
 
 fn role(node: &Node) -> Option<u32> {
     node.payload.node.traits.role.present().copied()
@@ -46,12 +23,12 @@ fn has_state(node: &Node, bit: u32) -> bool {
         .node
         .traits
         .states
-        .present()
-        .is_some_and(|words| StateBits::new(words).has(bit))
+        .state_bits()
+        .is_some_and(|bits| bits.has(bit))
 }
 
 fn is_item(role: Option<u32>) -> bool {
-    matches!(role, Some(MENU_ITEM | CHECK_MENU_ITEM | RADIO_MENU_ITEM))
+    role.is_some_and(is_menu_item)
 }
 
 fn is_menu(role: Option<u32>) -> bool {
@@ -83,30 +60,23 @@ fn open_menu(node: &Node) -> Option<usize> {
         .filter(|items| *items > 0)
 }
 
-fn collect<'a>(node: &'a Node, in_bar: bool, found: &mut Vec<Found<'a>>) {
+fn collect<'a>(node: &'a Node, found: &mut Vec<Found<'a>>) {
     if node.in_web_document || is_web_document(role(node)) {
         return;
     }
-    let kind = role(node);
     if let Some(popup) = button_popover(node).or_else(|| toggle_menu(node)) {
         found.push(popup);
         return;
     }
     if let Some(items) = open_menu(node) {
-        let family = match kind {
-            Some(POPUP_MENU) => MenuFamily::Qt,
-            _ if in_bar => MenuFamily::Gtk3Bar,
-            _ => MenuFamily::Gtk4Popover,
-        };
         found.push(Found {
             root: node,
-            family,
+            top_level: false,
             items,
         });
     }
-    let in_bar = in_bar || kind == Some(MENU_BAR);
     for child in &node.children {
-        collect(child, in_bar, found);
+        collect(child, found);
     }
 }
 
@@ -122,7 +92,7 @@ fn toggle_menu(node: &Node) -> Option<Found<'_>> {
     (items > 0).then_some(Found {
         root: node,
         items,
-        family: MenuFamily::Gtk3Popover,
+        top_level: false,
     })
 }
 
@@ -170,7 +140,7 @@ fn button_popover(node: &Node) -> Option<Found<'_>> {
     (items > 0).then_some(Found {
         root,
         items,
-        family: MenuFamily::Gtk4Popover,
+        top_level: false,
     })
 }
 
@@ -208,7 +178,7 @@ fn gtk3_popover(frame: &Node) -> Option<Found<'_>> {
     let (root, items) = header_popover(frame)?;
     Some(Found {
         root,
-        family: MenuFamily::Gtk3Popover,
+        top_level: false,
         items,
     })
 }
@@ -220,7 +190,7 @@ fn gtk3_popover(frame: &Node) -> Option<Found<'_>> {
 /// bar item says anything.
 pub(in crate::system) fn in_window(frame: &Node) -> Vec<Found<'_>> {
     let mut found = Vec::new();
-    collect(frame, false, &mut found);
+    collect(frame, &mut found);
     if found.is_empty() {
         found.extend(gtk3_popover(frame));
     }
@@ -311,11 +281,6 @@ pub(in crate::system) fn top_level(window: &Node) -> Option<Found<'_>> {
     if !is_popup_candidate(window) {
         return None;
     }
-    let family = match role(window) {
-        Some(WINDOW) => MenuFamily::Gtk3Context,
-        Some(FRAME) => MenuFamily::Chromium,
-        _ => MenuFamily::Chromium,
-    };
     let nameless = window.payload.node.properties.name.is_blank();
     if !nameless || !has_state(window, SHOWING) {
         return None;
@@ -326,7 +291,7 @@ pub(in crate::system) fn top_level(window: &Node) -> Option<Found<'_>> {
     let (root, items) = window.children.iter().find_map(first_open_menu)?;
     Some(Found {
         root,
-        family,
+        top_level: true,
         items,
     })
 }

@@ -2,7 +2,7 @@ use super::resolve;
 use super::tests::fixture;
 use crate::system::launch::launch_attach::{Decision, decide};
 use crate::system::process::running_app::Running;
-use crate::tree::live::test_support::copy_blocking_program;
+use crate::tree::test_support::helpers::copy_blocking_program;
 
 fn owner(program: &str, args: &[&str]) -> Running {
     Running {
@@ -65,7 +65,7 @@ fn rejects_wrong_process(class: &str) {
         }
         _ => target.to_str().unwrap().to_owned(),
     };
-    let index = crate::system::app::alias_cache::AliasCache::new().index(&fixture.search.data_dirs);
+    let index = crate::system::app::app_alias::AliasCache::new().index(&fixture.search.data_dirs);
     let plan = resolve(&id, &[], &fixture.search, &index).expect("resolve");
     let actual = decide(&plan.identity, &[owner], true, false);
     assert_eq!(actual, Decision::Spawn, "wrong-process class {class}");
@@ -94,7 +94,7 @@ fn direct_launch_never_attaches_to_another_interpreter_invocation() {
     let args = ["-c", "import time; time.sleep(30)"];
     let owner = owner("/usr/bin/python3", &args);
     let arguments = args.map(String::from);
-    let index = crate::system::app::alias_cache::AliasCache::new().index(&fixture.search.data_dirs);
+    let index = crate::system::app::app_alias::AliasCache::new().index(&fixture.search.data_dirs);
     let plan = resolve("/usr/bin/python3", &arguments, &fixture.search, &index).unwrap();
     let decision = decide(&plan.identity, std::slice::from_ref(&owner), true, true);
     let mut unknown = plan.identity.clone();
@@ -127,7 +127,7 @@ fn launch_rejects_a_different_interpreter_invocation_name() {
         ),
     )
     .unwrap();
-    let index = crate::system::app::alias_cache::AliasCache::new().index(&fixture.search.data_dirs);
+    let index = crate::system::app::app_alias::AliasCache::new().index(&fixture.search.data_dirs);
     let plan = resolve("shell-app", &[], &fixture.search, &index).unwrap();
     let wrong = decide(&plan.identity, std::slice::from_ref(&owner), true, false);
     let aliases = index.names_for(owner.executable.as_ref().unwrap());

@@ -22,7 +22,7 @@ impl SessionScope {
                 crate::ErrorCode::InvalidArgs,
                 format!("Session '{}' has ended", self.id),
             )
-            .with_suggestion("Unset AGENT_DESKTOP_SESSION and omit --session, then run the command or start a new session")
+            .with_suggestion(ENDED_SESSION_SUGGESTION)
             .with_details(serde_json::json!({ "kind": "session_ended", "session_id": self.id }))
             .with_disposition(crate::DeliverySemantics::not_delivered())
             .into());
@@ -41,3 +41,9 @@ impl super::CommandContext {
         )
     }
 }
+
+const ENDED_SESSION_SUGGESTION: &str = "Start a new session with 'session start' and pass its id, then take a fresh snapshot in it. Refs from an ended session are not found outside that session";
+
+#[cfg(test)]
+#[path = "session_scope_tests.rs"]
+mod tests;

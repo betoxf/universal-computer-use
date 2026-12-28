@@ -2,6 +2,7 @@ use super::{
     LocatorField, LocatorMatch, LocatorMaterialization, LocatorResolution, LocatorResolutionMeta,
     LocatorResolveRequest, ObservedTree,
     compiled_clause::{CompiledClause, compile_clauses},
+    early_stop::matches_needed,
     evaluation_buffers::EvaluationBuffers,
     match_verdict::MatchVerdict,
     materialize::{materialize_refmap, ref_entry},
@@ -109,7 +110,7 @@ pub(super) fn evaluate_locator_tree_in(
             .get(index)
             .ok_or_else(|| AdapterError::internal("selected locator node is out of bounds"))?;
         let mut entry = ref_entry(node, &tree.source, &normalized);
-        entry.identity.unique_at_capture = proof.proves_node(&entry, index);
+        proof.prove_node(&mut entry, index);
         selected_matches.push(LocatorMatch {
             data,
             document_order: node.document_order,
@@ -137,20 +138,23 @@ pub(super) fn evaluate_locator_tree_in(
     };
     let total_matches = u32::try_from(matched_indices.len())
         .map_err(|_| AdapterError::internal("locator match count exceeds u32"))?;
-    let selection_complete = complete || {
-        matches!(request.selection, super::LocatorSelection::First)
-            && selected_matches.first().is_some_and(|selected| {
-                let root_verdicts = (0..tree.nodes.len())
-                    .map(|index| matches[cell(index, root_clause, clauses.len())])
-                    .collect::<Vec<_>>();
-                first_is_authoritative(
-                    &tree,
-                    selected.document_order as usize,
-                    &parents,
-                    &root_verdicts,
-                )
-            })
-    };
+    let selection_complete = complete
+        || matches_needed(request.selection).is_some_and(|needed| {
+            matched_indices.len() >= needed as usize
+                && selected_matches.last().is_some_and(|selected| {
+                    let root_verdicts = (0..tree.nodes.len())
+                        .map(|index| matches[cell(index, root_clause, clauses.len())])
+                        .collect::<Vec<_>>();
+                    first_is_authoritative(
+                        &tree,
+                        selected.document_order as usize,
+                        &parents,
+                        &root_verdicts,
+                    )
+                })
+        });
+    let truncated =
+        truncated || (matches!(request.selection, super::LocatorSelection::Limit(_)) && !complete);
     Ok((
         LocatorResolution {
             matches: selected_matches,

@@ -114,16 +114,46 @@ function Test-NativeHandleInheritable {
     return (($flags -band 0x1) -ne 0)
 }
 
-function Get-NativeSystemWindowsDirectory {
+function Get-NativeProcessUserProfileDirectory {
+    <#
+    .SYNOPSIS
+        This process token's profile directory, read with
+        GetUserProfileDirectoryW - the profile mapping HKLM holds for the
+        token's SID, never %USERPROFILE%, so the harness's isolated
+        environment block cannot move it and every elevation of the same
+        user resolves the same directory.
+    #>
     [CmdletBinding()]
     param()
     Initialize-E2ENative
-    $buffer = New-Object System.Text.StringBuilder 300
-    $written = [AgentDesktopE2E.Native]::GetSystemWindowsDirectoryW($buffer, [uint32]$buffer.Capacity)
-    if ($written -eq 0) {
-        throw "GetSystemWindowsDirectoryW failed: Win32 error $([System.Runtime.InteropServices.Marshal]::GetLastWin32Error())"
+    if (-not ('AgentDesktopE2E.Userenv' -as [type])) {
+        Add-Type -Namespace AgentDesktopE2E -Name Userenv -MemberDefinition @'
+[DllImport("userenv.dll", EntryPoint = "GetUserProfileDirectoryW", CharSet = CharSet.Unicode, SetLastError = true)]
+public static extern bool GetUserProfileDirectoryW(IntPtr hToken, System.Text.StringBuilder lpProfileDir, ref uint lpcchSize);
+'@
     }
-    return $buffer.ToString()
+    $tokenHandle = [IntPtr]::Zero
+    $tokenQuery = 0x0008
+    if (-not [AgentDesktopE2E.Native]::OpenProcessToken([AgentDesktopE2E.Native]::GetCurrentProcess(), $tokenQuery, [ref]$tokenHandle)) {
+        throw "OpenProcessToken failed: Win32 error $([System.Runtime.InteropServices.Marshal]::GetLastWin32Error())"
+    }
+    try {
+        $buffer = New-Object System.Text.StringBuilder 300
+        $size = [uint32]$buffer.Capacity
+        if (-not [AgentDesktopE2E.Userenv]::GetUserProfileDirectoryW($tokenHandle, $buffer, [ref]$size)) {
+            $err = [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()
+            if ($err -ne 122 -or $size -le [uint32]$buffer.Capacity) {
+                throw "GetUserProfileDirectoryW failed: Win32 error $err"
+            }
+            $buffer = New-Object System.Text.StringBuilder ([int]$size)
+            if (-not [AgentDesktopE2E.Userenv]::GetUserProfileDirectoryW($tokenHandle, $buffer, [ref]$size)) {
+                throw "GetUserProfileDirectoryW failed on retry: Win32 error $([System.Runtime.InteropServices.Marshal]::GetLastWin32Error())"
+            }
+        }
+        return $buffer.ToString()
+    } finally {
+        [void][AgentDesktopE2E.Native]::CloseHandle($tokenHandle)
+    }
 }
 
 function Get-NativeProcessTokenUserSid {
@@ -250,8 +280,8 @@ Export-ModuleMember -Function @(
     'Get-NativeFileIdentity',
     'Set-NativeHandleInheritable',
     'Test-NativeHandleInheritable',
-    'Get-NativeSystemWindowsDirectory',
     'Get-NativeProcessTokenUserSid',
+    'Get-NativeProcessUserProfileDirectory',
     'New-NativeJobObject',
     'Add-NativeProcessToJob',
     'Stop-NativeJobObject',

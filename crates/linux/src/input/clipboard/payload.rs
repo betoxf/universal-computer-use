@@ -2,9 +2,7 @@ use agent_desktop_core::{
     AdapterError, ClipboardContent, ErrorCode, MAX_PNG_INPUT_BYTES, parse_png_dimensions,
 };
 
-use super::formats::{self, GNOME_FILES, PNG, URI_LIST};
-use super::target::Target;
-use super::uri_list;
+use super::formats::{self, GNOME_FILES, PNG, Target, URI_LIST};
 
 pub(crate) const GENERATION: u8 = 1;
 
@@ -51,11 +49,11 @@ pub(crate) fn payload_of(content: &ClipboardContent) -> Result<Payload, AdapterE
             vec![
                 Target {
                     name: URI_LIST.to_owned(),
-                    bytes: uri_list::encode_uri_list(paths),
+                    bytes: formats::encode_uri_list(paths),
                 },
                 Target {
                     name: GNOME_FILES.to_owned(),
-                    bytes: uri_list::encode_gnome_copied_files(paths),
+                    bytes: formats::encode_gnome_copied_files(paths),
                 },
             ]
         }

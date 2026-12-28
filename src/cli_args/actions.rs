@@ -1,5 +1,8 @@
+use agent_desktop_core::AppError;
 use clap::Parser;
 use serde::Deserialize;
+
+use super::point::parse_xy;
 
 fn default_scroll_amount() -> u32 {
     3
@@ -154,7 +157,7 @@ pub(crate) struct ScrollArgs {
 pub(crate) struct PressArgs {
     #[arg(
         value_name = "COMBO",
-        help = "Key combo: return, escape, cmd+c, shift+tab ..."
+        help = "Key combo: return, escape, cmd+c, shift+tab ...; a side modifier is l or r plus a neutral name, such as lcmd rcmd lwin rwin lsuper rsuper lalt ralt lopt ropt lctrl rctrl lshift rshift, and the key may be one (lcmd+rcmd)"
     )]
     pub combo: String,
     #[arg(
@@ -235,9 +238,33 @@ pub(crate) struct MouseMoveArgs {
 pub(crate) struct MouseClickArgs {
     #[arg(
         long,
-        help = "Absolute coordinates as x,y; requires --headed; write a negative value with = (--xy=-100,50)"
+        required_unless_present = "window_xy",
+        conflicts_with = "window_xy",
+        help = "Absolute coordinates as x,y; requires --headed or --app; write a negative value with = (--xy=-100,50)"
     )]
-    pub xy: String,
+    #[serde(default)]
+    pub xy: Option<String>,
+    #[arg(
+        long,
+        value_name = "APP",
+        requires = "xy",
+        help = "Click this app in the background (macOS): the pointer stays put, the app stays behind, and --headed is not needed"
+    )]
+    #[serde(default)]
+    pub app: Option<String>,
+    #[arg(
+        long,
+        help = "Window id from list-windows; clicks without raising the window or moving the pointer. With --app: the window the click is for, also under other windows"
+    )]
+    #[serde(default)]
+    pub window_id: Option<String>,
+    #[arg(
+        long,
+        requires = "window_id",
+        help = "Point relative to the window's top-left corner as x,y; used with --window-id"
+    )]
+    #[serde(default)]
+    pub window_xy: Option<String>,
     #[arg(
         long,
         default_value = "left",
@@ -255,21 +282,27 @@ pub(crate) struct MouseClickArgs {
     )]
     #[serde(default)]
     pub modifiers: Vec<String>,
-    #[arg(
-        long,
-        value_name = "APP",
-        help = "Click this app in the background: the pointer stays put, the app stays behind, and --headed is not needed"
-    )]
-    #[serde(default)]
-    pub app: Option<String>,
-    #[arg(
-        long = "window-id",
-        value_name = "WINDOW_ID",
-        requires = "app",
-        help = "With --app: the window the click is for (from list-windows), also when another window of the app is over it"
-    )]
-    #[serde(default)]
-    pub window_id: Option<String>,
+}
+
+impl MouseClickArgs {
+    /// The click point and the window it belongs to: absolute `--xy`, which
+    /// with `--app` may name the window it is for, or `--window-id` with its
+    /// window-relative `--window-xy`.
+    pub(crate) fn resolved_point(&self) -> Result<(f64, f64, Option<String>), AppError> {
+        match (&self.xy, &self.window_id, &self.window_xy) {
+            (Some(xy), window_id, None) if window_id.is_none() || self.app.is_some() => {
+                let (x, y) = parse_xy(xy)?;
+                Ok((x, y, window_id.clone()))
+            }
+            (None, Some(window_id), Some(window_xy)) if self.app.is_none() => {
+                let (x, y) = parse_xy(window_xy)?;
+                Ok((x, y, Some(window_id.clone())))
+            }
+            _ => Err(AppError::invalid_input(
+                "mouse-click needs --xy (with --app, also --window-id), or --window-id with --window-xy, not a mix",
+            )),
+        }
+    }
 }
 
 #[derive(Parser, Debug, Deserialize)]

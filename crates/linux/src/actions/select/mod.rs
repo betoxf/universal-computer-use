@@ -1,35 +1,33 @@
 use std::time::Duration;
 
 use agent_desktop_core::{
-    Action, ActionResult, AdapterError, Deadline, DeliverySemantics, ErrorCode,
+    Action, ActionResult, AdapterError, ChainRung, Deadline, DeliveryObservation, DeliveryOutcome,
+    DeliverySemantics, ErrorCode, StepMechanism,
 };
 use serde_json::json;
-use zbus::zvariant::{OwnedValue, Structure, Value};
 
-use super::action_call::resolve_verb;
-use super::chain::chain_def::ChainDef;
-use super::chain::chain_delivery_outcome::DeliveryOutcome;
-use super::chain::chain_observed::Observed;
-use super::chain::chain_rung::Rung;
-use super::chain::execute_chain;
-use super::click::{POLL_STEP, invoke_verb, names_of, observed_of, poll_until, refusal};
-use super::context::Target;
-use super::select::select_exclusive::{SELECTION_INTERFACE, selected_count};
-use super::select::select_pointer::{Pointer, after_unproven_index};
-use super::select::select_pointer_combo::{is_pointer_combo, select_in_pointer_combo};
-use super::select::select_popup::{is_popup_dropdown, select_in_popup};
-use super::select::select_row::click_row;
-use super::select::select_search::{Container, Hit, Inspected, ItemReader, Search, search};
-use super::select::select_verify::{commit_unobserved, read_verification};
+use super::call::Target;
+use super::call::resolve_verb;
+use super::click::{POLL_STEP, invoke_verb, names_of, refusal};
+use super::select::select_index::click_row;
+use super::select::select_pointer_combo::select_in_pointer_combo;
+use super::select::select_popup::select_in_popup;
+use super::select::select_popup::{Container, Hit, Inspected, ItemReader, Search};
+use super::select::select_route::{Pointer, Route, after_unproven_index};
+use super::select::select_route::{commit_unobserved, read_verification};
+use super::select::select_verb::selected_count;
 use super::write::mutation::WriteReply;
-use crate::system::{ACCESSIBLE_INTERFACE, PROPERTIES_INTERFACE, SharedBus, within};
+use crate::actions::call::run_semantic_chain;
+use crate::system::{SharedBus, within};
 use crate::tree::capabilities::action_names::{click_verbs, selection_verbs};
 use crate::tree::capabilities::action_read::{NodeView, read_node_view};
+use crate::tree::interfaces::SELECTION_INTERFACE;
 use crate::tree::live_read::live_offscreen::toolkit_of;
+use crate::tree::properties::absence::parent_address;
 use crate::tree::properties::toolkit_trust::is_gecko;
 use crate::tree::vocabulary::role_numbers::COMBO_BOX;
-use crate::tree::vocabulary::state_bits::{CHECKABLE, SELECTABLE, SELECTED};
-use crate::tree::{AtspiElement, atspi_element, element::ancestry, list_children};
+use crate::tree::vocabulary::states::{CHECKABLE, SELECTABLE, SELECTED};
+use crate::tree::{AtspiElement, atspi_element, element::ancestry};
 
 pub(super) const SELECT_SETTLE: Duration = Duration::from_millis(1000);
 const SELECT_CHILD_LABEL: &str = "Selection.SelectChild";
@@ -41,6 +39,16 @@ pub(super) struct BusReader<'a> {
     pub(super) bus: &'a SharedBus,
     pub(super) deadline: Deadline,
     pub(super) inspected_role: Option<u32>,
+}
+
+impl<'a> BusReader<'a> {
+    pub(super) fn of(target: &Target<'a>) -> Self {
+        Self {
+            bus: target.bus,
+            deadline: target.deadline,
+            inspected_role: None,
+        }
+    }
 }
 
 pub(super) fn handle_of(element: &AtspiElement) -> agent_desktop_core::NativeHandle {
@@ -61,7 +69,7 @@ impl ItemReader for BusReader<'_> {
         })
     }
 
-    fn children(&mut self, node: &AtspiElement) -> Result<Vec<AtspiElement>, AdapterError> {
+    fn children(&mut self, node: &AtspiElement) -> Result<(Vec<AtspiElement>, bool), AdapterError> {
         children_of(self.bus, node, self.inspected_role, self.deadline)
     }
 }
@@ -85,19 +93,20 @@ pub(super) fn children_of(
     node: &AtspiElement,
     role: Option<u32>,
     deadline: Deadline,
-) -> Result<Vec<AtspiElement>, AdapterError> {
+) -> Result<(Vec<AtspiElement>, bool), AdapterError> {
     let connection = bus.get(deadline)?;
-    let children = within(deadline, async {
-        list_children(connection.inner(), node).await
+    let (children, whole) = within(deadline, async {
+        crate::tree::presented_children(connection.inner(), node).await
     })?;
-    Ok(children
+    let children = children
         .into_iter()
         .map(|(name, path)| {
             let mut child = AtspiElement::new(name, path, node.pid());
             child.set_ancestry(ancestry::child(node, role));
             child
         })
-        .collect())
+        .collect();
+    Ok((children, whole))
 }
 
 pub(super) fn parent_of(
@@ -107,48 +116,15 @@ pub(super) fn parent_of(
 ) -> Result<Option<AtspiElement>, AdapterError> {
     let connection = bus.get(deadline)?;
     within(deadline, async {
-        let reply = connection
-            .inner()
-            .call_method(
-                Some(node.bus_name()),
-                node.path(),
-                Some(PROPERTIES_INTERFACE),
-                "Get",
-                &(ACCESSIBLE_INTERFACE, "Parent"),
-            )
-            .await;
-        let parent = reply.ok().and_then(|message| {
-            let value = message.body().deserialize::<OwnedValue>().ok()?;
-            let structure = Structure::try_from(value).ok()?;
-            match structure.fields() {
-                [Value::Str(name), Value::ObjectPath(path)] => {
-                    let mut parent =
-                        AtspiElement::new(name.to_string(), path.to_string(), node.pid());
-                    parent.set_ancestry(node.ancestry().clone());
-                    Some(parent)
-                }
-                _ => None,
-            }
-        });
+        let parent = parent_address(connection.inner(), node)
+            .await
+            .map(|(name, path)| {
+                let mut parent = AtspiElement::new(name, path, node.pid());
+                parent.set_ancestry(node.ancestry().clone());
+                parent
+            });
         Ok(parent)
     })
-}
-
-fn selection_parent(
-    reader: &mut BusReader<'_>,
-    node: &AtspiElement,
-) -> Result<Option<Container<AtspiElement>>, AdapterError> {
-    let Some(parent) = parent_of(reader.bus, node, reader.deadline)? else {
-        return Ok(None);
-    };
-    if !reader.inspect(&parent)?.selection {
-        return Ok(None);
-    }
-    let siblings = reader.children(&parent)?;
-    let present = siblings
-        .iter()
-        .any(|sibling| sibling.bus_name() == node.bus_name() && sibling.path() == node.path());
-    Ok(present.then_some(Container { node: parent }))
 }
 
 pub(super) fn container_target<'a>(
@@ -157,6 +133,7 @@ pub(super) fn container_target<'a>(
 ) -> Result<Target<'a>, AdapterError> {
     Ok(Target {
         bus: parent.bus,
+        caps: parent.caps,
         handle,
         element: atspi_element(handle)?,
         deadline: parent.deadline,
@@ -175,15 +152,17 @@ fn select_through(
     let item = container_target(target, &item_handle)?;
     let view = item.view()?;
     let names = names_of(&view)?;
-    let verbs = if resolve_verb(names, select_verbs(&view)).is_none()
-        && hit.row.as_ref().is_some_and(|row| {
-            row.bus_name() == hit.item.bus_name() && row.path() == hit.item.path()
-        }) {
-        click_verbs(view.role())
+    let selects = resolve_verb(names, select_verbs(&view)).is_some();
+    let row_is_item = hit
+        .row
+        .as_ref()
+        .is_some_and(|row| row.same_object(&hit.item));
+    let (verbs, own_verb) = if !selects && row_is_item {
+        let verbs = click_verbs(view.role());
+        (verbs, resolve_verb(names, verbs).is_some())
     } else {
-        select_verbs(&view)
+        (select_verbs(&view), selects)
     };
-    let own_verb = resolve_verb(names, verbs).is_some();
     let holder_handle = container.map(|container| handle_of(&container.node));
     let holder = match (&holder_handle, hit.own) {
         (Some(handle), false) => Some(container_target(target, handle)?),
@@ -192,8 +171,7 @@ fn select_through(
     let application_fires_no_change =
         is_gecko(&toolkit_of(target.bus, target.element, target.deadline));
     let observe = || -> Result<Option<bool>, AdapterError> {
-        let verified = poll_until(
-            target.deadline,
+        let verified = target.deadline.poll_until(
             SELECT_SETTLE,
             POLL_STEP,
             || {
@@ -211,16 +189,16 @@ fn select_through(
     };
     let finish = |outcome| {
         let outcome = match (&holder, outcome) {
-            (Some(holder), DeliveryOutcome::Delivered(Observed::Matched)) => {
+            (Some(holder), DeliveryOutcome::Delivered(DeliveryObservation::Verified)) => {
                 let verified =
                     select_verb::keep_only_the_item(target, holder, &verified_node, display_value)?;
-                DeliveryOutcome::Delivered(observed_of(verified))
+                DeliveryOutcome::observed(verified)
             }
             (_, other) => other,
         };
         Ok(match outcome {
-            DeliveryOutcome::Delivered(Observed::Matched) => DeliveryOutcome::Delivered(
-                observed_of(commit_unobserved(application_fires_no_change, Some(true))),
+            DeliveryOutcome::Delivered(DeliveryObservation::Verified) => DeliveryOutcome::observed(
+                commit_unobserved(application_fires_no_change, Some(true)),
             ),
             other => other,
         })
@@ -228,7 +206,7 @@ fn select_through(
     let deliver = |reply: Result<WriteReply, AdapterError>| {
         Ok(match reply? {
             WriteReply::Absent => DeliveryOutcome::NotDelivered,
-            WriteReply::Done => DeliveryOutcome::Delivered(observed_of(observe()?)),
+            WriteReply::Done => DeliveryOutcome::observed(observe()?),
         })
         .and_then(finish)
     };
@@ -236,19 +214,25 @@ fn select_through(
     if let Some(holder) = &holder {
         let verified_node = &verified_node;
         let deliver = &deliver;
-        rungs.push(Rung {
+        rungs.push(ChainRung {
             label: SELECT_CHILD_LABEL,
+            effects: &[],
+            mechanism: StepMechanism::SemanticApi,
             run: Box::new(move || {
                 let reply = super::select::select_index::write(holder, verified_node);
-                deliver(reply).and_then(unchanged_is_ignored)
+                deliver(reply)
+                    .map(select_route::state_write_is_unproven)
+                    .and_then(unchanged_is_ignored)
             }),
         });
     }
     if own_verb {
         rungs.insert(
             0,
-            Rung {
+            ChainRung {
                 label: SELECT_VERB_LABEL,
+                effects: &[],
+                mechanism: StepMechanism::SemanticApi,
                 run: Box::new(|| {
                     select_verb::deliver(
                         resolve_verb(names, verbs).is_some_and(|index| {
@@ -268,18 +252,14 @@ fn select_through(
     if rungs.is_empty() {
         return Err(no_route());
     }
-    let def = ChainDef {
-        action: action.name(),
-        suggestion: SELECT_SUGGESTION,
-    };
-    execute_chain(&def, &mut rungs, target.deadline)
+    run_semantic_chain(&action, &mut rungs, target.deadline, SELECT_SUGGESTION)
 }
 
 pub(super) fn unchanged_is_ignored(
     outcome: DeliveryOutcome,
 ) -> Result<DeliveryOutcome, AdapterError> {
     match outcome {
-        DeliveryOutcome::Delivered(Observed::Unchanged) => Err(AdapterError::new(
+        DeliveryOutcome::Delivered(DeliveryObservation::Unverified) => Err(AdapterError::new(
             ErrorCode::ActionFailed,
             "The selection write was accepted but the requested choice was not observed",
         )
@@ -298,7 +278,7 @@ pub(super) fn no_route() -> AdapterError {
     )
 }
 
-pub(super) fn miss_error(miss: &Search<AtspiElement>) -> AdapterError {
+pub(crate) fn miss_error(miss: &Search<AtspiElement>) -> AdapterError {
     match miss {
         Search::Found(_) => AdapterError::internal("a found item is not a miss"),
         Search::Ambiguous => {
@@ -322,27 +302,20 @@ pub(crate) fn select(
     target: &Target<'_>,
     display_value: &str,
     pointer: Option<&dyn Pointer>,
+    may_take_focus: bool,
 ) -> Result<ActionResult, AdapterError> {
     let view = target.view()?;
-    if is_popup_dropdown(target, &view)? {
-        return select_in_popup(target, display_value);
-    }
-    if is_pointer_combo(&view) {
-        return select_in_pointer_combo(target, display_value, pointer);
-    }
-    let mut reader = BusReader {
-        bus: target.bus,
-        deadline: target.deadline,
-        inspected_role: None,
-    };
-    match search(&mut reader, target.element, display_value)? {
-        Search::Found(hit) => {
+    let mut reader = BusReader::of(target);
+    match select_route::classify_target(target, &view, &mut reader, display_value)? {
+        Route::Popup => select_in_popup(target, display_value, may_take_focus),
+        Route::PointerCombo => select_in_pointer_combo(target, display_value, pointer),
+        Route::Search(Search::Found(hit)) => {
             let container = if hit.own {
                 let own_names_verb = names_select_verb(&view);
                 if own_names_verb {
                     None
                 } else {
-                    selection_parent(&mut reader, target.element)?
+                    select_verb::selection_parent(&mut reader, target.element)?
                 }
             } else {
                 let combo = view.role() == Some(COMBO_BOX) && advertises_selection(&view);
@@ -368,7 +341,7 @@ pub(crate) fn select(
                     target,
                     &hit,
                     display_value,
-                    pointer.ok_or_else(select_pointer::pointer_required)?,
+                    pointer.ok_or_else(select_route::pointer_required)?,
                 );
             }
             after_unproven_index(
@@ -377,20 +350,20 @@ pub(crate) fn select(
                 |pointer| click_row(target, &hit, display_value, pointer),
             )
         }
-        miss => Err(miss_error(&miss)),
+        Route::Search(miss) => Err(miss_error(&miss)),
     }
 }
 
-pub(crate) mod select_exclusive;
-pub(super) mod select_identity;
-pub(super) mod select_index;
-pub(crate) mod select_pointer;
+pub(crate) mod select_index;
+pub(super) mod select_open;
 pub(super) mod select_pointer_combo;
 pub(crate) mod select_popup;
-pub(super) mod select_row;
-pub(crate) mod select_search;
-mod select_verb;
-pub(crate) mod select_verify;
+pub(crate) mod select_route;
+pub(crate) mod select_verb;
+
+#[cfg(test)]
+mod select_test_support;
+
 #[cfg(test)]
 #[path = "select_tests.rs"]
 mod tests;

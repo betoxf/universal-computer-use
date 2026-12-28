@@ -45,14 +45,6 @@ impl ObservationOps for UnknownHitCursorAdapter {
         self.inner.get_element_bounds(handle, deadline)
     }
 
-    fn get_live_actions(
-        &self,
-        handle: &NativeHandle,
-        deadline: crate::Deadline,
-    ) -> Result<Option<Vec<String>>, AdapterError> {
-        self.inner.get_live_actions(handle, deadline)
-    }
-
     fn hit_test(
         &self,
         _handle: &NativeHandle,

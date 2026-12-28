@@ -1,5 +1,6 @@
 use super::{
-    clamp_refresh, frame_interval, has_arrived, highlight_progress, rest_fade, reveal_progress,
+    clamp_refresh, effect_hold_ms, frame_interval, has_arrived, highlight_progress, rest_fade,
+    reveal_progress,
 };
 use std::time::Duration;
 
@@ -72,6 +73,15 @@ fn the_highlight_never_leaves_the_unit_range() {
 #[test]
 fn a_zero_hold_never_shows_the_highlight() {
     assert_eq!(highlight_progress(0, 0), 0.0);
+}
+
+/// A plain move or scroll sends a non-click effect with no target. With no
+/// outline to draw, the effect must not hold for one before the quiet clock starts.
+#[test]
+fn an_effect_with_no_highlight_to_draw_does_not_hold_one() {
+    assert_eq!(effect_hold_ms(false, true), 0);
+    assert_eq!(effect_hold_ms(true, false), 0);
+    assert_eq!(effect_hold_ms(true, true), 900);
 }
 
 /// The reveal starts at nothing, ends at full, and decelerates - an ease-out

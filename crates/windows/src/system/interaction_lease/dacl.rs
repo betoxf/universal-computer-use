@@ -1,133 +1,266 @@
-//! Authoring and reading back the lock directory's DACL: three
-//! `ACCESS_ALLOWED_ACE`s for `SYSTEM`, `BUILTIN\Administrators` and the
-//! token user, and nothing else. `SetSecurityInfo` is called with
-//! `PROTECTED_DACL_SECURITY_INFORMATION` so the directory does not also
-//! carry whatever inheritable ACEs its world-writable parent would
-//! otherwise hand it.
+//! The two DACL shapes the lease needs, and the read-back that decides whether
+//! a directory may be trusted.
+//!
+//! The lease folder and the lock file inside it belong to one account: `SYSTEM`,
+//! `BUILTIN\Administrators` and this token's user, and nobody else. Both are
+//! created `SE_DACL_PROTECTED`, so no ACE inherited from the profile directory
+//! above can ever reach them.
+//!
+//! The profile directory itself is not this code's to create or re-author, so it
+//! is only read: no account outside those same three may hold a right there that
+//! could delete the lease folder, create inside it, re-point it, or re-author it.
 
+use std::fs::File;
+use std::io::ErrorKind;
 use std::os::windows::io::AsRawHandle;
 
-use windows_sys::Win32::Foundation::HANDLE;
-use windows_sys::Win32::Security::Authorization::{SE_FILE_OBJECT, SetSecurityInfo};
+use windows_sys::Win32::Foundation::{GENERIC_ALL, GENERIC_WRITE, HANDLE, LocalFree};
+use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
 use windows_sys::Win32::Security::{
-    ACL, AddAccessAllowedAce, DACL_SECURITY_INFORMATION, GetAce, GetAclInformation, InitializeAcl,
-    PROTECTED_DACL_SECURITY_INFORMATION,
+    ACL, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, GetAce, GetAclInformation,
+    INHERIT_ONLY_ACE, OBJECT_INHERIT_ACE, SE_DACL_PROTECTED, SECURITY_DESCRIPTOR_RELATIVE,
+    WinCreatorOwnerRightsSid,
 };
-use windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
+use windows_sys::Win32::Storage::FileSystem::{
+    DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_ALL_ACCESS, FILE_DELETE_CHILD,
+    FILE_WRITE_ATTRIBUTES, WRITE_DAC, WRITE_OWNER,
+};
 
-use super::sid::SidBuffer;
+use super::sid::{self, SidBuffer};
+use crate::system::private_directory::{ProtectedAce, ProtectedAcl, ValidSid};
+use crate::system::private_file::owner;
 
 const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
-const ACL_HEADER_LEN: usize = 8;
+const ACCESS_DENIED_ACE_TYPE: u8 = 1;
 const ACE_FIXED_LEN: usize = 8;
+const ACCESS_MASK_OFFSET: usize = 4;
+const INHERIT_BOTH: u32 = CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE;
 
-/// Replaces the handle's DACL with exactly three allow-ACEs and protects it
-/// against inherited ACEs from the parent, on fresh creation only - an
-/// existing directory is validated, never rewritten, since repairing a
-/// directory this process may not own is not a reliable operation on
-/// Windows and a loud refusal is the safer failure.
-pub(super) fn author_protected_three_principal_dacl(
-    handle: &std::fs::File,
-    system: &SidBuffer,
-    administrators: &SidBuffer,
-    token_user: &SidBuffer,
-) -> std::io::Result<()> {
-    let principals = [system, administrators, token_user];
-    let acl_len = ACL_HEADER_LEN
-        + principals
-            .iter()
-            .map(|sid| ACE_FIXED_LEN + sid_len(sid))
-            .sum::<usize>();
-    let mut storage = vec![0_u64; acl_len.div_ceil(size_of::<u64>())];
-    let acl_ptr = storage.as_mut_ptr().cast::<ACL>();
-    if unsafe {
-        InitializeAcl(
-            acl_ptr,
-            acl_len as u32,
-            windows_sys::Win32::Security::ACL_REVISION,
-        )
-    } == 0
-    {
-        return Err(std::io::Error::last_os_error());
-    }
-    for sid in principals {
-        if unsafe {
-            AddAccessAllowedAce(
-                acl_ptr,
-                windows_sys::Win32::Security::ACL_REVISION,
-                FILE_ALL_ACCESS,
-                sid.as_psid(),
-            )
-        } == 0
-        {
-            return Err(std::io::Error::last_os_error());
-        }
-    }
-    let raw: HANDLE = handle.as_raw_handle();
+/// What the profile directory must not hand another account: the rights that
+/// delete the lease folder or what is inside it, create inside it, re-point it at
+/// a junction, or rewrite its DACL or owner.
+///
+/// `FILE_ADD_SUBDIRECTORY` and `FILE_WRITE_ATTRIBUTES` are both here because
+/// Windows lets `FSCTL_SET_REPARSE_POINT` through on either of them alone, which
+/// is what made a shared parent directory unanchorable.
+pub(super) const FOREIGN_MUTATION_ACCESS: u32 = DELETE
+    | FILE_DELETE_CHILD
+    | WRITE_DAC
+    | WRITE_OWNER
+    | FILE_ADD_FILE
+    | FILE_ADD_SUBDIRECTORY
+    | FILE_WRITE_ATTRIBUTES
+    | GENERIC_WRITE
+    | GENERIC_ALL;
+
+/// The per-user lease folder's DACL, applied at creation and inherited by the
+/// lock file created inside it.
+pub(super) fn leaf_directory_acl() -> std::io::Result<ProtectedAcl> {
+    let [system, administrators, token_user] = three_principals()?;
+    acl(&[
+        (system, FILE_ALL_ACCESS, INHERIT_BOTH),
+        (administrators, FILE_ALL_ACCESS, INHERIT_BOTH),
+        (token_user, FILE_ALL_ACCESS, INHERIT_BOTH),
+    ])
+}
+
+/// The lock file's DACL, applied at creation. A file has no children, so it
+/// carries no inheritance flags of its own.
+pub(super) fn lock_file_acl() -> std::io::Result<ProtectedAcl> {
+    let [system, administrators, token_user] = three_principals()?;
+    acl(&[
+        (system, FILE_ALL_ACCESS, 0),
+        (administrators, FILE_ALL_ACCESS, 0),
+        (token_user, FILE_ALL_ACCESS, 0),
+    ])
+}
+
+fn three_principals() -> std::io::Result<[&'static SidBuffer; 3]> {
+    Ok([
+        sid::well_known_system_sid()?,
+        sid::well_known_administrators_sid()?,
+        sid::process_token_user_sid()?,
+    ])
+}
+
+fn acl(entries: &[(&SidBuffer, u32, u32)]) -> std::io::Result<ProtectedAcl> {
+    let aces = entries
+        .iter()
+        .map(|(sid, access, inheritance)| {
+            Ok(ProtectedAce {
+                sid: ValidSid::new(sid.as_bytes())?,
+                access: *access,
+                inheritance: *inheritance,
+            })
+        })
+        .collect::<std::io::Result<Vec<_>>>()?;
+    ProtectedAcl::new(&aces)
+}
+
+/// One allow-ACE as the read-back sees it: the principal, the access it is
+/// granted, and its flags (inheritance, and whether it is inherit-only).
+pub(super) struct AceView {
+    pub(super) sid: SidBuffer,
+    pub(super) access: u32,
+    pub(super) flags: u32,
+}
+
+/// Runs `read` over the handle's DACL and its protected bit, freeing the
+/// descriptor afterwards.
+///
+/// The descriptor is the only allocation `GetSecurityInfo` owns here, so this is
+/// the one place that frees it, and the one place that decides a missing DACL is
+/// a refusal rather than an empty grant list.
+pub(super) fn with_dacl<R>(
+    handle: &File,
+    read: impl FnOnce(*const ACL, bool) -> std::io::Result<R>,
+) -> std::io::Result<R> {
+    let mut acl: *mut ACL = std::ptr::null_mut();
+    let mut descriptor: *mut core::ffi::c_void = std::ptr::null_mut();
     let status = unsafe {
-        SetSecurityInfo(
-            raw,
+        GetSecurityInfo(
+            handle.as_raw_handle() as HANDLE,
             SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            DACL_SECURITY_INFORMATION,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
-            acl_ptr,
+            &mut acl,
             std::ptr::null_mut(),
+            &mut descriptor,
         )
     };
     if status != 0 {
         return Err(std::io::Error::from_raw_os_error(status as i32));
     }
-    Ok(())
+    let result = if acl.is_null() {
+        Err(permission_denied("the lock directory has no DACL at all"))
+    } else {
+        protected(descriptor).and_then(|protected| read(acl, protected))
+    };
+    if !descriptor.is_null() {
+        unsafe { LocalFree(descriptor) };
+    }
+    result
 }
 
-fn sid_len(sid: &SidBuffer) -> usize {
-    unsafe { windows_sys::Win32::Security::GetLengthSid(sid.as_psid()) as usize }
+/// Whether the descriptor `with_dacl` allocated carries `SE_DACL_PROTECTED`.
+fn protected(descriptor: *const core::ffi::c_void) -> std::io::Result<bool> {
+    let relative = descriptor.cast::<SECURITY_DESCRIPTOR_RELATIVE>();
+    Ok(unsafe { (*relative).Control } & SE_DACL_PROTECTED != 0)
 }
 
-/// `true` only when every ACE on `acl` is an `ACCESS_ALLOWED_ACE` whose SID
-/// matches one of the three accepted principals - any other ACE type
-/// (deny, audit, a fourth principal) fails the read-back closed.
-///
-/// Both pointers are checked before they are read even though the Win32
-/// contract already promises them: `acl` because this takes a raw pointer and
-/// must hold on its own rather than on a caller that happens to check, and the
-/// per-ACE pointer because `GetAce` reporting success is a claim about the
-/// pointer rather than a proof of it. The read is the security check that
-/// decides whether the lock directory is trustworthy, so it fails closed on a
-/// pointer it cannot justify instead of dereferencing one.
-///
-/// The header is copied out as a fixed-size block rather than read field by
-/// field through the foreign pointer, so the size of every read is stated at
-/// the call site instead of being implied by the type being dereferenced.
-pub(super) fn dacl_grants_only(acl: *const ACL, accepted: &[&SidBuffer]) -> std::io::Result<bool> {
+/// Every allow-ACE of `acl`, refusing an entry that is not one so a deny or
+/// audit entry can never be read as consent.
+pub(super) fn aces(acl: *const ACL) -> std::io::Result<Vec<AceView>> {
+    read_aces(acl, false)
+}
+
+fn read_aces(acl: *const ACL, skip_denied: bool) -> std::io::Result<Vec<AceView>> {
     if acl.is_null() {
-        return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+        return Err(std::io::Error::from(ErrorKind::InvalidInput));
     }
     let count = ace_count(acl)?;
+    let mut views = Vec::with_capacity(count as usize);
     for index in 0..count {
-        let mut ace_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
-        if unsafe { GetAce(acl, index, &mut ace_ptr) } == 0 {
+        let mut ace: *mut core::ffi::c_void = std::ptr::null_mut();
+        if unsafe { GetAce(acl, index, &mut ace) } == 0 || ace.is_null() {
             return Err(std::io::Error::last_os_error());
-        }
-        if ace_ptr.is_null() {
-            return Err(std::io::Error::from(std::io::ErrorKind::InvalidData));
         }
         let mut header = [0_u8; ACE_FIXED_LEN];
         unsafe {
-            std::ptr::copy_nonoverlapping(ace_ptr.cast::<u8>(), header.as_mut_ptr(), header.len());
+            std::ptr::copy_nonoverlapping(ace.cast::<u8>(), header.as_mut_ptr(), header.len())
+        };
+        let size = u16::from_le_bytes([header[2], header[3]]) as usize;
+        if skip_denied && header[0] == ACCESS_DENIED_ACE_TYPE && size >= ACE_FIXED_LEN + 8 {
+            continue;
         }
-        let ace_type = header[0];
-        if ace_type != ACCESS_ALLOWED_ACE_TYPE {
-            return Ok(false);
+        if header[0] != ACCESS_ALLOWED_ACE_TYPE || size < ACE_FIXED_LEN + 8 {
+            return Err(permission_denied(
+                "the lock directory DACL carries an entry that is not an allow-grant",
+            ));
         }
-        let sid_ptr = unsafe { ace_ptr.cast::<u8>().add(ACE_FIXED_LEN) }.cast();
-        let sid = SidBuffer::copied_from_valid(sid_ptr)?;
-        if !accepted.iter().any(|candidate| candidate.matches(&sid)) {
-            return Ok(false);
+        let mask = [
+            header[ACCESS_MASK_OFFSET],
+            header[ACCESS_MASK_OFFSET + 1],
+            header[ACCESS_MASK_OFFSET + 2],
+            header[ACCESS_MASK_OFFSET + 3],
+        ];
+        let sid = unsafe {
+            SidBuffer::copied_from_valid_with_limit(
+                ace.cast::<u8>().add(ACE_FIXED_LEN).cast(),
+                size - ACE_FIXED_LEN,
+            )?
+        };
+        views.push(AceView {
+            sid,
+            access: u32::from_le_bytes(mask),
+            flags: u32::from(header[1]),
+        });
+    }
+    Ok(views)
+}
+
+/// Requires the lease folder's DACL to be protected and to name only `SYSTEM`,
+/// `BUILTIN\Administrators` and the token user. This code creates the folder
+/// alone, so the inherited shape has no legitimate meaning there.
+pub(super) fn require_leaf(acl: *const ACL, protected: bool) -> std::io::Result<()> {
+    if !protected {
+        return Err(permission_denied(
+            "the lock directory DACL is not protected, so inherited permissions can still reach it",
+        ));
+    }
+    require_lock_dacl(acl, protected)
+}
+
+/// Requires the lock file's DACL to carry only allow entries for `SYSTEM`,
+/// `BUILTIN\Administrators`, and the token user. Accepts both the explicitly
+/// protected lock file this code creates and one inherited from the verified
+/// `SE_DACL_PROTECTED` lease folder.
+pub(super) fn require_lock_dacl(acl: *const ACL, _protected: bool) -> std::io::Result<()> {
+    let accepted = three_principals()?;
+    for ace in aces(acl)? {
+        if !accepted.iter().any(|candidate| candidate.matches(&ace.sid)) {
+            return Err(permission_denied(
+                "the lock directory DACL grants a principal outside {SYSTEM, BUILTIN\\Administrators, token user}",
+            ));
         }
     }
-    Ok(true)
+    Ok(())
+}
+
+/// Requires that no allow-ACE effective on the object hands a principal outside
+/// `SYSTEM`, `BUILTIN\Administrators`, `OWNER RIGHTS` (whose owner is already
+/// verified trusted), and this token's owner-eligible SIDs any bit of
+/// [`FOREIGN_MUTATION_ACCESS`].
+///
+/// Deny-ACEs only restrict access and inherit-only ACEs apply only to newly
+/// created children (which this code creates `SE_DACL_PROTECTED`), so neither
+/// can grant a foreign account mutation rights on the profile directory itself.
+pub(super) fn require_no_foreign_mutation(
+    acl: *const ACL,
+    _protected: bool,
+) -> std::io::Result<()> {
+    let system = sid::well_known_system_sid()?;
+    let administrators = sid::well_known_administrators_sid()?;
+    let owner_rights = SidBuffer::well_known(WinCreatorOwnerRightsSid)?;
+    let current = owner::process_owner_eligible_sids()?;
+    for ace in read_aces(acl, true)? {
+        if ace.flags & INHERIT_ONLY_ACE != 0 || ace.access & FOREIGN_MUTATION_ACCESS == 0 {
+            continue;
+        }
+        if system.matches(&ace.sid)
+            || administrators.matches(&ace.sid)
+            || owner_rights.matches(&ace.sid)
+            || current.contains(&ace.sid)
+        {
+            continue;
+        }
+        return Err(permission_denied(
+            "the profile directory lets another account delete, create inside, or re-author this \
+             user's lease folder",
+        ));
+    }
+    Ok(())
 }
 
 fn ace_count(acl: *const ACL) -> std::io::Result<u32> {
@@ -144,4 +277,8 @@ fn ace_count(acl: *const ACL) -> std::io::Result<u32> {
         return Err(std::io::Error::last_os_error());
     }
     Ok(info.AceCount)
+}
+
+fn permission_denied(message: &'static str) -> std::io::Error {
+    std::io::Error::new(ErrorKind::PermissionDenied, message)
 }

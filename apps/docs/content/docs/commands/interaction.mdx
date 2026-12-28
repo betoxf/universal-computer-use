@@ -14,7 +14,7 @@ Every successful ref action returns an action report in `data`. This is a `click
 
 ```json
 {
-  "version": "2.6",
+  "version": "2.7",
   "ok": true,
   "command": "click",
   "data": {
@@ -60,7 +60,7 @@ When the target is already in the requested state, nothing is delivered and the 
 
 ## Wait budget
 
-Every command on this page takes `--timeout-ms MS` (default `5000`; `type` adds 30 ms per character), the budget for resolving the ref and waiting for the element to become actionable. Core polls the transient checks (`visible`, `stable`, `enabled`, and, for pointer delivery, `receives_events`) until they pass. The terminal checks (`supported_action`, `policy`, `editable`) cannot be fixed by waiting and fail at once. `--timeout-ms 0` tries once without polling.
+Every command on this page takes `--timeout-ms MS` (default `5000`; `type` adds 30 ms per character), the budget for resolving the ref and waiting for the element to become actionable. Core polls the transient checks (`visible`, `stable`, `enabled`, and, for pointer delivery, `receives_events`) until they pass. The terminal checks (`foreground`, `supported_action`, `policy`, `editable`) cannot be fixed by waiting and fail at once. `foreground` fails alone, before any other check, when the platform reports that the action opens a popup, menu or dialog that takes the foreground and the policy forbids it. `--timeout-ms 0` tries once without polling.
 
 A failed check list appears in `error.details.checks`, each with a `status` of `pass`, `fail`, or `unknown` and a `reason`. This is `double-click` on a text entry without `--headed`:
 
@@ -178,6 +178,8 @@ printf '%s' 'hello' | agent-desktop type @s8f3k2p9:e2 --stdin
 
 The action timeout starts after the input ends; it doesn't limit this wait. Empty input and all line breaks are kept, including a final newline. Use `printf '%s'` to avoid adding one. Input must be valid UTF-8 without NUL bytes (`\0`). The limits are 10,000 bytes for `type` and 128 KiB for `set-value`.
 
+`--stdin` uses the bytes it receives, so a trailing newline becomes part of the text. `printf '%s'` sends none. PowerShell adds a line ending to a piped string; to send exact text on Windows, redirect a file in `cmd`: `cmd /c "agent-desktop set-value @s8f3k2p9:e2 --stdin < text.txt"`.
+
 Provide either `--stdin` or a command-line value. To enter the text `--stdin`, put it after `--`: `agent-desktop type @s8f3k2p9:e2 -- --stdin`. Batch uses the JSON `text` or `value` field, which puts the text in process arguments. Run secret steps as separate `--stdin` commands.
 
 `--stdin` keeps text out of process arguments and omits observed `value` fields from JSON results, including `post_state.value`. Other app text and screenshot artifacts aren't redacted.
@@ -194,7 +196,21 @@ Provide either `--stdin` or a command-line value. To enter the text `--stdin`, p
 }
 ```
 
-`--interval-ms` types at a steady pace inside one command. A keystroke is one character together with the combining marks, emoji modifiers, and joined characters drawn with it, and CR LF counts as one. The first keystroke runs as a full ref action, and a headed one also focuses the target's window. The rest go to the same element, each taking the interaction lease only while it is delivered, so other agents can act between keystrokes. A headed keystroke is posted only while the target's process and focused element are unchanged, so a burst that loses focus stops with an error. The result adds `keystrokes` and `interval_ms`, and its `post_state` reads the field after the last keystroke. It stays `delivered_verified` only when that read shows the whole text; otherwise it is `delivered_unverified` with `verification_reason` set to `postcondition_mismatch`, `insufficient_evidence` (the text went in part way through the field), or `final_read_failed` (with no `post_state`). A `--wait-for` condition is waited on once, after the last keystroke. A failure after the first keystroke carries `details.typed_keystrokes` and `details.keystrokes` with a `delivered_unverified` disposition, because part of the text landed.
+By default `type` paces each chunk (up to 32 UTF-16 code units) by reading the field back, and reports `details.typing` (`chunks`, `confirmed_units`, `echo`, and `p50_echo_ms`; see [JSON output](/desktop/json-output#typing-details)). When a chunk leaves an observed prefix with a collapsed caret at its end, `type` retypes the unmatched tail once; on rewrites it stops without retyping.
+
+<table>
+  <thead>
+    <tr><th><code>details.typing.echo</code></th><th>Meaning</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>confirmed</code></td><td>Every chunk echoed as sent; <code>chunks</code> counts initial sends and <code>p50_echo_ms</code> is the median initial-send echo latency.</td></tr>
+    <tr><td><code>contradicted</code></td><td>The field holds rewritten text (autocorrect, autocomplete, or IME). No retype; result stays <code>delivered_unverified</code>.</td></tr>
+    <tr><td><code>dropped</code></td><td>Text stayed missing after one tail retype. Fails with <code>TEXT_DROPPED</code> (<code>delivered_unverified</code>) and confirmed UTF-16 length in <code>details</code>; read the field first and retype only what is still missing.</td></tr>
+    <tr><td><code>unavailable</code></td><td>Echo readback was not used or the field could not be read back (password, canvas, terminal, or one-shot semantic write). Unreadable fields stay <code>delivered_unverified</code>; one-shot semantic writes still run standard postcondition readback and can return <code>delivered_verified</code>.</td></tr>
+  </tbody>
+</table>
+
+`--interval-ms` keeps fixed-interval keystroke typing instead of echo-pacing: it types at a steady pace inside one command. A keystroke is one character together with the combining marks, emoji modifiers, and joined characters drawn with it, and CR LF counts as one. The first keystroke runs as a full ref action, and a headed one also focuses the target's window. The rest go to the same element, each taking the interaction lease only while it is delivered, so other agents can act between keystrokes. A headed keystroke is posted only while the target's process and focused element are unchanged, so a burst that loses focus stops with an error. The result adds `keystrokes` and `interval_ms`, and its `post_state` reads the field after the last keystroke. It stays `delivered_verified` only when that read shows the whole text; otherwise it is `delivered_unverified` with `verification_reason` set to `postcondition_mismatch`, `insufficient_evidence` (the text went in part way through the field), or `final_read_failed` (with no `post_state`). A `--wait-for` condition is waited on once, after the last keystroke. A failure after the first keystroke carries `details.typed_keystrokes` and `details.keystrokes` with a `delivered_unverified` disposition, because part of the text landed.
 
 ```bash
 agent-desktop type @s8f3k2p9:e2 "hello world" --interval-ms 60
@@ -243,7 +259,7 @@ Sets keyboard focus on an element without clicking it.
 agent-desktop --headed focus <REF> [--timeout-ms MS]
 ```
 
-Moving focus can change the foreground, so headless it returns `POLICY_DENIED` on Windows and Linux:
+Moving focus can change the foreground, so headless it returns `POLICY_DENIED` on Windows and Linux. On macOS, writing `AXFocused` moves focus only inside the target app, so `focus` is headless there:
 
 ```json
 {
@@ -254,7 +270,7 @@ Moving focus can change the foreground, so headless it returns `POLICY_DENIED` o
 }
 ```
 
-On Linux, a GTK4 app rejects the call with cause `grab_focus_rejected`; use [`focus-window`](/desktop/commands/app-window#focus-window) for its window.
+On Linux, a GTK4 app rejects the call with cause `grab_focus_rejected`; use [`focus-window`](/desktop/commands/app-window#focus-window) with `--headed` for its window.
 
 ## select
 
@@ -268,6 +284,8 @@ agent-desktop select <REF> <VALUE> [--timeout-ms MS]
 agent-desktop select @s30sxlstqzdq8x:e21 Middle
 ```
 
+On a tab, `VALUE` is the tab's name. The match is on display text, so a position does not select it.
+
 ```json
 {
   "action": "select",
@@ -280,7 +298,7 @@ agent-desktop select @s30sxlstqzdq8x:e21 Middle
 
 If the control already shows the value, nothing is delivered. A combo box whose accessible name is its current value gets a new identity when the value changes, so the old ref returns `STALE_REF` afterward: find the control again before the next action.
 
-Platform limits: on macOS, dismiss any open menu first. On Linux, a Qt combo refuses headless with `details.kind: pointer_required`, and a GTK4 list refuses with `selection_index_unproven`. See the platform pages.
+Platform limits: on macOS, `select` through a menu needs `--headed`, and a menu that another control opened must be dismissed first. On Linux, a Qt combo refuses headless with `details.kind: pointer_required`, and a GTK4 list refuses with `selection_index_unproven`. See the platform pages.
 
 ## toggle
 
@@ -290,7 +308,7 @@ Flips a checkbox or switch. Prefer [`check`](#check) and [`uncheck`](#uncheck), 
 agent-desktop toggle <REF> [--timeout-ms MS]
 ```
 
-The readback requires the checked state to have changed, and `post_state.states` shows the result. An unreadable or indeterminate state returns `ACTION_FAILED`, and a role that cannot be checked returns `ACTION_NOT_SUPPORTED`.
+The readback requires the checked state to have changed, and `post_state.states` shows the result. An unreadable or indeterminate state returns `ACTION_FAILED`, and a role that cannot be checked returns `ACTION_NOT_SUPPORTED`. On Linux, a checkbox with no accessibility action, such as a GTK4 check button, changes only by a pointer click: with `--headed` on X11 the click is sent and the state read back, and a headless request returns `POLICY_DENIED` with `details.kind: pointer_required` and sends nothing.
 
 ## check
 

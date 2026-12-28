@@ -11,13 +11,13 @@ const STATE_DIR_NAME: &str = ".agent-desktop";
 pub fn validate_state_root_env() -> Result<(), AppError> {
     let override_active = crate::refs::home_override_active();
     let env_value = std::env::var_os(AGENT_DESKTOP_HOME_ENV).map(PathBuf::from);
-    validate_state_root_env_value(override_active, env_value, is_owned_by_current_user)
+    validate_state_root_env_value(override_active, env_value, directory_owned_by_current_user)
 }
 
 fn validate_state_root_env_value(
     override_active: bool,
     env_value: Option<PathBuf>,
-    owned_by_current_user: impl Fn(&std::fs::Metadata) -> bool,
+    owned_by_current_user: impl Fn(&Path, &std::fs::Metadata) -> std::io::Result<bool>,
 ) -> Result<(), AppError> {
     if override_active {
         return Ok(());
@@ -36,7 +36,7 @@ pub(crate) fn resolve_configured_state_root() -> Result<PathBuf, AppError> {
         override_active,
         env_value,
         home_fallback,
-        is_owned_by_current_user,
+        directory_owned_by_current_user,
     )
 }
 
@@ -44,7 +44,7 @@ fn resolve_state_root(
     override_active: bool,
     env_value: Option<PathBuf>,
     home_fallback: Option<PathBuf>,
-    owned_by_current_user: impl Fn(&std::fs::Metadata) -> bool,
+    owned_by_current_user: impl Fn(&Path, &std::fs::Metadata) -> std::io::Result<bool>,
 ) -> Result<PathBuf, AppError> {
     if !override_active && let Some(env_path) = env_value {
         validate_env_root(&env_path, &owned_by_current_user)?;
@@ -57,7 +57,7 @@ fn resolve_state_root(
 
 fn validate_env_root(
     path: &Path,
-    owned_by_current_user: &dyn Fn(&std::fs::Metadata) -> bool,
+    owned_by_current_user: &dyn Fn(&Path, &std::fs::Metadata) -> std::io::Result<bool>,
 ) -> Result<(), AppError> {
     if path.as_os_str().is_empty() {
         return Err(AppError::invalid_input_with_suggestion(
@@ -94,16 +94,23 @@ fn validate_env_root(
                     "Remove the file at this path or choose a different AGENT_DESKTOP_HOME.",
                 ));
             }
-            if !owned_by_current_user(&meta) {
-                return Err(AppError::invalid_input_with_suggestion(
+            match owned_by_current_user(path, &meta) {
+                Ok(true) => Ok(()),
+                Ok(false) => Err(AppError::invalid_input_with_suggestion(
                     format!(
                         "AGENT_DESKTOP_HOME is owned by a different user: '{}'",
                         path.display()
                     ),
                     "Choose a directory you own for AGENT_DESKTOP_HOME.",
-                ));
+                )),
+                Err(error) => Err(AppError::invalid_input_with_suggestion(
+                    format!(
+                        "Cannot verify the owner of AGENT_DESKTOP_HOME '{}': {error}",
+                        path.display()
+                    ),
+                    "Choose a directory you own, such as one under your user profile, for AGENT_DESKTOP_HOME.",
+                )),
             }
-            Ok(())
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(AppError::invalid_input_with_suggestion(
@@ -116,16 +123,41 @@ fn validate_env_root(
     }
 }
 
+/// Whether this user owns the state-root directory, as the installed
+/// private-file operations answer it. With none installed, a platform that
+/// cannot read an owner refuses rather than assuming ownership.
+pub(crate) fn directory_owned_by_current_user(
+    path: &Path,
+    meta: &std::fs::Metadata,
+) -> std::io::Result<bool> {
+    crate::storage::private_file_ops::with_active_ops(|ops| {
+        ops.directory_owned_by_current_user(path, meta)
+    })
+}
+
 #[cfg(unix)]
-pub(crate) fn is_owned_by_current_user(meta: &std::fs::Metadata) -> bool {
+pub(crate) fn portable_directory_owner_matches(
+    _path: &Path,
+    meta: &std::fs::Metadata,
+) -> std::io::Result<bool> {
     use std::os::unix::fs::MetadataExt;
-    meta.uid() == unsafe { libc::getuid() }
+    Ok(meta.uid() == unsafe { libc::getuid() })
 }
 
 #[cfg(not(unix))]
-pub(crate) fn is_owned_by_current_user(_meta: &std::fs::Metadata) -> bool {
-    true
+pub(crate) fn portable_directory_owner_matches(
+    _path: &Path,
+    _meta: &std::fs::Metadata,
+) -> std::io::Result<bool> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "no platform directory owner check is installed",
+    ))
 }
+
+#[cfg(test)]
+#[path = "state_root_owner_tests.rs"]
+mod owner_tests;
 
 #[cfg(test)]
 mod tests {
@@ -133,8 +165,8 @@ mod tests {
     use crate::refs::refs_test_support::TempDir;
     use std::fs;
 
-    fn always_owned(_meta: &std::fs::Metadata) -> bool {
-        true
+    fn always_owned(_path: &Path, _meta: &std::fs::Metadata) -> std::io::Result<bool> {
+        Ok(true)
     }
 
     #[test]
@@ -285,7 +317,7 @@ mod tests {
             false,
             Some(dir.path().to_path_buf()),
             Some(PathBuf::from("/home/example-user")),
-            |_meta| false,
+            |_path, _meta| Ok(false),
         )
         .expect_err("owner predicate reports mismatch");
         assert_eq!(err.code(), "INVALID_ARGS");

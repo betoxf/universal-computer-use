@@ -3,11 +3,11 @@ use std::time::Duration;
 use agent_desktop_core::{AdapterError, Deadline, DeliverySemantics, ErrorCode};
 use serde_json::json;
 
-use super::anchor::Anchor;
 use super::identity::ShellRoot;
+use super::kinds::Anchor;
+use super::kinds::Located;
 use super::light::{Light, LiveNodes, Nodes};
-use super::located::Located;
-use super::search::{Visit, walk};
+use super::search::{Visit, walk, walk_showing};
 use crate::system::SharedBus;
 use crate::tree::AtspiElement;
 use crate::tree::vocabulary::role_numbers::{LABEL, PUSH_BUTTON, TOGGLE_BUTTON};
@@ -37,6 +37,14 @@ fn unproven(anchor: Anchor) -> AdapterError {
     .with_disposition(DeliverySemantics::not_delivered())
 }
 
+pub(crate) fn is_container_unproven(error: &AdapterError) -> bool {
+    error.code == ErrorCode::ActionNotSupported
+        && error
+            .details
+            .as_ref()
+            .is_some_and(|details| details["kind"] == "shell_container_unproven")
+}
+
 fn lost_a_node(anchor: Anchor) -> AdapterError {
     unproven(anchor)
         .with_suggestion("Retry the command; the shell tree changed while it was read")
@@ -59,9 +67,9 @@ fn locate_in<N: Nodes>(
             });
         }
         Anchor::Landmark(Landmark::MessageList) => {
-            let walked = walk(nodes, &start, deadline, &|_| false)?;
+            let walked = walk_showing(nodes, &start, deadline)?;
             (
-                lists(&walked.visits),
+                read_in_full(nodes, lists(&walked.visits))?,
                 walked.complete,
                 "Several shell containers have the requested role chain",
             )
@@ -115,6 +123,21 @@ fn lists(visits: &[Visit]) -> Vec<Light> {
     found
         .into_iter()
         .map(|index| visits[index].light.clone())
+        .collect()
+}
+
+/// A structure read leaves a node's name, extents and state empty, so the
+/// containers a rule named are read again in full before they are reported.
+/// A container that left the tree between the two reads is a lost node.
+fn read_in_full<N: Nodes>(nodes: &N, found: Vec<Light>) -> Result<Vec<Light>, AdapterError> {
+    found
+        .iter()
+        .map(|light| match nodes.read(&light.element) {
+            Err(error) if error.code == ErrorCode::ElementNotFound => {
+                Err(lost_a_node(Anchor::Landmark(Landmark::MessageList)))
+            }
+            other => other,
+        })
         .collect()
 }
 

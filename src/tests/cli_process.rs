@@ -232,21 +232,6 @@ fn agent_identity_flag_overrides_environment_and_rejects_invalid_ids() {
     assert_eq!(response["error"]["code"], "INVALID_ARGS");
 }
 
-#[cfg(unix)]
-fn create_private_dir(dir: &std::path::Path) {
-    use std::os::unix::fs::DirBuilderExt;
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)
-        .expect("create state root");
-}
-
-#[cfg(not(unix))]
-fn create_private_dir(dir: &std::path::Path) {
-    std::fs::create_dir_all(dir).expect("create state root");
-}
-
 fn unique_temp_dir(prefix: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "agent-desktop-{prefix}-{}-{}",
@@ -256,7 +241,7 @@ fn unique_temp_dir(prefix: &str) -> std::path::PathBuf {
             .map(|d| d.as_nanos())
             .unwrap_or(0)
     ));
-    create_private_dir(&dir);
+    support::create_private_dir(&dir);
     dir
 }
 

@@ -1,16 +1,26 @@
 mod adapter;
 pub(crate) mod app;
 pub(crate) mod appkit_bridge;
+pub(crate) mod caller;
 pub(crate) mod cocoa_runtime;
 pub(crate) mod cursor_overlay;
 pub(crate) mod display;
 pub(crate) mod display_work_area;
+pub(crate) mod escape_popup;
 pub(crate) mod focus;
 pub(crate) mod focus_bridge;
+pub(crate) mod interaction_lock_root;
 pub(crate) mod key_dispatch;
 pub(crate) mod launch;
 pub(crate) mod launch_callback_result;
 pub(crate) mod launch_completion;
+#[cfg(target_os = "macos")]
+pub(crate) mod launch_frontmost;
+#[cfg(target_os = "macos")]
+pub(crate) mod launch_plan;
+pub(crate) mod launch_settled;
+pub(crate) mod launch_target_verifier;
+pub(crate) mod launch_window;
 pub(crate) mod launch_workspace;
 pub(crate) mod permissions;
 pub(crate) mod process;

@@ -1,5 +1,5 @@
 use agent_desktop_core::{
-    AdapterError, Deadline, DeliverySemantics, ErrorCode, InteractionPolicy, MouseButton,
+    AdapterError, Deadline, DeliverySemantics, Effect, ErrorCode, InteractionPolicy, MouseButton,
     MouseEvent, MouseEventKind, Point,
 };
 
@@ -17,15 +17,17 @@ pub(crate) fn click_via_bounds(
     policy: InteractionPolicy,
     deadline: Deadline,
 ) -> Result<(), AdapterError> {
-    if !policy.allow_cursor_move || !policy.allow_focus_steal {
-        return Err(AdapterError::policy_denied_for_policy(
-            "Physical click fallback is disabled by the current interaction policy",
+    for effect in [Effect::FocusSteal, Effect::CursorMove] {
+        crate::actions::background_effect::require(
             policy,
-        ));
+            effect,
+            "physical pointer input",
+            "physical_input",
+        )?;
     }
     let prepared =
         crate::actions::physical_target::PreparedPhysicalTarget::prepare(element, deadline)?;
-    let read_deadline = crate::tree::locator_deadline::from_operation(deadline)?;
+    let read_deadline = deadline;
     let bounds = crate::tree::element_bounds::read_bounds_with_deadline(element, read_deadline)?
         .ok_or_else(|| {
             AdapterError::new(ErrorCode::ActionFailed, "Element has no readable bounds")
@@ -34,7 +36,7 @@ pub(crate) fn click_via_bounds(
     if bounds.width <= 0.0 || bounds.height <= 0.0 {
         return Err(
             AdapterError::new(ErrorCode::ActionFailed, "Element has zero-size bounds")
-                .with_suggestion("Element may be hidden or off-screen. Try 'scroll-to' first."),
+                .with_suggestion("Element has no visible area. Open the tab, menu or disclosure that holds it, or run 'scroll-to' if it is in a scrolled area, then take a fresh snapshot."),
         );
     }
     let point = delivery_point(bounds, click.verified_point.as_ref())?;

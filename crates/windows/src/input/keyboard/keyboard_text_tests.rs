@@ -9,7 +9,7 @@ fn ample_deadline() -> Deadline {
 #[test]
 fn text_chunks_preserve_unicode_without_splitting_surrogates() {
     let text = format!("{}😀tail", "a".repeat(TEXT_CHUNK_UTF16 - 1));
-    let chunks = text_chunks(&text, None).unwrap();
+    let chunks = text_chunks(&text).unwrap();
     let roundtrip = String::from_utf16(&chunks.concat()).unwrap();
 
     assert_eq!(roundtrip, text);
@@ -17,9 +17,23 @@ fn text_chunks_preserve_unicode_without_splitting_surrogates() {
 }
 
 #[test]
+fn a_posted_chunk_drops_the_line_feed_of_a_crlf_pair() {
+    sink::reset();
+
+    post_chunk("a\r\nb").expect("the chunk posts");
+
+    let downs: Vec<u16> = sink::recorded()
+        .iter()
+        .filter(|event| event.flags == KEYEVENTF_UNICODE)
+        .map(|event| event.scan)
+        .collect();
+    assert_eq!(downs, "a\rb".encode_utf16().collect::<Vec<_>>());
+}
+
+#[test]
 fn text_budget_rejects_unbounded_payloads() {
     let text = "x".repeat(MAX_TEXT_UTF16 + 1);
-    let error = text_chunks(&text, None).expect_err("oversized text must fail before SendInput");
+    let error = text_chunks(&text).expect_err("oversized text must fail before SendInput");
 
     assert_eq!(error.code, ErrorCode::InvalidArgs);
 }
@@ -127,7 +141,7 @@ fn crlf_posts_one_line_break() {
 
 #[test]
 fn lone_lf_and_lone_cr_are_posted_unchanged() {
-    let chunks = text_chunks("a\nb\rc\n\rd", None).unwrap();
+    let chunks = text_chunks("a\nb\rc\n\rd").unwrap();
 
     assert_eq!(
         String::from_utf16(&chunks.concat()).unwrap(),
@@ -138,11 +152,11 @@ fn lone_lf_and_lone_cr_are_posted_unchanged() {
 #[test]
 fn crlf_across_a_chunk_boundary_still_posts_one_line_break() {
     let text = format!("{}\r\ntail", "a".repeat(TEXT_CHUNK_UTF16 - 1));
-    let chunks = text_chunks(&text, None).unwrap();
+    let chunks = text_chunks(&text).unwrap();
 
     let expected = format!("{}\rtail", "a".repeat(TEXT_CHUNK_UTF16 - 1));
     assert_eq!(String::from_utf16(&chunks.concat()).unwrap(), expected);
-    assert_eq!(planned_chunk_count(&text).unwrap(), chunks.len());
+    assert_eq!(planned_chunks(&text).unwrap(), chunks.len());
 }
 
 #[test]

@@ -1,21 +1,25 @@
+use std::sync::Arc;
+
 use agent_desktop_core::{AdapterError, Deadline, ErrorCode, NativeHandle, tree::state};
 use futures_util::future::join3;
 use zbus::Connection;
 use zbus::zvariant::{OwnedValue, Value};
 
-use super::scroll_crawl::{Crawl, orientation_of, role_of};
-use super::scroll_find_bar::{Orientation, Site, choose_bar};
-use super::scroll_into_view::{BarFound, Geometry, ScrollPort, View};
-use super::scroll_plan::{Axis, BarRange};
-use crate::actions::context::Target;
+use super::scroll_plan::{Axis, BarRange, Crawl, orientation_of, role_of};
+use super::scroll_ref::{BarFound, Geometry, View};
+use super::scroll_wrap::{Orientation, Site, choose_bar};
+use crate::actions::call::Target;
 use crate::actions::write::mutation::{WriteKind, WriteReply};
 use crate::actions::write::write_call::{Call, invoke};
-use crate::system::process::toolkit_id::ToolkitId;
-use crate::system::window::window_filter::frame_state;
-use crate::system::x11::stacking::stacking_source::StackingSource;
-use crate::system::x11::{DisplayReader, X11Client, X11State};
+use crate::system::display::session_capabilities::SessionCapabilities;
+use crate::system::window::surface_state::frame_state;
+use crate::system::x11::stacking::types::StackingSource;
+use crate::system::x11::{ClientList, DisplayReader, X11Client, X11Read};
 use crate::system::{PROPERTIES_INTERFACE, SharedBus, within};
+use crate::tree::interfaces::VALUE_INTERFACE;
 use crate::tree::live_read::live_offscreen::toolkit_of;
+use crate::tree::placement::extents::aimable;
+use crate::tree::properties::toolkit_id::ToolkitId;
 use crate::tree::surfaces::window_extents::read_window_extents;
 use crate::tree::vocabulary::role_numbers::SCROLL_BAR;
 use crate::tree::{
@@ -23,16 +27,16 @@ use crate::tree::{
     read_node,
 };
 
-const VALUE_INTERFACE: &str = "org.a11y.atspi.Value";
 const TOP_LEFT: u32 = 0;
 
 /// The accessibility-bus side of a scroll: reads the target, calls
 /// `ScrollTo`, finds the scroll bar and writes its `Value`.
 pub(crate) struct BusPort<'a> {
     bus: &'a SharedBus,
+    caps: &'a Arc<SessionCapabilities>,
     handle: &'a NativeHandle,
     element: &'a AtspiElement,
-    deadline: Deadline,
+    pub(super) deadline: Deadline,
     bar: Option<AtspiElement>,
     crawl: Option<Crawl>,
 }
@@ -40,12 +44,14 @@ pub(crate) struct BusPort<'a> {
 impl<'a> BusPort<'a> {
     pub(crate) fn new(
         bus: &'a SharedBus,
+        caps: &'a Arc<SessionCapabilities>,
         handle: &'a NativeHandle,
         element: &'a AtspiElement,
         deadline: Deadline,
     ) -> Self {
         Self {
             bus,
+            caps,
             handle,
             element,
             deadline,
@@ -83,8 +89,10 @@ impl<'a> BusPort<'a> {
     }
 
     fn every_window_hidden(&self) -> bool {
-        match DisplayReader.clients_within(self.deadline) {
-            X11State::Ready { clients, .. } => every_window_hidden(&clients, self.element.pid()),
+        match DisplayReader::new(self.caps).clients_within(self.deadline) {
+            X11Read::Ready(ClientList { clients, .. }) => {
+                every_window_hidden(&clients, self.element.pid())
+            }
             _ => false,
         }
     }
@@ -132,7 +140,7 @@ impl<'a> BusPort<'a> {
                 break;
             }
             let rect = read_window_extents(bus, &crawl.nodes[siblings[at]].0, deadline);
-            if let Some(rect) = rect.filter(|rect| positive(*rect)) {
+            if let Some(rect) = rect.filter(|rect| aimable(*rect)) {
                 return Ok(Some((place as i64 - at as i64, rect)));
             }
         }
@@ -187,15 +195,11 @@ pub(crate) fn every_window_hidden(clients: &[X11Client], pid: u32) -> bool {
     !own.is_empty() && own.iter().all(|client| client.hidden)
 }
 
-fn positive(rect: Extents) -> bool {
-    rect.width > 0 && rect.height > 0 && rect.x != i32::MIN && rect.y != i32::MIN
-}
-
 async fn role_is_bar(connection: &Connection, element: &AtspiElement) -> bool {
     role_of(connection, element).await == SCROLL_BAR
 }
 
-async fn number(connection: &Connection, bar: &AtspiElement, name: &str) -> Option<f64> {
+pub(crate) async fn number(connection: &Connection, bar: &AtspiElement, name: &str) -> Option<f64> {
     let reply = connection
         .call_method(
             Some(bar.bus_name()),
@@ -213,13 +217,13 @@ async fn number(connection: &Connection, bar: &AtspiElement, name: &str) -> Opti
         .filter(|number| number.is_finite())
 }
 
-impl ScrollPort for BusPort<'_> {
-    fn toolkit(&mut self) -> ToolkitId {
+impl BusPort<'_> {
+    pub(crate) fn toolkit(&mut self) -> ToolkitId {
         toolkit_of(self.bus, self.element, self.deadline)
     }
 
-    fn view(&mut self) -> Result<View, AdapterError> {
-        let Some(read) = get_live_state(self.bus, self.handle, self.deadline)? else {
+    pub(crate) fn view(&mut self) -> Result<View, AdapterError> {
+        let Some(read) = get_live_state(self.bus, self.caps, self.handle, self.deadline)? else {
             return Ok(View {
                 offscreen: None,
                 hidden: false,
@@ -231,6 +235,7 @@ impl ScrollPort for BusPort<'_> {
             && super::scroll_plan::viewport_clipped(
                 &crate::tree::live_read::live_offscreen::placement(
                     self.bus,
+                    self.caps,
                     self.element,
                     self.deadline,
                 ),
@@ -243,7 +248,7 @@ impl ScrollPort for BusPort<'_> {
             .with_disposition(agent_desktop_core::DeliverySemantics::not_delivered()));
         }
         let bounds_provable = read.offscreen == Some(true)
-            || get_element_bounds(self.bus, self.handle, self.deadline)?.is_some();
+            || get_element_bounds(self.bus, self.caps, self.handle, self.deadline)?.is_some();
         Ok(View {
             offscreen: read.offscreen,
             hidden: read.states.iter().any(|token| token == state::HIDDEN),
@@ -252,23 +257,27 @@ impl ScrollPort for BusPort<'_> {
         })
     }
 
-    fn observe(&mut self) -> Result<Option<bool>, AdapterError> {
-        match get_live_state(self.bus, self.handle, self.deadline) {
+    pub(crate) fn observe(&mut self) -> Result<Option<bool>, AdapterError> {
+        match get_live_state(self.bus, self.caps, self.handle, self.deadline) {
             Ok(read) => Ok(read.and_then(|read| read.offscreen)),
             Err(error) if error.code == ErrorCode::Timeout => Ok(None),
             Err(error) => Err(error),
         }
     }
 
-    fn scroll_to(&mut self) -> Result<bool, AdapterError> {
-        let target = Target {
+    fn target<'t>(&'t self, handle: &'t NativeHandle, element: &'t AtspiElement) -> Target<'t> {
+        Target {
             bus: self.bus,
-            handle: self.handle,
-            element: self.element,
+            caps: self.caps,
+            handle,
+            element,
             deadline: self.deadline,
-        };
+        }
+    }
+
+    pub(crate) fn scroll_to(&mut self) -> Result<bool, AdapterError> {
         invoke(
-            &target,
+            &self.target(self.handle, self.element),
             Call {
                 interface: COMPONENT_INTERFACE,
                 method: "ScrollTo",
@@ -279,10 +288,10 @@ impl ScrollPort for BusPort<'_> {
         .map(|reply| reply == WriteReply::Done)
     }
 
-    fn geometry(&mut self) -> Result<Geometry, AdapterError> {
+    pub(crate) fn geometry(&mut self) -> Result<Geometry, AdapterError> {
         let (bus, deadline) = (self.bus, self.deadline);
         let target = read_window_extents(bus, self.element, deadline);
-        let positioned = target.is_some_and(positive);
+        let positioned = target.is_some_and(aimable);
         Ok(Geometry {
             target,
             container: self
@@ -297,7 +306,7 @@ impl ScrollPort for BusPort<'_> {
         })
     }
 
-    fn find_bar(&mut self, axis: Axis) -> Result<BarFound, AdapterError> {
+    pub(crate) fn find_bar(&mut self, axis: Axis) -> Result<BarFound, AdapterError> {
         let has_container = self.element.scroll_container().is_some();
         let mut found = self.bar_in_container(axis)?;
         if found.is_none() {
@@ -318,13 +327,13 @@ impl ScrollPort for BusPort<'_> {
         Ok(BarFound::Found { extents })
     }
 
-    fn range(&mut self) -> Result<Option<BarRange>, AdapterError> {
+    pub(crate) fn range(&mut self) -> Result<Option<BarRange>, AdapterError> {
         let Some(bar) = self.bar.as_ref() else {
             return Ok(None);
         };
         let connection = self.connection()?;
         let (min, max, current) = within(self.deadline, async {
-            if !crate::tree::properties::interface_support::supports(
+            if !crate::tree::properties::interface_reads::supports(
                 connection.inner(),
                 bar,
                 VALUE_INTERFACE,
@@ -349,7 +358,7 @@ impl ScrollPort for BusPort<'_> {
         })
     }
 
-    fn write(&mut self, value: f64) -> Result<(), AdapterError> {
+    pub(crate) fn write(&mut self, value: f64) -> Result<(), AdapterError> {
         let Some(bar) = self.bar.as_ref() else {
             return Err(AdapterError::new(
                 ErrorCode::Internal,
@@ -357,14 +366,8 @@ impl ScrollPort for BusPort<'_> {
             ));
         };
         let handle = bar.clone().into_native_handle();
-        let target = Target {
-            bus: self.bus,
-            handle: &handle,
-            element: bar,
-            deadline: self.deadline,
-        };
         match invoke(
-            &target,
+            &self.target(&handle, bar),
             Call {
                 interface: PROPERTIES_INTERFACE,
                 method: "Set",

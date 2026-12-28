@@ -35,6 +35,27 @@ A tool's arguments are its command's arguments, with hyphens as underscores: `sn
 
 The tool list is read from the CLI's own command definitions, so it always matches the installed binary.
 
+## Serve observation tools only
+
+Add `--read-only` to serve only the commands that can change nothing:
+
+```bash
+agent-desktop mcp --read-only
+```
+
+The server lists `snapshot`, `find`, `get`, `is`, `wait`, `status`, `version`, `permissions`, `screenshot`, `clipboard-get`, `skills`, the `list-*` commands, `session list`, `trace show`, `sandbox list` and `sandbox status`. Every other tool is absent from `tools/list`, and calling one returns an unknown tool error. A listed tool still refuses a call that would change something, such as `desktop_screenshot` with `output_path`, `desktop_clipboard_get` with `out` or `desktop_permissions` with `request` or `guide`. Read-only stops changes, not observation: `desktop_snapshot` still reads whatever the accessibility tree exposes.
+
+## Serve three tools
+
+Some clients limit the number of tools. `agent-desktop mcp --compact` serves three: `desktop_observe` for the commands that can change nothing, `desktop_act` for every command that changes something, and `desktop_batch`. Pass `command`, such as `"snapshot"` or `"session start"`, and the command's arguments at the top level or inside `arguments`. `desktop_observe` refuses a call that would change something, such as a screenshot with `output_path`. The flag combines with `--read-only` and `--allow-headed`: the same commands are served, grouped.
+
+## Run headed per call
+
+Commands that move the pointer, write the clipboard or require focus, such as `clipboard-set`, `hover`, `focus-window` and notification mutations, are refused without headed delivery. A plain `agent-desktop mcp` does not list them. Choose how to serve them:
+
+- `agent-desktop mcp --allow-headed` lists them, and mutating tools take `headed: true` for one call, except `desktop_sandbox_exec`, whose guest takes its own flags. Other calls stay headless, so `desktop_click` keeps its semantic delivery, including on Wayland.
+- `agent-desktop mcp --headed` runs every call headed. On Wayland this makes `desktop_click` fail, because the compositor refuses physical pointer input.
+
 ## Apply global flags once
 
 Global flags given to `mcp` apply to every call:
@@ -45,11 +66,13 @@ agent-desktop mcp --session s1 --headed
 
 `AGENT_DESKTOP_SESSION`, `AGENT_DESKTOP_AGENT_ID` and `AGENT_DESKTOP_HOME` in the server's environment apply the same way.
 
-A tool cannot pass a global flag. Commands that need a session, such as `trace` and `cursor-overlay`, work only when the server has one, headed-only commands need `mcp --headed`, and `--wait-for` is not available per call.
+A tool cannot pass a global flag. Commands that need a session, such as `trace` and `cursor-overlay`, act in the session the server holds. A server started with `--session` or `AGENT_DESKTOP_SESSION` holds that session and never changes it. Any other server holds the session its last successful `desktop_session_start` created, and drops it when `desktop_session_end` ends that session or when the server exits, which also ends it. `--wait-for` is not available per call. See [Run headed per call](#run-headed-per-call) for `--headed`.
 
 ## Read results
 
 A tool returns the command's JSON envelope as `structuredContent`, and the same JSON as text. `isError` is `true` when the envelope's `ok` is `false`, so read `error.code` and `error.disposition` exactly as you would from the CLI. A `screenshot` without an output path returns its PNG as an image block instead of base64 text.
+
+`desktop_sandbox_exec` is the exception, because the CLI passes the guest command's stdout and exit status through unchanged. Its text is the guest's own output, empty output included, and `isError` follows the guest's exit status. When the host itself fails, such as for a sandbox that does not exist, the CLI's error envelope arrives as that same text.
 
 An unknown argument returns a tool error that names the accepted arguments, and a value of the wrong type returns an error that names the argument, so the model can correct the call.
 
@@ -59,7 +82,7 @@ Call `desktop_skills_get` with `{ "name": "desktop" }` for the observe-act loop 
 
 ## Security
 
-The server adds nothing the CLI cannot already do. Tool arguments become CLI arguments without a shell. A value is always passed as a value, never as a flag. A tool cannot set global flags such as `--session` or `--headed`; only the server's own command line can.
+The server adds nothing the CLI cannot already do. Tool arguments become CLI arguments without a shell. A value is always passed as a value, never as a flag. A tool cannot set global flags such as `--session`; only a server started with `--allow-headed` lets a call request `--headed`.
 
 A tool still has the CLI's full reach: it can operate any app the accessibility tree exposes, and `desktop_launch` starts any program on `PATH` with any arguments. Treat the server like a shell for the signed-in user. Keep your client's confirmation on for actions, and remember that text read from the screen is untrusted input to the model.
 

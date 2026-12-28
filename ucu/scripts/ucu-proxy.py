@@ -91,6 +91,7 @@ INVALID_ELEMENT = -25202  # what the accessibility API says of an element that i
 LOOK_LIMIT = 300      # lines of a window a result shows; `find` and `full` reach the rest
 NAME_WAIT = 2         # seconds an element named in a step has to show up, since it may come from the step before
 WAIT_DEFAULT, WAIT_LIMIT, WAIT_PACE = 10, 120, 0.3  # seconds a `wait` step waits for its text
+WAIT_SURFACES = ("popover", "sheet", "alert", "menu", "any")
 PAUSE_DEFAULT, PAUSE_LIMIT = 1, 30  # seconds a `wait` step without a text pauses
 CURSOR_PACE = 0.12    # seconds the cursor spends on each step of a run
 POLICY = Path.home() / "Library/Application Support/ucu/policy.json"
@@ -312,7 +313,7 @@ TAKEN_NOTE = ("[ucu: The user brought {} to their screen to see it. Keep working
 # have, so that is passed on only when it names none.
 ENGINE_WORDS = {"APP_NOT_FOUND": "{} Use the name the app shows in its menu bar, or its bundle id.",
                 "WINDOW_NOT_FOUND": "That window is gone. list_windows shows the ones there are.",
-                "APP_UNRESPONSIVE": "The app didn't answer. Try again in a moment.",
+                "APP_UNRESPONSIVE": "The app didn't answer.",
                 "TIMEOUT": "The app didn't answer in time.",
                 "PERM_DENIED": "{} It is the user's to grant: tell them that `ucu doctor` shows what is missing."}
 ENGINE_TALK = re.compile(r"--\w|'[\w-]+'|snapshot|list-\w|focus-window|agent-desktop|available_actions|\bref\b|locator")
@@ -392,7 +393,7 @@ WINDOW_TOOLS = [
      "description": "Run background steps until failure and return changes. Use {do,on} with look's number or name "
                     "instead of on. Actions: " + ", ".join(SIMPLE_STEPS) + ", type/set-value/select (text), scroll "
                     "(direction, optional amount). Without on: press (keys like cmd+n), menu (text like File > New), "
-                    "wait (amount seconds or until text), or open-file (absolute path in text, sole step, private app). "
+                    "wait (amount seconds or until text or surface), or open-file (absolute path in text, sole step, private app). "
                     "Click or scroll at xy:[x,y] or drag from xy to `to`. Set user_requested only for explicit requests "
                     "to drive the file browser or use front:true (real pointer and focus).",
      "inputSchema": {"type": "object", "required": ["app", "steps"], "properties": {
@@ -400,7 +401,7 @@ WINDOW_TOOLS = [
          "user_requested": {"type": "boolean"},
          "steps": {"type": "array", "items": {"type": "object", "required": ["do"], "properties": {
              "do": {"type": "string"}, "on": {"type": "integer"}, "name": {"type": "string"},
-             "text": {"type": "string"},
+             "text": {"type": "string"}, "surface": {"enum": WAIT_SURFACES},
              "keys": {"type": "string"}, "direction": {"enum": ["up", "down", "left", "right"]},
              "amount": {"type": "integer"}, "xy": {"type": "array"},
              "to": {"type": "array"}}}}}}},
@@ -2947,6 +2948,8 @@ class ToolError(Exception):
     has `at`, the step that it stopped, and `on`, that step's element."""
     code = raw = at = on = None
     needs_place = False
+    retry_safe = False
+    check_result = False
 
 
 class Gone(ToolError):
@@ -2964,9 +2967,9 @@ class Engine:
     def environment(cls):
         with cls.lock:
             if cls.session is None:
-                try:
-                    done = subprocess.run([str(ENGINE), "session", "start"], capture_output=True, text=True,
-                                          timeout=ENGINE_TIMEOUT, stdin=subprocess.DEVNULL)
+                try:  # a trace, which nothing here reads, would take the engine longer than the steps it records
+                    done = subprocess.run([str(ENGINE), "session", "start", "--no-trace"], capture_output=True,
+                                          text=True, timeout=ENGINE_TIMEOUT, stdin=subprocess.DEVNULL)
                     cls.session = json.loads(done.stdout)["data"]["activation"]["value"]
                 except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired):
                     return None  # the shared engine process works too
@@ -2992,12 +2995,18 @@ class Engine:
                 done = subprocess.run([str(ENGINE), *arguments], capture_output=True, text=True, timeout=timeout,
                                       stdin=subprocess.DEVNULL, env=cls.environment())
         except subprocess.TimeoutExpired:
-            raise ToolError("The app didn't answer in time.") from None
+            problem = ToolError("The app didn't answer in time.")
+            problem.check_result = arguments[0] == "batch"
+            raise problem from None
         except OSError as error:
             raise ToolError(f"ucu-engine could not run ({error}); `ucu install` builds it") from None
         try:
             reply = json.loads(done.stdout)
         except ValueError:
+            if arguments[0] == "batch":
+                problem = ToolError("The engine couldn't report the outcome of these steps.")
+                problem.check_result = True
+                raise problem from None
             raise ToolError((done.stderr or done.stdout).strip()[:500] or "ucu-engine gave no answer") from None
         if not reply.get("ok"):
             raise cls.failure(reply.get("error") or {})
@@ -3007,12 +3016,23 @@ class Engine:
     def failure(error):
         """An engine error as a ToolError in ucu's words. "It" is the element, which an act names in its place."""
         code, details = error.get("code"), error.get("details") or {}
+        disposition = error.get("disposition") or {}
+        safe = disposition.get("retry") == "safe" and disposition.get("delivery") == "not_delivered"
         message, advice = str(error.get("message") or code or "The action failed."), str(error.get("suggestion") or "")
         checks = ((details.get("last_report") or {}).get("report") or details).get("checks") or []
         failed = {check.get("check"): str(check.get("reason") or "") for check in checks
                   if check.get("status") == "fail"}
         reasons = [reason for reason in failed.values() if reason and "fallback" not in reason]
-        if code in GONE_CODES or details.get("ax_error") == INVALID_ELEMENT:
+        if code == "TIMEOUT" and details.get("predicate") == "surface":
+            kind = details.get("surface")
+            label = kind if kind in WAIT_SURFACES[:-1] else "dialog or menu"
+            if details.get("unread") or "last_observed" not in details:
+                problem = ToolError(f"UCU couldn't read whether the {label} was open.")
+            else:
+                problem = ToolError(f"The {label} didn't appear before the wait ended.")
+        elif code == "TEXT_DROPPED":
+            problem = ToolError("Typing stopped early. Check the field and add only the missing text.")
+        elif code in GONE_CODES or details.get("ax_error") == INVALID_ELEMENT:
             problem = Gone("It is no longer in the window.")
         elif "enabled" in failed:
             problem = ToolError("It is disabled.")
@@ -3021,20 +3041,47 @@ class Engine:
         elif code in ENGINE_WORDS:
             problem = ToolError(ENGINE_WORDS[code].format(message.rstrip(".") + "."))
         else:
-            keep = advice and not ENGINE_TALK.search(advice)
+            keep = safe and advice and not ENGINE_TALK.search(advice)
             problem = ToolError(message + (("" if message[-1:] in ".!?" else ".") + f" {advice}" if keep else ""))
         problem.code, problem.raw = code, message
+        problem.retry_safe = safe and code != "TEXT_DROPPED"
+        problem.check_result = not problem.retry_safe
         problem.needs_place = any("physical fallback" in reason for reason in failed.values())
         return problem
 
     @classmethod
-    def batch(cls, entries, headed=False):
+    def batch(cls, entries, headed=False, unconfirmed=None):
         """Run commands in one engine run, in order; return how many ran, and the ToolError that stopped them.
         `headed` uses the real pointer, for an app that is in front for these steps."""
-        data = cls.run("batch", json.dumps(entries), "--stop-on-error", *(["--headed"] if headed else []))
-        for index, result in enumerate(data.get("results") or []):
-            if not result.get("ok"):
+        data = cls.run("batch", "-", "--stop-on-error", *(["--headed"] if headed else []),
+                       stdin_text=json.dumps(entries))
+        results = data.get("results") or []
+        for index, result in enumerate(results):
+            if index >= len(entries) or result.get("index", index) != index:
+                return 0, ToolError("The engine returned inconsistent step numbers. Check the window before continuing.")
+            if result.get("ok") is not True:
                 return index, cls.failure(result.get("error") or {})
+            if result.get("execution", "completed") != "completed":
+                return index, ToolError("The engine didn't complete this step. Check the window before continuing.")
+            outcome = result.get("data") or {}
+            details = outcome.get("details") or {}
+            echo = (details.get("typing") or {}).get("echo")
+            command = entries[index]["command"]
+            if echo == "contradicted" or (command in ("type", "set-value")
+                                         and details.get("verification_reason") == "postcondition_mismatch"):
+                problem = ToolError("The field shows different text than UCU typed.")
+                problem.check_result = True
+                return index, problem
+            delivery = (outcome.get("disposition") or {}).get("delivery")
+            if unconfirmed is not None and delivery != "delivered_verified" and (
+                    outcome.get("effect") in ("not_observed", "indeterminate") or echo == "unavailable"
+                    or (command in ("click", *GESTURES, *TEXT_STEPS) and delivery in (
+                        "delivered_unverified", "delivery_uncertain", "unknown"))):
+                unconfirmed.append(index)
+        if len(results) < len(entries):
+            return len(results), ToolError("The engine stopped before reporting this step. Check the window.")
+        if data.get("completed_entries", len(entries)) != len(entries) or data.get("not_started_entries", 0):
+            return 0, ToolError("The engine couldn't confirm all the steps. Check the window before continuing.")
         return len(entries), None
 
 
@@ -3088,9 +3135,10 @@ def interactive_lines(elements, page):
 
 def describe(node):
     """One element as a person would read it, or None for a container with nothing to say. Nearly every element of a
-    web page can be scrolled to, so that isn't worth saying."""
+    web page can be scrolled to, and Mac apps call text and buttons collapsed, so neither is worth saying. Of a list
+    too long for one snapshot, the engine reads the rows on screen."""
     name, value, about = node.get("name"), node.get("value"), node.get("description")
-    states = [state for state in node.get("states") or [] if state != "offscreen"]
+    states = [state for state in node.get("states") or [] if state not in ("offscreen", "collapsed")]
     actions = [action for action in node.get("available_actions") or []
                if action not in ("Click", "RightClick", "SetFocus", "ScrollTo")]
     parts = [str(node.get("role") or "element") + (f" ({', '.join(states)})" if states else "")
@@ -3098,6 +3146,13 @@ def describe(node):
     parts += [f"Value: {value}"] if value not in (None, "", name) else []
     parts += [f"Description: {about}"] if about and about != name else []
     parts += [f"Actions: {', '.join(actions)}"] if actions else []
+    if node.get("role") in ("outline", "table"):
+        children, total = node.get("children") or [], node.get("row_count")
+        listed = sum(child.get("role") in ("row", "treeitem") for child in children)
+        if total is not None and listed < total:
+            parts.append(f"{listed} of {total} {ROWS_LISTED}")
+        elif total is None and (node.get("subtree_truncated") or (node.get("children_count") or 0) > len(children)):
+            parts.append(f"{listed} {ROWS_LISTED} (partial)")
     return ", ".join(parts) if name or value or about or node.get("ref_id") else None
 
 
@@ -3169,6 +3224,8 @@ def changes(title, before, after):
 
 
 MORE_NOTE = "Call look with `find` to search the window, or with full: true for all of it."
+ROWS_LISTED = "rows listed"
+ROWS_NOTE = "A list there is too long to read whole: scroll it for its other rows, or search in the app."
 
 
 class Ask:
@@ -3590,7 +3647,9 @@ class Server:
             steps = arguments.get("steps") or []
             first = steps[0] if steps and isinstance(steps[0], dict) else {}
             verb = str(first.get("do") or "acting")
-            target = first.get("name") or first.get("keys") or first.get("text")
+            target = first.get("name") or first.get("keys")
+            if verb not in TEXT_STEPS:
+                target = target or first.get("text")
             if verb == "open-file":
                 action = f"Opening a document in {app}"
             elif len(steps) > 1:
@@ -4513,7 +4572,7 @@ class Server:
         try:
             self.point_click(workspace.app, row["at"], {"do": "click"}, f"w-{opened['window']}")
         except ToolError as error:
-            if isinstance(error, Gone) or getattr(error, "code", None) == "WINDOW_NOT_FOUND":
+            if error.retry_safe and (isinstance(error, Gone) or error.code == "WINDOW_NOT_FOUND"):
                 return False
             raise
         return True
@@ -5239,7 +5298,8 @@ class Server:
         if find:
             found = containing(view.lines, str(find))
             if not found:
-                return f"Nothing in {view.title} contains {quoted(str(find))}."
+                return " ".join([f"Nothing in {view.title} contains {quoted(str(find))}.",
+                                 *([ROWS_NOTE] if containing(view.lines, ROWS_LISTED) else [])])
             return "\n".join(capped([f"Window: {view.title}. Lines with {quoted(str(find))}:", *found],
                                     "Search for something narrower."))
         if full:
@@ -5263,6 +5323,15 @@ class Server:
         title, steps = arguments.get("window"), arguments.get("steps")
         if not isinstance(steps, list) or not steps:
             raise ToolError("Pass at least one step.")
+        for step in steps:
+            if not isinstance(step, dict) or not isinstance(step.get("do"), str):
+                raise ToolError("Give every step a do action.")
+            if "surface" in step:
+                if step["do"] != "wait" or "text" in step or step["surface"] not in WAIT_SURFACES:
+                    raise ToolError("Use wait with just one surface: popover, sheet, alert, menu or any.")
+                seconds = step.get("amount", WAIT_DEFAULT)
+                if type(seconds) is not int or not 1 <= seconds <= WAIT_LIMIT:
+                    raise ToolError(f"Use a surface wait of 1 to {WAIT_LIMIT} seconds.")
         if any(isinstance(step, dict) and step.get("do") == "open-file" for step in steps):
             return self.open_file(arguments, steps)
         if arguments.get("front") and (arguments["front"] is not True or arguments.get("user_requested") is not True):
@@ -5301,6 +5370,8 @@ class Server:
 
     def run_act(self, app, window, key, seen, before, view, steps, workspace, front):
         index, fresh = 0, None
+        self.calls.unconfirmed = []
+        surfaces = []
         while index < len(steps):
             if workspace and workspace.used:  # a step in a page can bring its browser forward
                 self.windows.send({"ours": app})
@@ -5319,6 +5390,9 @@ class Server:
                 elif step.get("do") != "wait" and self.at_work(app, view.window, steps[index:max(index + 1, ending)]):
                     raise ToolError(f"The user is working in {app}. Leave their input alone and try again later.")
                 if ending > index:
+                    # Inspect a typing result before sending a following step such as Return.
+                    ending = next((at + 1 for at in range(index, ending) if steps[at]["do"] in ("type", "set-value")),
+                                  ending)
                     view, index = self.run_steps(app, window, before, view, steps, index, ending)
                     continue
                 if self.is_shortcut(step):
@@ -5326,6 +5400,11 @@ class Server:
                         view, _ = self.run_steps(app, window, before, view, steps, index, index + 1)
                 elif step.get("do") == "menu":
                     self.menu(app, step)
+                elif step.get("do") == "wait" and "surface" in step:
+                    owner = window or view.window
+                    kind = self.wait_surface(app, owner, step)
+                    surfaces.append(f"Step {index + 1} found an open {kind}.")
+                    view = fresh = self.read(app, owner)
                 elif step.get("do") == "wait":
                     view = fresh = self.wait_for(app, window, step)
                 else:
@@ -5341,7 +5420,11 @@ class Server:
             said += " " + GESTURE_NOTE
         elif said.startswith("No change") and any("xy" in step for step in steps):
             said += " " + UNREAD_NOTE  # a picture or a screen in another computer changes without a word of it
-        return [{"type": "text", "text": said}]
+        if self.calls.unconfirmed:
+            label = "Step" if len(self.calls.unconfirmed) == 1 else "Steps"
+            numbers = ", ".join(map(str, self.calls.unconfirmed))
+            said += f"\n{label} {numbers} sent. Check the result before repeating."
+        return [{"type": "text", "text": "\n".join([*surfaces, said])}]
 
     # --- asking the user to act in a window ---------------------------------
     @staticmethod
@@ -5579,7 +5662,9 @@ class Server:
         if on and said.startswith("It "):
             said = f"{on} {said[3:]}"
         said = f"Step {at + 1} failed: {said}" + (f" The {at} before it ran." if at else "")
-        if at or isinstance(error, Gone):
+        if error.check_result and error.code != "TEXT_DROPPED":
+            said += " Check what changed before repeating this step."
+        if at or isinstance(error, Gone) or error.check_result:
             try:
                 now = self.settled(app, window, key, before, whole=seen is None)
                 if isinstance(error, Gone) and now.startswith("No change"):
@@ -5656,6 +5741,19 @@ class Server:
             view = self.read(app, window)
             if self.named(view, name) is None:
                 time.sleep(WAIT_PACE)
+
+    @staticmethod
+    def wait_surface(app, window, step):
+        """Use the window to select the app instance. Its sheet or menu may belong to a different window."""
+        seconds = step.get("amount", WAIT_DEFAULT)
+        scope = ["--window-id", window] if window else []
+        result = Engine.run("wait", "--app", app, *scope, "--surface", step["surface"],
+                            "--timeout", str(seconds * 1000), timeout=max(ENGINE_TIMEOUT, seconds + 5))
+        kind = (result.get("surface") or {}).get("type")
+        match = "menu" if kind == "context_menu" else kind
+        if not result.get("found") or match not in WAIT_SURFACES[:-1] or step["surface"] not in ("any", match):
+            raise ToolError("UCU couldn't confirm which dialog or menu opened.")
+        return kind.replace("_", " ")
 
     def wait_for(self, app, window, step):
         """Read the window until it shows a text, so the model needn't look again and again. Without a text it is
@@ -5741,9 +5839,13 @@ class Server:
             self.island.publish_agent_state(True, app=app, window_id=int(match.group(1)) if match else None,
                                             cursor_norm=(nx, ny))
         threading.Thread(target=self.trail, args=(points,), daemon=True).start()
-        ran, failure = Engine.batch(entries)
+        unconfirmed = []
+        ran, failure = Engine.batch(entries, unconfirmed=unconfirmed)
+        self.calls.unconfirmed.extend(index + offset + 1 for offset in unconfirmed)
         at, on = index + ran, self.words(view, numbers[ran]) if failure else None
         try:
+            if failure and not failure.retry_safe:
+                raise failure
             if failure and at != tried and (at in named or isinstance(failure, Gone)):
                 self.calls.retries += 1
                 return self.run_steps(app, window, seen, self.read(app, window), steps, at, ending, tried=at)
@@ -5776,8 +5878,12 @@ class Server:
             done = subprocess.run([str(WINDOW_HELPER), "press", app, str(step.get("keys"))], capture_output=True,
                                   text=True, timeout=15, stdin=subprocess.DEVNULL)
         except (OSError, subprocess.TimeoutExpired):
+            raise ToolError("UCU couldn't confirm the menu shortcut. Check the app before repeating it.") from None
+        if done.returncode == 2:  # no menu item matched, so the helper never sent a press
             return False
-        return done.returncode == 0
+        if done.returncode:
+            raise ToolError("The menu press was unconfirmed. Check the app before repeating it.")
+        return True
 
     def trail(self, points):
         for point in points:
@@ -5889,7 +5995,7 @@ class Server:
         except ToolError as error:
             # An engine from before it took a window says so. It clicks the right one where the app has no other
             # window at that place, and where it has, nothing tells which of them it would click.
-            if not aimed or getattr(error, "code", None) != "INVALID_ARGS" or "window_id" not in str(error.raw):
+            if not aimed or not error.retry_safe or error.code != "INVALID_ARGS" or "window_id" not in str(error.raw):
                 raise
             if self.browser_of(app_key(app)) or self.shares_place(app, window, point):
                 raise ToolError(OLD_ENGINE_CLICK.format(app)) from None

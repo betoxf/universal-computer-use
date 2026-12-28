@@ -1,27 +1,25 @@
-use std::time::Duration;
-
+use super::{
+    ACCESSIBLE_INTERFACE, REGISTRY_ROOT_PATH, REGISTRY_SERVICE, SharedBus, owner_process_id, within,
+};
+use crate::system::app::app_names::{NAMES_DIR, RuntimeTextStore, named_stem};
+use crate::system::bus::bus_slice::within_slice;
+use crate::system::context::cached_connection::ReadView;
+use crate::system::context::service_owner::PeerLocality;
+use crate::system::process::process_facts::{self, ProcessFacts};
+use crate::system::process::process_instance::contradicts_run;
+use crate::system::process::process_lookup::Lookup;
+use crate::system::process::{foreign, proc_stat};
+use crate::system::registry::registry_app::{AppQuery, RegistryApp, assemble, skipped};
+use crate::tree::AtspiElement;
+use crate::tree::properties::node_read::read_name;
+use crate::tree::properties::toolkit_id::ToolkitId;
+use crate::tree::properties::toolkit_trust::read_toolkit;
 use agent_desktop_core::{AdapterError, Deadline};
 use futures_util::future::join;
 use futures_util::stream::{self, StreamExt, TryStreamExt};
 use serde_json::Value;
+use std::time::Duration;
 use zbus::Connection;
-use zbus::zvariant::OwnedValue;
-
-use super::{
-    ACCESSIBLE_INTERFACE, PROPERTIES_INTERFACE, REGISTRY_ROOT_PATH, REGISTRY_SERVICE, SharedBus,
-    owner_process_id, within,
-};
-use crate::system::app::app_names::AppNames;
-use crate::system::bus::bus_slice::within_slice;
-use crate::system::context::read_view::ReadView;
-use crate::system::process::proc_stat;
-use crate::system::process::process_facts;
-use crate::system::process::process_lookup::Lookup;
-use crate::system::process::toolkit_id::ToolkitId;
-use crate::system::registry::app_read::AppRead;
-use crate::system::registry::registry_app::{RegistryApp, assemble, skipped};
-use crate::tree::AtspiElement;
-use crate::tree::properties::toolkit_trust::read_toolkit;
 
 pub(crate) const ROOT_SLICE: Duration = Duration::from_millis(300);
 const APPS_IN_FLIGHT: usize = 32;
@@ -32,129 +30,166 @@ pub(crate) struct Registry {
     pub(crate) skipped: Vec<Value>,
 }
 
-async fn root_name(connection: &Connection, root: &AtspiElement) -> Option<Option<String>> {
-    let reply = connection
-        .call_method(
-            Some(root.bus_name()),
-            root.path(),
-            Some(PROPERTIES_INTERFACE),
-            "Get",
-            &(ACCESSIBLE_INTERFACE, "Name"),
-        )
-        .await
-        .ok()?;
-    let value = reply.body().deserialize::<OwnedValue>().ok()?;
-    Some(value.downcast_ref::<&str>().ok().map(str::to_owned))
-}
-
 pub(crate) async fn toolkit(connection: &Connection, root: &AtspiElement) -> ToolkitId {
     read_toolkit(connection, root).await.unwrap_or_default()
 }
 
-trait AppReads {
-    fn facts(&self, pid: u32) -> Lookup;
-    fn is_stopped(&self, pid: u32) -> bool;
-    async fn name(&self, root: &AtspiElement) -> Option<Option<String>>;
-    async fn toolkit(&self, root: &AtspiElement) -> ToolkitId;
-    /// The name this root answered to before its process stopped.
-    fn remembered_name(&self, root: &AtspiElement, instance: &str) -> Option<String>;
-    /// Keeps the name this root answered to, against the process instance, so
-    /// the application still resolves by it after the process stops.
-    fn remember_name(&self, root: &AtspiElement, instance: &str, name: &str);
+/// What a read of one root learned beyond its process facts.
+enum Learned {
+    Nothing,
+    Read {
+        name: Option<Option<String>>,
+        toolkit: ToolkitId,
+    },
+    Recalled(Option<String>),
 }
 
-struct BusReads<'a>(&'a Connection);
+/// How much of a root is read once its process facts say it is wanted: the
+/// bus is asked for its name and toolkit only for a running process, a
+/// stopped one is listed from what it answered before it stopped, and a
+/// process query that asked for no enrichment reads nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Enrichment {
+    Skip,
+    Read,
+    Recall,
+}
 
-impl AppReads for BusReads<'_> {
-    fn facts(&self, pid: u32) -> Lookup {
-        process_facts::lookup(pid)
-    }
-
-    fn is_stopped(&self, pid: u32) -> bool {
-        proc_stat::is_stopped(pid)
-    }
-
-    async fn name(&self, root: &AtspiElement) -> Option<Option<String>> {
-        within_slice(ROOT_SLICE, root_name(self.0, root))
-            .await
-            .flatten()
-    }
-
-    async fn toolkit(&self, root: &AtspiElement) -> ToolkitId {
-        within_slice(ROOT_SLICE, toolkit(self.0, root))
-            .await
-            .unwrap_or_default()
-    }
-
-    fn remembered_name(&self, root: &AtspiElement, instance: &str) -> Option<String> {
-        AppNames::in_runtime_dir()?.recall(root.bus_name(), instance)
-    }
-
-    fn remember_name(&self, root: &AtspiElement, instance: &str, name: &str) {
-        if let Some(names) = AppNames::in_runtime_dir() {
-            names.remember(root.bus_name(), instance, name);
-        }
+fn enrichment(query: &AppQuery<'_>, stopped: bool) -> Enrichment {
+    match (query.enrich, stopped) {
+        (false, _) => Enrichment::Skip,
+        (true, false) => Enrichment::Read,
+        (true, true) => Enrichment::Recall,
     }
 }
 
-async fn read_known(
-    reads: &impl AppReads,
-    root: AtspiElement,
-    query: &app_query::AppQuery<'_>,
-) -> AppRead {
-    let pid = root.pid();
-    if query.pid.is_some_and(|wanted| wanted != pid) {
-        return AppRead::Excluded;
-    }
-    let facts = match reads.facts(pid) {
-        Lookup::Found(facts) => facts,
-        result => {
-            return AppRead::Skipped(skipped(
-                root.bus_name(),
-                Some(pid),
-                "the process identity could not be read",
-                result == Lookup::Gone,
-            ));
-        }
-    };
-    let mut candidate = if query.enrich {
+fn excluded_by_pid(query: &AppQuery<'_>, pid: u32) -> bool {
+    query.pid.is_some_and(|wanted| wanted != pid)
+}
+
+/// The candidate for a root with readable process facts, or `Excluded` when
+/// the query's selector declines it. Nothing is read from the bus before this
+/// passes.
+fn screen(
+    query: &AppQuery<'_>,
+    root: &AtspiElement,
+    facts: ProcessFacts,
+) -> Result<RegistryApp, AppRead> {
+    let candidate = if query.enrich {
         assemble(root.clone(), facts, None, ToolkitId::default())
     } else {
         RegistryApp::from_process(root.clone(), facts)
     };
-    if !(query.select)(&candidate) {
-        return AppRead::Excluded;
+    if (query.select)(&candidate) {
+        Ok(candidate)
+    } else {
+        Err(AppRead::Excluded)
     }
-    if query.enrich && !reads.is_stopped(pid) {
-        let (name, toolkit) = join(reads.name(&root), reads.toolkit(&root)).await;
-        candidate.answered = name.is_some();
-        candidate.registry_name = name.flatten().filter(|text| !text.trim().is_empty());
-        candidate.toolkit = toolkit;
-    } else if query.enrich {
-        candidate.registry_name = reads.remembered_name(&root, &candidate.facts.instance);
+}
+
+fn unreadable_process(root: &AtspiElement, lookup: Lookup) -> AppRead {
+    AppRead::Skipped(skipped(
+        root.bus_name(),
+        Some(root.pid()),
+        "the process identity could not be read",
+        lookup == Lookup::Gone,
+    ))
+}
+
+/// Folds what was learned into the candidate, then checks the process is
+/// still the one the facts came from. The name worth keeping is returned
+/// beside a listed app.
+fn conclude(
+    mut candidate: RegistryApp,
+    learned: Learned,
+    current: Lookup,
+    root: &AtspiElement,
+) -> (AppRead, Option<String>) {
+    match learned {
+        Learned::Nothing => {}
+        Learned::Read { name, toolkit } => candidate.apply_root_answer(name, toolkit),
+        Learned::Recalled(name) => candidate.registry_name = name,
     }
-    let current = reads.facts(pid);
-    if !matches!(&current, Lookup::Found(current) if current.instance == candidate.facts.instance) {
-        return AppRead::Skipped(skipped(
+    if !matches!(&current, Lookup::Found(current) if !contradicts_run(&current.instance, &candidate.facts.instance))
+    {
+        let record = skipped(
             root.bus_name(),
-            Some(pid),
+            Some(root.pid()),
             "the process changed during the read",
             current == Lookup::Gone,
-        ));
+        );
+        return (AppRead::Skipped(record), None);
     }
-    if let Some(answered) = candidate.registry_name.as_deref()
-        && candidate.answered
-    {
-        reads.remember_name(&root, &candidate.facts.instance, answered);
+    let remember = candidate
+        .registry_name
+        .clone()
+        .filter(|_| candidate.answered);
+    (AppRead::Listed(Box::new(candidate)), remember)
+}
+
+async fn learn(
+    connection: &Connection,
+    root: &AtspiElement,
+    how: Enrichment,
+    instance: &str,
+) -> Learned {
+    match how {
+        Enrichment::Skip => Learned::Nothing,
+        Enrichment::Read => {
+            let (name, toolkit) = join(
+                within_slice(ROOT_SLICE, read_name(connection, root)),
+                within_slice(ROOT_SLICE, self::toolkit(connection, root)),
+            )
+            .await;
+            Learned::Read {
+                name: name.flatten(),
+                toolkit: toolkit.unwrap_or_default(),
+            }
+        }
+        Enrichment::Recall => Learned::Recalled(
+            RuntimeTextStore::in_runtime_dir(NAMES_DIR)
+                .and_then(|names| names.recall(&named_stem(root.bus_name(), instance))),
+        ),
     }
-    AppRead::Listed(Box::new(candidate))
+}
+
+async fn read_known(connection: &Connection, root: AtspiElement, query: &AppQuery<'_>) -> AppRead {
+    let pid = root.pid();
+    if excluded_by_pid(query, pid) {
+        return AppRead::Excluded;
+    }
+    let foreign_instance = (!matches!(PeerLocality::of(connection).await, PeerLocality::Local(_)))
+        .then(|| foreign::instance_of(&connection.server_guid().to_string(), root.bus_name()));
+    if let Some(instance) = &foreign_instance {
+        foreign::record(pid, instance.clone());
+    }
+    let lookup = || match &foreign_instance {
+        Some(instance) => Lookup::Found(foreign::facts(instance.clone())),
+        None => process_facts::lookup(pid),
+    };
+    let facts = match lookup() {
+        Lookup::Found(facts) => facts,
+        other => return unreadable_process(&root, other),
+    };
+    let candidate = match screen(query, &root, facts) {
+        Ok(candidate) => candidate,
+        Err(excluded) => return excluded,
+    };
+    let how = enrichment(query, query.enrich && proc_stat::is_stopped(pid));
+    let instance = candidate.facts.instance.clone();
+    let learned = learn(connection, &root, how, &instance).await;
+    let (read, remember) = conclude(candidate, learned, lookup(), &root);
+    if let (Some(name), Some(names)) = (remember, RuntimeTextStore::in_runtime_dir(NAMES_DIR)) {
+        names.remember(&named_stem(root.bus_name(), &instance), &name);
+    }
+    read
 }
 
 async fn read_app(
     shared: &SharedBus,
     connection: &zbus::blocking::Connection,
     address: (String, String),
-    query: &app_query::AppQuery<'_>,
+    query: &registry_app::AppQuery<'_>,
 ) -> Result<AppRead, AdapterError> {
     let (bus_name, path) = address;
     let pid = match owner_process_id(connection.inner(), &bus_name).await {
@@ -175,19 +210,11 @@ async fn read_app(
         }
     };
     Ok(read_known(
-        &BusReads(connection.inner()),
+        connection.inner(),
         AtspiElement::new(bus_name, path, pid),
         query,
     )
     .await)
-}
-
-/// One pass over the registry. An application whose bus name or process is
-/// gone is reported as skipped; one that does not answer its own calls is
-/// still listed, with its process id from the bus daemon and its name from
-/// `/proc`.
-pub(crate) fn read_registry(bus: &SharedBus, deadline: Deadline) -> Result<Registry, AdapterError> {
-    read_registry_for(bus, None, deadline)
 }
 
 pub(crate) fn read_processes(
@@ -196,7 +223,7 @@ pub(crate) fn read_processes(
 ) -> Result<Registry, AdapterError> {
     read_registry_query(
         bus,
-        &app_query::AppQuery {
+        &registry_app::AppQuery {
             pid: None,
             select: &|_| true,
             enrich: false,
@@ -215,7 +242,7 @@ pub(crate) fn read_registry_for(
 ) -> Result<Registry, AdapterError> {
     read_registry_query(
         bus,
-        &app_query::AppQuery {
+        &registry_app::AppQuery {
             pid,
             select: &|_| true,
             enrich: true,
@@ -226,7 +253,7 @@ pub(crate) fn read_registry_for(
 
 pub(crate) fn read_registry_query(
     bus: &SharedBus,
-    query: &app_query::AppQuery<'_>,
+    query: &registry_app::AppQuery<'_>,
     deadline: Deadline,
 ) -> Result<Registry, AdapterError> {
     let view = ReadView::begin(bus, deadline)?;
@@ -278,17 +305,16 @@ pub(crate) fn read_registry_query(
     Ok(listed)
 }
 
-#[cfg(test)]
-#[path = "registry_tests.rs"]
-mod tests;
-
-pub(crate) mod app_outcome;
-pub(super) mod app_read;
-pub(crate) mod frame_read;
 pub(super) mod listed_window;
 pub(super) mod registry_app;
 pub(super) mod registry_frames;
-#[cfg(test)]
-pub(super) mod registry_live_tests;
 
-pub(crate) mod app_query;
+pub(in crate::system) enum AppRead {
+    Listed(Box<RegistryApp>),
+    Skipped(Value),
+    Excluded,
+}
+
+#[cfg(test)]
+#[path = "registry_tests.rs"]
+mod tests;

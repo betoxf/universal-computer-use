@@ -2,6 +2,7 @@ use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
+use crate::system::test_support::scratch_dir::ScratchDir;
 use agent_desktop_core::{DeliverySemantics, ErrorCode};
 
 use super::*;
@@ -11,18 +12,6 @@ fn maps_line(start: usize, end: usize, path: &Path) -> String {
         "{start:x}-{end:x} r-xp 00000000 08:01 1234 {}\n",
         path.display()
     )
-}
-
-fn scratch(name: &str) -> PathBuf {
-    use std::os::unix::fs::DirBuilderExt;
-
-    let name = agent_desktop_core::temporary_file_name(std::ffi::OsStr::new(name));
-    let dir = std::env::temp_dir().join(name);
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&dir)
-        .expect("exclusive private temporary directory");
-    dir
 }
 
 fn install(dir: &Path, mode: u32) -> PathBuf {
@@ -40,7 +29,8 @@ fn image_in(dir: &Path, name: &str) -> PathBuf {
 
 #[test]
 fn the_helper_sits_beside_a_library_image_found_in_the_maps() {
-    let dir = scratch("library");
+    let guard_dir = ScratchDir::new("library");
+    let dir = guard_dir.path().to_path_buf();
     let image = image_in(&dir, "libagent_desktop_ffi.so");
     let helper = install(&dir, 0o755);
     let maps = format!(
@@ -84,14 +74,16 @@ fn refused_by(dir: &Path, image: &Path) -> agent_desktop_core::AdapterError {
 
 #[test]
 fn a_missing_helper_is_refused_by_name() {
-    let dir = scratch("missing");
+    let guard_dir = ScratchDir::new("missing");
+    let dir = guard_dir.path().to_path_buf();
     let image = image_in(&dir, "agent-desktop");
     refused_by(&dir, &image);
 }
 
 #[test]
 fn a_directory_in_place_of_the_helper_is_refused() {
-    let dir = scratch("directory");
+    let guard_dir = ScratchDir::new("directory");
+    let dir = guard_dir.path().to_path_buf();
     let image = image_in(&dir, "agent-desktop");
     fs::create_dir(dir.join(HELPER_NAME)).expect("a directory");
     refused_by(&dir, &image);
@@ -99,8 +91,10 @@ fn a_directory_in_place_of_the_helper_is_refused() {
 
 #[test]
 fn a_symlink_out_of_the_directory_is_refused() {
-    let dir = scratch("symlink");
-    let elsewhere = scratch("symlink-target");
+    let guard_dir = ScratchDir::new("symlink");
+    let dir = guard_dir.path().to_path_buf();
+    let guard_elsewhere = ScratchDir::new("symlink-target");
+    let elsewhere = guard_elsewhere.path().to_path_buf();
     let real = install(&elsewhere, 0o755);
     let image = image_in(&dir, "agent-desktop");
     symlink(real, dir.join(HELPER_NAME)).expect("a symlink");
@@ -109,7 +103,8 @@ fn a_symlink_out_of_the_directory_is_refused() {
 
 #[test]
 fn a_helper_that_is_not_executable_is_refused() {
-    let dir = scratch("plain");
+    let guard_dir = ScratchDir::new("plain");
+    let dir = guard_dir.path().to_path_buf();
     let image = image_in(&dir, "agent-desktop");
     install(&dir, 0o644);
     let error = refused_by(&dir, &image);
@@ -123,7 +118,8 @@ fn a_helper_that_is_not_executable_is_refused() {
 #[test]
 fn a_helper_writable_by_others_is_refused_whatever_the_group() {
     for mode in [0o757, 0o777, 0o702, 0o1757] {
-        let dir = scratch(&format!("others-{mode:o}"));
+        let guard_dir = ScratchDir::new(&format!("others-{mode:o}"));
+        let dir = guard_dir.path().to_path_buf();
         let helper = install(&dir, mode);
         let error = check_helper(&helper).expect_err("refused");
         assert!(error.message.contains("by others"), "{}", error.message);
@@ -132,7 +128,8 @@ fn a_helper_writable_by_others_is_refused_whatever_the_group() {
 
 #[test]
 fn a_group_writable_helper_in_a_shared_group_is_refused() {
-    let dir = scratch("shared-group");
+    let guard_dir = ScratchDir::new("shared-group");
+    let dir = guard_dir.path().to_path_buf();
     let helper = install(&dir, 0o775);
     let error = check_helper(&helper).expect_err("refused");
     assert!(error.message.contains("by a group"), "{}", error.message);
@@ -140,9 +137,9 @@ fn a_group_writable_helper_in_a_shared_group_is_refused() {
     assert_eq!(error.disposition, DeliverySemantics::not_delivered());
 }
 
-fn directory_with(name: &str, mode: u32) -> PathBuf {
-    let dir = scratch(name);
-    fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).expect("a directory mode");
+fn directory_with(name: &str, mode: u32) -> ScratchDir {
+    let dir = ScratchDir::new(name);
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(mode)).expect("a directory mode");
     dir
 }
 
@@ -150,7 +147,7 @@ fn directory_with(name: &str, mode: u32) -> PathBuf {
 fn a_directory_writable_by_others_is_refused() {
     for mode in [0o777, 0o757, 0o707] {
         let dir = directory_with(&format!("dir-others-{mode:o}"), mode);
-        let helper = install(&dir, 0o755);
+        let helper = install(dir.path(), 0o755);
         let error = check_helper(&helper).expect_err("refused");
         assert!(
             error.message.contains("The directory") && error.message.contains("by others"),
@@ -163,14 +160,14 @@ fn a_directory_writable_by_others_is_refused() {
 #[test]
 fn a_sticky_directory_writable_by_others_is_accepted() {
     let dir = directory_with("dir-sticky", 0o1707);
-    let helper = install(&dir, 0o755);
+    let helper = install(dir.path(), 0o755);
     check_helper(&helper).expect("accepted");
 }
 
 #[test]
 fn a_sticky_bit_does_not_excuse_a_group_that_is_shared() {
     let dir = directory_with("dir-sticky-group", 0o1770);
-    let helper = install(&dir, 0o755);
+    let helper = install(dir.path(), 0o755);
     let error = check_helper(&helper).expect_err("refused");
     assert!(error.message.contains("The directory"), "{}", error.message);
 }
@@ -178,7 +175,7 @@ fn a_sticky_bit_does_not_excuse_a_group_that_is_shared() {
 #[test]
 fn a_group_writable_directory_is_refused() {
     let dir = directory_with("dir-group", 0o775);
-    let helper = install(&dir, 0o755);
+    let helper = install(dir.path(), 0o755);
     let error = check_helper(&helper).expect_err("refused");
     assert!(
         error.message.contains("The directory") && error.message.contains("by a group"),
@@ -190,7 +187,8 @@ fn a_group_writable_directory_is_refused() {
 #[test]
 fn locating_refuses_group_write_on_the_helper_or_its_directory() {
     for directory in [false, true] {
-        let dir = scratch(&format!("reject-group-{directory}"));
+        let guard_dir = ScratchDir::new(&format!("reject-group-{directory}"));
+        let dir = guard_dir.path().to_path_buf();
         let image = image_in(&dir, "agent-desktop");
         let helper = install(&dir, 0o755);
         let target = if directory { &dir } else { &helper };
@@ -206,7 +204,8 @@ fn locating_refuses_group_write_on_the_helper_or_its_directory() {
 #[test]
 fn a_bundled_architecture_helper_is_validated_when_the_plain_helper_is_absent() {
     for mode in [0o755, 0o775] {
-        let dir = scratch("bundled-helper");
+        let guard_dir = ScratchDir::new("bundled-helper");
+        let dir = guard_dir.path().to_path_buf();
         let image = image_in(&dir, "agent-desktop-linux");
         let helper = install(&dir, mode);
         let arch = if cfg!(target_arch = "aarch64") {

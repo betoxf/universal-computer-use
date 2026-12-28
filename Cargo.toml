@@ -1,13 +1,13 @@
 [workspace]
 members         = ["crates/core", "crates/macos", "crates/windows", "crates/linux", "crates/ffi", "src"]
-default-members = ["crates/core", "crates/macos", "crates/windows", "crates/linux", "src"]
+default-members = ["crates/core", "src"]
 resolver = "2"
 
 [workspace.package]
 edition      = "2024"
 rust-version = "1.89"
 license      = "Apache-2.0"
-version      = "1.2.0"
+version      = "1.4.1"
 
 [workspace.dependencies]
 clap               = { version = "4.6", features = ["derive"] }
@@ -53,6 +53,12 @@ panic         = "abort"
 opt-level = 3
 
 [profile.release.package.agent-desktop-macos]
+opt-level = 3
+
+[profile.release.package.agent-desktop-windows]
+opt-level = 3
+
+[profile.release.package.agent-desktop-linux]
 opt-level = 3
 
 [profile.ci]

@@ -119,6 +119,16 @@ fn rejects_version_args_after_json_flag_removal() {
 }
 
 #[test]
+fn launch_and_close_app_reject_a_missing_app_during_preparation() {
+    for command in ["launch", "close-app"] {
+        let err = parse_command(item(command, serde_json::json!({})))
+            .expect_err("an app-less launch or close-app must fail before any entry runs");
+        assert_eq!(err.code(), "INVALID_ARGS");
+        assert!(parse_command(item(command, serde_json::json!({ "app": "X" }))).is_ok());
+    }
+}
+
+#[test]
 fn stop_on_error_halts_after_first_failure() {
     let args = BatchArgs {
         commands_json: serde_json::json!([
@@ -126,6 +136,7 @@ fn stop_on_error_halts_after_first_failure() {
             {"command": "version", "args": {}}
         ])
         .to_string(),
+        from_stdin: false,
         stop_on_error: true,
         timeout_ms: 60_000,
     };

@@ -52,6 +52,7 @@ pub(crate) fn node(
         completeness: super::ObservationCompleteness::new(true),
         children_count: None,
         ref_id: None,
+        native_id_is_positional: false,
     }
 }
 
@@ -65,7 +66,7 @@ pub(crate) fn tree(
         assert!(node.children.iter().all(|child| *child as usize > index));
     }
     let logical_depths = depths_of(&nodes, &roots);
-    ObservedTree {
+    let mut observed = ObservedTree {
         nodes,
         roots,
         source: ObservationSource::Window {
@@ -76,7 +77,9 @@ pub(crate) fn tree(
         stats: LocatorStats::default(),
         structurally_complete,
         logical_depths,
-    }
+    };
+    observed.mark_positional_native_ids();
+    observed
 }
 
 /// The logical depth of every fixture node: none of them is a layout wrapper,

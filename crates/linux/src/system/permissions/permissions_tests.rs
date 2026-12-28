@@ -1,8 +1,8 @@
 use super::*;
 use crate::system::bus::bus_fault::BusFault;
-use crate::system::bus::bus_stage::Stage;
-use crate::system::capture::window::fakes::{FakeGrabber, Rig, deadline};
-use crate::system::x11::capture::grab_error::GrabError;
+use crate::system::bus::bus_fault::Stage;
+use crate::system::x11::capture::grab::GrabError;
+use crate::tree::test_support::helpers::deadline;
 use std::io::ErrorKind;
 use std::sync::Arc;
 use zbus::Message;
@@ -98,50 +98,51 @@ fn display_down() -> AdapterError {
     AdapterError::new(ErrorCode::PlatformNotSupported, "no display")
 }
 
-fn grabber_answering(answer: Result<bool, fn() -> GrabError>) -> FakeGrabber {
-    let rig = Rig::standard();
-    *rig.grabber.compositing.lock().expect("compositing lock") = answer;
-    rig.grabber
+fn unreachable_caps() -> SessionCapabilities {
+    SessionCapabilities::for_test(
+        crate::system::display::session_capabilities::DesktopTransport::X11Native(
+            "127.0.0.1:59".to_owned(),
+        ),
+        None,
+    )
 }
 
-fn screen_recording_of(
-    route: Result<Route, AdapterError>,
-    grabber: &FakeGrabber,
-) -> PermissionState {
-    let capture = capture_availability(route, grabber, deadline());
-    report_from_probe(Ok(()), capture)
+fn screen_recording_of(probed: Option<Result<bool, GrabError>>) -> PermissionState {
+    report_from_probe(Ok(()), capture_availability(probed))
         .expect("a granted probe is a report")
         .screen_recording
 }
 
 #[test]
 fn an_x11_display_that_answers_needs_no_screen_recording_permission() {
-    let grabber = grabber_answering(Ok(false));
-    let state = screen_recording_of(Ok(Route::X11(":0".into())), &grabber);
-    assert_eq!(state, PermissionState::NotRequired);
+    assert_eq!(
+        screen_recording_of(Some(Ok(false))),
+        PermissionState::NotRequired
+    );
+    assert_eq!(
+        screen_recording_of(Some(Ok(true))),
+        PermissionState::NotRequired
+    );
 }
 
 #[test]
-fn wayland_is_unknown_and_the_display_is_never_asked() {
-    let grabber = grabber_answering(Ok(true));
-    let state = screen_recording_of(Ok(Route::Wayland), &grabber);
-    assert_eq!(state, PermissionState::Unknown);
-    assert_eq!(grabber.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+fn wayland_and_a_missing_display_are_never_asked_and_read_unknown() {
+    let caps = unreachable_caps();
+    let grabber = DisplayGrabber::new(&caps);
+    for route in [Ok(Route::PortalScreenshot), Err(display_down())] {
+        let probed = probe_capture(&route, &grabber, deadline(1_000));
+        assert!(probed.is_none());
+        assert_eq!(screen_recording_of(probed), PermissionState::Unknown);
+    }
 }
 
 #[test]
 fn a_display_that_does_not_answer_is_unknown() {
-    let grabber = grabber_answering(Err(|| GrabError::Timeout));
-    let state = screen_recording_of(Ok(Route::X11(":0".into())), &grabber);
-    assert_eq!(state, PermissionState::Unknown);
-}
-
-#[test]
-fn no_display_variable_is_unknown_and_the_display_is_never_asked() {
-    let grabber = grabber_answering(Ok(true));
-    let state = screen_recording_of(Err(display_down()), &grabber);
-    assert_eq!(state, PermissionState::Unknown);
-    assert_eq!(grabber.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let caps = unreachable_caps();
+    let grabber = DisplayGrabber::new(&caps);
+    let probed = probe_capture(&Ok(Route::X11(":0".into())), &grabber, deadline(1_000));
+    assert!(matches!(probed, Some(Err(_))));
+    assert_eq!(screen_recording_of(probed), PermissionState::Unknown);
 }
 
 #[test]
@@ -153,16 +154,14 @@ fn a_failed_capture_probe_never_produces_denied() {
         || GrabError::Fault(crate::system::x11::MonitorFault::Denied("refused".into())),
     ];
     for failure in failures {
-        let grabber = grabber_answering(Err(failure));
-        let state = screen_recording_of(Ok(Route::X11(":0".into())), &grabber);
+        let state = screen_recording_of(Some(Err(failure())));
         assert!(!matches!(state, PermissionState::Denied { .. }));
     }
 }
 
 #[test]
 fn an_unanswering_display_leaves_the_accessibility_result_as_the_bus_probe_found_it() {
-    let grabber = grabber_answering(Err(|| GrabError::Timeout));
-    let capture = capture_availability(Ok(Route::X11(":0".into())), &grabber, deadline());
+    let capture = capture_availability(Some(Err(GrabError::Timeout)));
     let unreachable = AdapterError::new(ErrorCode::PlatformNotSupported, "bus gone");
     let report = report_from_probe(Err(unreachable), capture).expect("a denied report");
     assert!(report.accessibility_denied());

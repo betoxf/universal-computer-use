@@ -1,3 +1,4 @@
+use agent_desktop_core::CURSOR_IDLE_REST_MS;
 use clap::Args;
 
 #[derive(Args, Debug)]
@@ -18,6 +19,12 @@ pub(crate) struct CursorOverlayEnableArgs {
         help = "Limit the cursor overlay label to 1-12 words (default 6)"
     )]
     pub max_words: Option<usize>,
+    #[arg(
+        long,
+        value_name = "MS",
+        help = "How long a cursor stays after its last action before fading, in ms; 0 keeps it until the session ends (default 6000)"
+    )]
+    pub rest_ms: Option<u64>,
     #[command(flatten)]
     pub style: super::cursor_overlay_style::CursorOverlayStyleArgs,
     #[command(flatten)]
@@ -35,6 +42,7 @@ impl CursorOverlayEnableArgs {
         .map_err(agent_desktop_core::AppError::from)
         .and_then(|config| Ok(config.with_style(self.style.to_core()?)?))
         .and_then(|config| Ok(config.with_motion(self.motion.to_core())?))
+        .map(|config| config.with_rest_ms(self.rest_ms.unwrap_or(CURSOR_IDLE_REST_MS)))
     }
 }
 

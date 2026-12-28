@@ -1,21 +1,14 @@
 use super::Placement;
-use super::display_bounds::off_every_display;
-use super::frame_geometry::pointer_bounds;
+use super::calibrate::pointer_bounds;
+use super::extents::{admits, aimable, is_sentinel, off_every_display};
 use super::offscreen::{OffscreenInput, offscreen};
 use super::placed_states::PlacedStates;
+use super::transform::{Quarter, Transform};
 use crate::tree::properties::toolkit_trust::reports_global_position;
-use crate::tree::vocabulary::state_bits::{SHOWING, StateBits, VISIBLE};
+use crate::tree::vocabulary::states::{SHOWING, StateBits, VISIBLE};
 use crate::tree::{Extents, Field, ObservedRead};
 use agent_desktop_core::adapter::live_element::incomplete_live_evidence;
 use agent_desktop_core::{AdapterError, LocatorEvidence, tree::state};
-
-pub(crate) fn is_sentinel(rect: Extents) -> bool {
-    rect.x == i32::MIN || rect.y == i32::MIN
-}
-
-pub(crate) fn is_placed(rect: Extents) -> bool {
-    !is_sentinel(rect) && rect.width > 0 && rect.height > 0
-}
 
 /// L6-9: VISIBLE without SHOWING at INT32_MIN is not drawn.
 pub(crate) fn not_drawn(visible: bool, showing: bool, sentinel: bool) -> bool {
@@ -96,18 +89,19 @@ pub(crate) fn derived_offscreen(read: &ObservedRead, placement: &Placement) -> O
             .node
             .zip(placement.container)
             .is_some_and(|(node, container)| {
-                crate::tree::hit_test::hit_guard::aimable(node)
-                    && crate::tree::hit_test::hit_guard::aimable(container)
+                aimable(node)
+                    && aimable(container)
                     && node
                         .x
                         .checked_add(node.width / 2)
                         .zip(node.y.checked_add(node.height / 2))
-                        .is_some_and(|point| {
-                            !crate::tree::hit_test::hit_guard::admits(container, point)
-                        })
+                        .is_some_and(|point| !admits(container, point))
             });
     let off_screen = verdict != Some(true)
-        && off_every_display(screen_rect(read, placement), placement.displays.as_deref());
+        && off_every_display(
+            pointer_extents(read, placement),
+            placement.displays.as_deref(),
+        );
     match verdict {
         _ if off_screen || centre_clipped => Some(true),
         Some(false) if container_unread || hidden => None,
@@ -115,23 +109,44 @@ pub(crate) fn derived_offscreen(read: &ObservedRead, placement: &Placement) -> O
     }
 }
 
-/// The node's rectangle in screen coordinates: the toolkit's own extents when
-/// it reports global positions, the provable pointer rectangle otherwise.
-fn screen_rect(read: &ObservedRead, placement: &Placement) -> Option<Extents> {
-    if reports_global_position(&placement.toolkit) {
-        return match &read.node.extents {
-            Field::Present(extents) => Some(*extents),
-            Field::Absent | Field::Failed(_) => None,
-        };
+/// The scale from the frame's toolkit coordinates to X pixels, when the frame
+/// was measured or is a popup read at the display's own scale.
+fn measured_scale(placement: &Placement) -> Option<Quarter> {
+    if placement.popup_origin.is_some() {
+        return Some(Quarter::UNIT);
     }
-    pointer_extents(read, placement)
+    match placement.transform {
+        Some(Transform::Calibrated(calibration)) => Some(calibration.scale()),
+        Some(Transform::Uncalibrated(_)) | None => None,
+    }
 }
 
+/// A global toolkit's own extents in X pixels where the frame was measured,
+/// as the toolkit read them where it was not. The snapshot judges an
+/// unmeasured frame the same way, so the two never disagree.
+fn global_device_rect(extents: Extents, placement: &Placement) -> Option<Extents> {
+    match placement.transform {
+        Some(Transform::Calibrated(calibration)) if placement.popup_origin.is_none() => {
+            calibration.to_device(extents)
+        }
+        _ => Some(extents),
+    }
+}
+
+/// The rectangle a pointer is aimed at: a global toolkit's own extents in X
+/// pixels where the frame was measured and as the toolkit read them where it
+/// was not, the provable pointer rectangle otherwise.
 pub(crate) fn pointer_extents(read: &ObservedRead, placement: &Placement) -> Option<Extents> {
     let Field::Present(screen) = &read.node.extents else {
         return None;
     };
-    let window: Extents = placement.node?;
+    if reports_global_position(&placement.toolkit) {
+        return match placement.transform {
+            Some(Transform::Uncalibrated(_)) | None => Some(*screen),
+            Some(Transform::Calibrated(_)) => global_device_rect(*screen, placement),
+        };
+    }
+    let window = measured_scale(placement)?.scale_rect(placement.node?)?;
     let origin = placement.popup_origin.or_else(|| {
         placement.x11.and_then(|x11| {
             Some((

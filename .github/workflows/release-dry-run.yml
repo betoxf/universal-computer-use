@@ -27,11 +27,13 @@ on:
       - 'scripts/check-elf-glibc-floor.sh'
       - 'scripts/check-elf-glibc-floor-selftest.sh'
       - 'scripts/check-linux-archive-contents.sh'
-      - 'scripts/ffi-archive-readme-linux.md'
-      - 'scripts/private-session.sh'
+      - 'crates/ffi/archive-readme-linux.md'
+      - 'tests/e2e-linux/session/private-session.sh'
       - 'tests/linux-dist/**'
       - 'tests/ffi-python/**'
       - 'scripts/ci-ffi-helper-discovery-smoke.sh'
+      - '.cargo/config.toml'
+      - 'scripts/check-windows-crt-imports.ps1'
 
 permissions: {}
 
@@ -150,7 +152,15 @@ jobs:
       - name: Smoke-run the built binary (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
-        run: '& "target/${{ matrix.target }}/release/agent-desktop.exe" version'
+        run: |
+          $binary = "target/${{ matrix.target }}/release/agent-desktop.exe"
+          & scripts/check-windows-crt-imports.ps1 $binary
+          if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $binary version
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "FAIL: agent-desktop version exited $LASTEXITCODE on the freshly built binary"
+            exit $LASTEXITCODE
+          }
 
       - name: Create tarball (macOS)
         if: runner.os == 'macOS'
@@ -194,7 +204,7 @@ jobs:
           "$hash  $tarball" | Out-File -Encoding ascii "${tarball}.sha256"
 
       - name: Upload artifact
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dry-run-binary-${{ matrix.target }}
           path: |
@@ -299,7 +309,7 @@ jobs:
 
           Docs: https://github.com/vercel-labs/agent-desktop/tree/main/skills/agent-desktop-ffi
           EOF
-          cat scripts/ffi-archive-readme-linux.md >> "$STAGE/README.md"
+          cat crates/ffi/archive-readme-linux.md >> "$STAGE/README.md"
           # shellcheck disable=SC2016
           echo '- `lib/agent-desktop-linux-clipboard-owner` — clipboard owner helper, colocated for library-image discovery' >> "$STAGE/README.md"
           (cd "$STAGE" && sha256sum lib/* include/* LICENSE > SHA256SUMS)
@@ -329,7 +339,7 @@ jobs:
           Compress-Archive -Path $stage -DestinationPath "$stage.zip"
 
       - name: Upload artifact
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dry-run-ffi-${{ matrix.target }}
           path: |
@@ -360,7 +370,7 @@ jobs:
           persist-credentials: false
 
       - name: Download this target's CLI and FFI archives
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: "dry-run-{binary,ffi}-${{ matrix.target }}"
           merge-multiple: true
@@ -397,12 +407,12 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
 
       - name: Download this architecture's CLI and FFI archives
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: "dry-run-{binary,ffi}-${{ matrix.target }}"
           merge-multiple: true
@@ -440,15 +450,15 @@ jobs:
           mkdir -p target/release-ffi target/release
           cp "$FFI_DIR/lib/libagent_desktop_ffi.so" target/release-ffi/
           cp "$FFI_DIR/lib/agent-desktop-linux-clipboard-owner" target/release/
-          AGENT_DESKTOP_WM_ROOT=/ scripts/private-session.sh --wm -- \
+          AGENT_DESKTOP_WM_ROOT=/ tests/e2e-linux/session/private-session.sh --wm -- \
             scripts/ci-ffi-helper-discovery-smoke.sh
 
       - name: Real C consumer against the extracted FFI archive
         run: |
-          AGENT_DESKTOP_WM_ROOT=/ scripts/private-session.sh --wm -- \
+          AGENT_DESKTOP_WM_ROOT=/ tests/e2e-linux/session/private-session.sh --wm -- \
             tests/linux-dist/run-consumer.sh "$(ls -d extracted/agent-desktop-ffi-v/agent-desktop-ffi-v*)"
 
       - name: Packed npm install from the extracted CLI archive
         run: |
-          AGENT_DESKTOP_WM_ROOT=/ scripts/private-session.sh --wm -- \
+          AGENT_DESKTOP_WM_ROOT=/ tests/e2e-linux/session/private-session.sh --wm -- \
             tests/linux-dist/run-npm-install.sh "archives"

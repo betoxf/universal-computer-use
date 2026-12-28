@@ -61,3 +61,56 @@ fn offscreen_on_a_container_does_not_reach_its_children() {
             .contains(&state::OFFSCREEN.to_string())
     );
 }
+
+#[test]
+fn every_node_of_a_minimized_owner_reports_offscreen_whatever_the_provider_read() {
+    let fake = FakeTree::default()
+        .in_minimized_window()
+        .with_children(1, &[2, 3])
+        .with_children(2, &[4])
+        .reading(1, &[enabled_true(), flag(TreeProperty::IsOffscreen, false)])
+        .reading(2, &[enabled_true(), flag(TreeProperty::IsOffscreen, false)])
+        .reading(3, &[enabled_true()])
+        .reading(4, &[enabled_true(), flag(TreeProperty::IsOffscreen, false)]);
+
+    let outcome = walk(&fake, budget(10));
+    let root = outcome
+        .tree
+        .into_accessibility_tree()
+        .expect("a complete walk projects");
+
+    let mut pending = vec![&root];
+    let mut visited = 0;
+    while let Some(node) = pending.pop() {
+        visited += 1;
+        assert!(
+            node.presentation
+                .states
+                .contains(&state::OFFSCREEN.to_string()),
+            "node {visited} lacks offscreen"
+        );
+        pending.extend(node.children.iter());
+    }
+    assert_eq!(visited, 4);
+}
+
+#[test]
+fn a_window_that_is_not_minimized_leaves_offscreen_to_the_provider() {
+    let fake = FakeTree::default()
+        .with_children(1, &[2])
+        .reading(1, &[enabled_true(), flag(TreeProperty::IsOffscreen, false)])
+        .reading(2, &[enabled_true(), flag(TreeProperty::IsOffscreen, false)]);
+
+    let outcome = walk(&fake, budget(10));
+    let root = outcome
+        .tree
+        .into_accessibility_tree()
+        .expect("a complete walk projects");
+
+    assert!(
+        !root
+            .presentation
+            .states
+            .contains(&state::OFFSCREEN.to_string())
+    );
+}

@@ -2,9 +2,10 @@ mod check;
 mod check_result;
 mod evaluate;
 mod evidence;
+pub(crate) mod foreground;
 mod gates;
 mod hit_test_evidence;
-mod live;
+pub(crate) mod live;
 mod occluder;
 mod pointer_delivery;
 pub(crate) mod pointer_timeout;
@@ -15,6 +16,7 @@ mod stability;
 mod stability_evidence;
 pub(crate) mod stability_sampler;
 mod status;
+mod suggestion;
 
 #[cfg(test)]
 pub(crate) use check::ActionabilityCheck;

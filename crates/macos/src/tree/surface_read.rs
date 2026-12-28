@@ -1,10 +1,9 @@
-use agent_desktop_core::{AdapterError, ErrorCode};
-use std::time::Instant;
+use agent_desktop_core::{AdapterError, Deadline, ErrorCode};
 
 pub(crate) fn elements(
     element: &super::AXElement,
     attribute: &str,
-    deadline: Instant,
+    deadline: Deadline,
 ) -> Result<Vec<super::AXElement>, AdapterError> {
     elements_with_reader(attribute, deadline, |attribute| {
         super::query::child_read::read_attribute_children(
@@ -16,11 +15,27 @@ pub(crate) fn elements(
     })
 }
 
-fn elements_with_reader(
+/// Up to `limit` children the element answered with. A list cut at `limit` is
+/// not a failure, because the caller asked for a bounded window, but a source
+/// that did not answer is an error: an unreadable list is never an empty one.
+pub(crate) fn answered_elements_bounded(
+    element: &super::AXElement,
     attribute: &str,
-    deadline: Instant,
-    read_attribute: impl FnMut(&str) -> super::query::child_read::ChildRead,
+    limit: usize,
+    deadline: Deadline,
 ) -> Result<Vec<super::AXElement>, AdapterError> {
+    bounded_with_reader(attribute, deadline, |attribute| {
+        super::query::child_read::read_attribute_children(element, attribute, limit, deadline)
+    })
+}
+
+/// One resilient child read, before any caller-specific judgment of it: a
+/// permission failure and an invalid element are reported as they are.
+fn read_children(
+    attribute: &str,
+    deadline: Deadline,
+    read_attribute: impl FnMut(&str) -> super::query::child_read::ChildRead,
+) -> Result<super::query::child_read::ChildRead, AdapterError> {
     let read = super::query::child_source::read_resilient(&[attribute], deadline, read_attribute);
     if read.status.api_disabled {
         return Err(map_error(attribute, accessibility_sys::kAXErrorAPIDisabled));
@@ -32,6 +47,36 @@ fn elements_with_reader(
             accessibility_sys::kAXErrorInvalidUIElement,
         ));
     }
+    Ok(read)
+}
+
+fn bounded_with_reader(
+    attribute: &str,
+    deadline: Deadline,
+    read_attribute: impl FnMut(&str) -> super::query::child_read::ChildRead,
+) -> Result<Vec<super::AXElement>, AdapterError> {
+    let read = read_children(attribute, deadline, read_attribute)?;
+    if !read.complete || !read.answered() {
+        return Err(AdapterError::new(
+            ErrorCode::AppUnresponsive,
+            format!("Accessibility source did not answer for {attribute}"),
+        )
+        .with_details(serde_json::json!({
+            "kind": "surface_array_unavailable",
+            "attribute": attribute,
+            "answered": read.answered(),
+        }))
+        .with_disposition(agent_desktop_core::DeliverySemantics::not_delivered()));
+    }
+    Ok(read.elements)
+}
+
+fn elements_with_reader(
+    attribute: &str,
+    deadline: Deadline,
+    read_attribute: impl FnMut(&str) -> super::query::child_read::ChildRead,
+) -> Result<Vec<super::AXElement>, AdapterError> {
+    let read = read_children(attribute, deadline, read_attribute)?;
     if !read.complete || read.truncated() {
         return Err(AdapterError::new(
             ErrorCode::AppUnresponsive,
@@ -73,7 +118,7 @@ fn native_ax_error(api_disabled: bool, invalid_element: bool, cannot_complete: u
 pub(crate) fn element(
     source: &super::AXElement,
     attribute: &str,
-    deadline: Instant,
+    deadline: Deadline,
 ) -> Result<Option<super::AXElement>, AdapterError> {
     prepare(source, deadline)?;
     finish(
@@ -86,7 +131,7 @@ pub(crate) fn element(
 pub(crate) fn string(
     element: &super::AXElement,
     attribute: &str,
-    deadline: Instant,
+    deadline: Deadline,
 ) -> Result<Option<String>, AdapterError> {
     prepare(element, deadline)?;
     finish(
@@ -99,7 +144,7 @@ pub(crate) fn string(
 pub(crate) fn boolean(
     element: &super::AXElement,
     attribute: &str,
-    deadline: Instant,
+    deadline: Deadline,
 ) -> Result<Option<bool>, AdapterError> {
     prepare(element, deadline)?;
     finish(
@@ -109,25 +154,25 @@ pub(crate) fn boolean(
     )
 }
 
-pub(crate) fn ensure_before_deadline(deadline: Instant) -> Result<(), AdapterError> {
-    if Instant::now() >= deadline {
+pub(crate) fn ensure_before_deadline(deadline: Deadline) -> Result<(), AdapterError> {
+    if deadline.is_expired() {
         return Err(deadline_error());
     }
     Ok(())
 }
 
-fn prepare(element: &super::AXElement, deadline: Instant) -> Result<(), AdapterError> {
-    if deadline.saturating_duration_since(Instant::now()).is_zero() {
-        return Err(deadline_error());
-    }
-    super::properties::attributes::set_messaging_timeout(element, deadline)?;
-    Ok(())
+/// The deadline a surface read must still have before it touches the element.
+/// Every attribute read installs the element's messaging timeout itself, so a
+/// read that installed one here first paid for a second round trip per
+/// attribute instead of adding any protection.
+pub(super) fn prepare(_element: &super::AXElement, deadline: Deadline) -> Result<(), AdapterError> {
+    ensure_before_deadline(deadline)
 }
 
-fn finish<T>(
+pub(super) fn finish<T>(
     result: Result<Option<T>, i32>,
     attribute: &str,
-    deadline: Instant,
+    deadline: Deadline,
 ) -> Result<Option<T>, AdapterError> {
     if result
         .as_ref()
@@ -141,17 +186,30 @@ fn finish<T>(
 
 pub(crate) fn map_error(attribute: &str, error: i32) -> AdapterError {
     use accessibility_sys::{
-        kAXErrorAPIDisabled, kAXErrorCannotComplete, kAXErrorInvalidUIElement,
+        kAXErrorAPIDisabled, kAXErrorCannotComplete, kAXErrorIllegalArgument,
+        kAXErrorInvalidUIElement,
     };
 
-    let code = if error == kAXErrorAPIDisabled {
-        ErrorCode::PermDenied
+    let (code, suggestion) = if error == kAXErrorAPIDisabled {
+        (
+            ErrorCode::PermDenied,
+            "Grant Accessibility permission, then retry",
+        )
+    } else if error == kAXErrorInvalidUIElement || error == kAXErrorIllegalArgument {
+        (
+            ErrorCode::StaleRef,
+            "The element no longer exists. Run 'snapshot' to refresh, then retry with the updated ref.",
+        )
     } else if error == kAXErrorCannotComplete {
-        ErrorCode::Timeout
-    } else if error == kAXErrorInvalidUIElement {
-        ErrorCode::AppUnresponsive
+        (
+            ErrorCode::Timeout,
+            "Retry after the application finishes updating its accessibility surfaces",
+        )
     } else {
-        ErrorCode::ActionFailed
+        (
+            ErrorCode::ActionFailed,
+            "Run 'snapshot' to read the current surfaces, then retry",
+        )
     };
     AdapterError::new(
         code,
@@ -164,7 +222,7 @@ pub(crate) fn map_error(attribute: &str, error: i32) -> AdapterError {
         "complete": false,
         "retryable": error == kAXErrorCannotComplete,
     }))
-    .with_suggestion("Retry after the application finishes updating its accessibility surfaces")
+    .with_suggestion(suggestion)
 }
 
 fn deadline_error() -> AdapterError {
@@ -190,18 +248,26 @@ mod tests {
         );
         assert_eq!(
             map_error("AXRole", kAXErrorInvalidUIElement).code,
-            ErrorCode::AppUnresponsive
+            ErrorCode::StaleRef
         );
         let stale = map_error("AXRole", kAXErrorInvalidUIElement);
         let details = stale.details.unwrap();
         assert_eq!(details["complete"], false);
         assert_eq!(details["retryable"], false);
         assert_eq!(details["ax_error"], kAXErrorInvalidUIElement);
+        assert_eq!(
+            map_error("AXRole", accessibility_sys::kAXErrorIllegalArgument).code,
+            ErrorCode::StaleRef
+        );
+        let suggestion = map_error("AXRole", kAXErrorInvalidUIElement)
+            .suggestion
+            .unwrap();
+        assert!(suggestion.contains("snapshot"), "{suggestion}");
     }
 
     #[test]
     fn permission_failure_survives_expiry_but_success_never_does() {
-        let expired = Instant::now();
+        let expired = Deadline::after(0).unwrap();
         let permission = finish::<()>(Err(kAXErrorAPIDisabled), "AXRole", expired).unwrap_err();
         assert_eq!(permission.code, ErrorCode::PermDenied);
         assert_eq!(
@@ -228,6 +294,27 @@ mod tests {
     }
 
     #[test]
+    fn a_bounded_read_refuses_a_source_that_did_not_answer() {
+        let deadline = Deadline::after(60_000).unwrap();
+        let error = bounded_with_reader("AXChildren", deadline, |_| {
+            super::super::query::child_read::ChildRead::unanswered()
+        })
+        .err()
+        .expect("an unanswered source is never an empty answer");
+        assert_eq!(error.code, ErrorCode::AppUnresponsive);
+        assert_eq!(error.details.unwrap()["kind"], "surface_array_unavailable");
+        assert!(
+            bounded_with_reader("AXChildren", deadline, |_| {
+                let mut read = super::super::query::child_read::ChildRead::empty(true);
+                read.total_count = 10;
+                read
+            })
+            .expect("a bounded window may be shorter than the list")
+            .is_empty()
+        );
+    }
+
+    #[test]
     fn a_busy_read_is_retryable_while_a_terminal_one_is_not() {
         assert!(map_error("AXRole", kAXErrorCannotComplete).is_transient_incomplete_read());
         assert!(!map_error("AXRole", kAXErrorAPIDisabled).is_transient_incomplete_read());
@@ -236,7 +323,8 @@ mod tests {
 
     #[test]
     fn expired_deadline_fails_without_native_reads() {
-        let error = ensure_before_deadline(Instant::now()).expect_err("expired deadline");
+        let error =
+            ensure_before_deadline(Deadline::after(0).unwrap()).expect_err("expired deadline");
 
         assert_eq!(error.code, ErrorCode::Timeout);
     }
@@ -262,33 +350,29 @@ mod tests {
     #[test]
     fn array_retryability_comes_from_native_transience_not_truncation() {
         for variant in 0..6 {
-            let error = elements_with_reader(
-                "AXChildren",
-                Instant::now() + std::time::Duration::from_secs(1),
-                |_| {
-                    let mut read =
-                        super::super::query::child_read::ChildRead::empty(matches!(variant, 2 | 5));
-                    match variant {
-                        0 => read.status.health.cannot_complete = 1,
-                        1 => read.status.count_changed = true,
-                        2 | 4 | 5 => {
-                            read.total_count = agent_desktop_core::ObservationBudget::default()
-                                .max_children_per_node
-                                + 1;
-                            if variant >= 4 {
-                                read.status.health.cannot_complete = 1;
-                                read.status.count_changed = true;
-                            }
+            let error = elements_with_reader("AXChildren", Deadline::after(1000).unwrap(), |_| {
+                let mut read =
+                    super::super::query::child_read::ChildRead::empty(matches!(variant, 2 | 5));
+                match variant {
+                    0 => read.status.health.cannot_complete = 1,
+                    1 => read.status.count_changed = true,
+                    2 | 4 | 5 => {
+                        read.total_count = agent_desktop_core::ObservationBudget::default()
+                            .max_children_per_node
+                            + 1;
+                        if variant >= 4 {
+                            read.status.health.cannot_complete = 1;
+                            read.status.count_changed = true;
                         }
-                        _ => read.status.health.native_read_failures = 1,
                     }
-                    if variant == 5 {
-                        read.complete = false;
-                        read.prefix_certain = false;
-                    }
-                    read
-                },
-            )
+                    _ => read.status.health.native_read_failures = 1,
+                }
+                if variant == 5 {
+                    read.complete = false;
+                    read.prefix_certain = false;
+                }
+                read
+            })
             .err()
             .expect("incomplete array read must fail");
             assert_eq!(error.code, ErrorCode::AppUnresponsive);
@@ -300,17 +384,14 @@ mod tests {
     #[test]
     fn surface_read_recovers_transient_failure_before_reporting_missing_windows() {
         let mut calls = 0;
-        let result = elements_with_reader(
-            "AXWindows",
-            Instant::now() + std::time::Duration::from_secs(60),
-            |attribute| {
+        let result =
+            elements_with_reader("AXWindows", Deadline::after(60000).unwrap(), |attribute| {
                 assert_eq!(attribute, "AXWindows");
                 calls += 1;
                 let mut read = super::super::query::child_read::ChildRead::empty(calls > 1);
                 read.status.health.cannot_complete = u64::from(calls == 1);
                 read
-            },
-        );
+            });
         assert_eq!(calls, 2);
         assert!(result.unwrap().is_empty());
     }

@@ -1,20 +1,21 @@
+use crate::system::display::session_capabilities::SessionCapabilities;
 use agent_desktop_core::system::launch_options::LaunchOptions;
 use agent_desktop_core::system::launch_result::LaunchResult;
 use agent_desktop_core::system::process_state::ProcessState;
 use agent_desktop_core::{
-    ActionResult, AdapterError, AdapterSession, AppInfo, Deadline, DismissAllNotificationsRequest,
-    DismissNotificationRequest, DisplayInfo, ImageBuffer, InteractionLease, InteractionLeaseScope,
-    InteractionPolicy, KeyCombo, NotificationActionRequest, NotificationFilter, NotificationInfo,
-    OperationReport, PermissionReport, ProcessIdentity, ScreenshotTarget, SessionAffinity,
-    SignalBaseline, SignalFilter, SnapshotSurface, SystemOps, WindowInfo, WindowOp,
+    ActionResult, AdapterError, AppInfo, Deadline, DeliverySemantics,
+    DismissAllNotificationsRequest, DismissNotificationRequest, DisplayInfo, ImageBuffer,
+    InteractionLease, InteractionPolicy, KeyCombo, NotificationActionRequest, NotificationFilter,
+    NotificationInfo, OperationReport, PermissionReport, ProcessIdentity, ScreenshotTarget,
+    SignalBaseline, SignalFilter, SnapshotSurface, SurfaceOpening, SystemOps, WindowInfo, WindowOp,
 };
 
 use crate::adapter::LinuxAdapter;
 use crate::notifications;
 use crate::system::{
     close,
-    focus::key_dispatch,
-    interaction::{action_clock, interaction_lease, session},
+    focus::{escape_popup, key_dispatch},
+    interaction::{action_clock, interaction_lease},
     launch,
     menu::{menu_surface, menu_wait},
     permissions,
@@ -44,6 +45,10 @@ impl SystemOps for LinuxAdapter {
         crate::system::overlay::cursor_overlay::update(control)
     }
 
+    fn run_cursor_overlay_child(&self) -> Option<Result<(), AdapterError>> {
+        crate::system::overlay::renderer::process::entry_from_env()
+    }
+
     fn acquire_interaction_lease(
         &self,
         deadline: Deadline,
@@ -53,18 +58,27 @@ impl SystemOps for LinuxAdapter {
 
     fn acquire_scoped_interaction_lease(
         &self,
-        scope: InteractionLeaseScope,
+        scope: agent_desktop_core::InteractionLeaseScope,
         deadline: Deadline,
     ) -> Result<InteractionLease, AdapterError> {
-        interaction_lease::acquire_for(scope, deadline)
+        interaction_lease::acquire_for(&scope, deadline)
     }
 
     fn permission_report(&self, deadline: Deadline) -> Result<PermissionReport, AdapterError> {
         permissions::report(self.bus(), deadline)
     }
 
+    fn request_permissions(
+        &self,
+        lease: &InteractionLease,
+    ) -> Result<PermissionReport, AdapterError> {
+        let deadline = lease.deadline();
+        permissions::request_grant(&SessionCapabilities::current(), deadline)?;
+        self.permission_report(deadline)
+    }
+
     fn focused_window(&self, deadline: Deadline) -> Result<Option<WindowInfo>, AdapterError> {
-        crate::system::focused_window(self.bus(), deadline)
+        crate::system::focused_window(self.bus(), &SessionCapabilities::current(), deadline)
     }
 
     fn resolve_window_strict(
@@ -72,15 +86,38 @@ impl SystemOps for LinuxAdapter {
         win: &WindowInfo,
         deadline: Deadline,
     ) -> Result<WindowInfo, AdapterError> {
-        crate::system::resolve_window_strict(self.bus(), win, deadline)
+        crate::system::resolve_window_strict(
+            self.bus(),
+            &SessionCapabilities::current(),
+            win,
+            deadline,
+        )
+    }
+
+    fn resolve_ref_focus_window(
+        &self,
+        entry: &agent_desktop_core::RefEntry,
+        deadline: Deadline,
+    ) -> Result<WindowInfo, AdapterError> {
+        crate::system::window::ref_focus::resolve_ref_focus_window(self, entry, deadline)
     }
 
     fn list_displays(&self, deadline: Deadline) -> Result<Vec<DisplayInfo>, AdapterError> {
         crate::system::list_displays(deadline)
     }
 
-    fn focus_window(&self, win: &WindowInfo, lease: &InteractionLease) -> Result<(), AdapterError> {
-        crate::system::focus::focus_window::focus_window(self.bus(), win, lease)
+    fn focus_window(
+        &self,
+        win: &WindowInfo,
+        lease: &InteractionLease,
+    ) -> Result<DeliverySemantics, AdapterError> {
+        crate::system::focus::focus_window::focus_window(self.bus(), win, lease).map(|activation| {
+            if activation.dispatched() {
+                DeliverySemantics::delivered_unverified()
+            } else {
+                DeliverySemantics::not_delivered()
+            }
+        })
     }
 
     fn close_app(
@@ -88,15 +125,16 @@ impl SystemOps for LinuxAdapter {
         app: &AppInfo,
         force: bool,
         lease: &InteractionLease,
+        policy: agent_desktop_core::InteractionPolicy,
     ) -> Result<OperationReport, AdapterError> {
-        close::close_app(self.bus(), app, force, lease)
+        close::close_app(self.bus(), app, force, lease, policy)
     }
 
     fn launch_app(
         &self,
         id: &str,
         options: &LaunchOptions,
-        lease: &InteractionLease,
+        lease: InteractionLease,
     ) -> Result<LaunchResult, AdapterError> {
         launch::launch_app(self.bus(), id, options, lease)
     }
@@ -107,7 +145,7 @@ impl SystemOps for LinuxAdapter {
         port: u16,
         deadline: Deadline,
     ) -> Result<bool, AdapterError> {
-        crate::system::process::tcp_listener::owns_listener(&process, port, deadline)
+        crate::system::process::proc_scan::owns_listener(&process, port, deadline)
     }
 
     fn process_state(
@@ -118,18 +156,46 @@ impl SystemOps for LinuxAdapter {
         process_state::process_state(self.bus(), process, deadline)
     }
 
+    fn read_front(
+        &self,
+        deadline: Deadline,
+    ) -> Result<agent_desktop_core::FrontView, AdapterError> {
+        crate::system::focus::focus_front::read_front(deadline)
+    }
+
+    fn front_process(&self, pid: u32) -> Option<agent_desktop_core::FrontProcess> {
+        crate::system::focus::focus_front::front_process(pid)
+    }
+
+    fn spawned_descendants(&self, root: u32, since_ms: u64) -> Option<Vec<u32>> {
+        crate::system::focus::focus_front::spawned_descendants(root, since_ms)
+    }
+
+    fn keep_below(
+        &self,
+        window: &agent_desktop_core::FrontWindow,
+        above: &agent_desktop_core::FrontWindow,
+        _lease: &InteractionLease,
+    ) -> Result<(), AdapterError> {
+        crate::system::focus::focus_front::keep_below(window, above)
+    }
+
+    fn give_back(
+        &self,
+        window: &agent_desktop_core::FrontWindow,
+        _lease: &InteractionLease,
+    ) -> Result<(), AdapterError> {
+        crate::system::focus::focus_front::give_back(window)
+    }
+
     fn window_op(
         &self,
         win: &WindowInfo,
         op: WindowOp,
+        policy: agent_desktop_core::InteractionPolicy,
         lease: &InteractionLease,
     ) -> Result<OperationReport, AdapterError> {
-        window_op::window_op(self.bus(), win, op, lease)
-    }
-
-    /// X11 and Wayland inject modifier edges into the session keyboard.
-    fn targeted_press_shares_session_keyboard(&self) -> bool {
-        true
+        window_op::window_op(self.bus(), win, op, policy, lease)
     }
 
     fn press_key_for_app(
@@ -155,6 +221,22 @@ impl SystemOps for LinuxAdapter {
         let result = key_dispatch::press_key_for_window(self.bus(), window, combo, policy, lease);
         action_clock::mark_outcome(Some(window.pid.get()), &result);
         result
+    }
+
+    fn close_transient_surface(
+        &self,
+        process: &ProcessIdentity,
+        window: Option<&WindowInfo>,
+        policy: InteractionPolicy,
+        lease: &InteractionLease,
+    ) -> Result<Option<ActionResult>, AdapterError> {
+        escape_popup::close_transient_surface(
+            (self.bus(), &SessionCapabilities::current()),
+            process,
+            window,
+            policy,
+            lease,
+        )
     }
 
     fn is_blocked_combo(&self, combo: &KeyCombo) -> bool {
@@ -195,52 +277,22 @@ impl SystemOps for LinuxAdapter {
     }
 
     fn supported_surfaces(&self) -> Vec<SnapshotSurface> {
-        let Ok(deadline) = Deadline::after(SURFACE_PROBE_MS) else {
-            return Vec::new();
-        };
-        if !permissions::accessibility_answers(self.bus(), deadline) {
-            return Vec::new();
+        let mut surfaces = answering_app_surfaces(self.bus());
+        if !surfaces.is_empty() {
+            surfaces.extend(shell::supported(self.bus()));
         }
-        let mut surfaces = vec![
-            SnapshotSurface::Window,
-            SnapshotSurface::Sheet,
-            SnapshotSurface::Alert,
-        ];
-        surfaces.extend(menu_surface::supported());
-        surfaces.extend(shell::supported(self.bus()));
         surfaces
     }
 
     fn check_surface_support(&self, requested: SnapshotSurface) -> Result<(), AdapterError> {
-        if matches!(
-            requested,
-            SnapshotSurface::Window
-                | SnapshotSurface::Sheet
-                | SnapshotSurface::Alert
-                | SnapshotSurface::Menu
-        ) {
-            return Ok(());
-        }
-        let supported = self.supported_surfaces();
-        if supported.contains(&requested) {
-            return Ok(());
-        }
-        Err(requested.unavailable_error(&supported))
-    }
-
-    fn open_session(
-        &self,
-        _affinity: &SessionAffinity,
-        deadline: Deadline,
-    ) -> Result<Box<dyn AdapterSession>, AdapterError> {
-        Ok(Box::new(session::open(self.bus(), deadline)?))
+        check_surface(requested, || self.supported_surfaces())
     }
 
     fn dismiss_all_notifications(
         &self,
         request: DismissAllNotificationsRequest<'_>,
         lease: &InteractionLease,
-    ) -> Result<(Vec<NotificationInfo>, Vec<String>), AdapterError> {
+    ) -> Result<(Vec<NotificationInfo>, Vec<AdapterError>), AdapterError> {
         notifications::dismiss_all(self.bus(), request, lease)
     }
 
@@ -279,17 +331,48 @@ impl SystemOps for LinuxAdapter {
         surface: SnapshotSurface,
         policy: InteractionPolicy,
         lease: &InteractionLease,
-    ) -> Result<WindowInfo, AdapterError> {
+    ) -> Result<SurfaceOpening, AdapterError> {
         shell::open_surface(self.bus(), surface, policy, lease)
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use agent_desktop_core::SystemOps;
+/// An application surface needs no probe. Any other kind is checked against
+/// the surfaces that work now, the list `status` reports, and a refusal names
+/// that whole list, shell surfaces included.
+fn check_surface(
+    requested: SnapshotSurface,
+    supported: impl FnOnce() -> Vec<SnapshotSurface>,
+) -> Result<(), AdapterError> {
+    if app_surfaces().contains(&requested) {
+        return Ok(());
+    }
+    let supported = supported();
+    if supported.contains(&requested) {
+        return Ok(());
+    }
+    Err(requested.unavailable_error(&supported))
+}
 
-    #[test]
-    fn targeted_press_uses_the_session_keyboard() {
-        assert!(crate::adapter::LinuxAdapter::new().targeted_press_shares_session_keyboard());
+/// The application surfaces, or none when the session's accessibility bus
+/// does not answer.
+fn answering_app_surfaces(bus: &crate::system::SharedBus) -> Vec<SnapshotSurface> {
+    match Deadline::after(SURFACE_PROBE_MS) {
+        Ok(deadline) if permissions::accessibility_answers(bus, deadline) => app_surfaces(),
+        _ => Vec::new(),
     }
 }
+
+/// The surfaces of an application window that every session reads.
+fn app_surfaces() -> Vec<SnapshotSurface> {
+    let mut surfaces = vec![
+        SnapshotSurface::Window,
+        SnapshotSurface::Sheet,
+        SnapshotSurface::Alert,
+    ];
+    surfaces.extend(menu_surface::supported());
+    surfaces
+}
+
+#[cfg(test)]
+#[path = "adapter_surface_tests.rs"]
+mod surface_tests;

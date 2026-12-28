@@ -1,4 +1,4 @@
-"""Run by name inside scripts/private-session.sh --wm with AGENT_DESKTOP_E2E_BIN."""
+"""Run by name inside tests/e2e-linux/session/private-session.sh --wm with AGENT_DESKTOP_E2E_BIN."""
 
 import json
 import os

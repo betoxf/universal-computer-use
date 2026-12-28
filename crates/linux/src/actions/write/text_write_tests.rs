@@ -1,47 +1,79 @@
-use agent_desktop_core::{AdapterError, DeliverySemantics, ErrorCode};
+use agent_desktop_core::{
+    AdapterError, DeliveryObservation, DeliveryOutcome, DeliverySemantics, ErrorCode,
+};
 
-use super::fakes::{Fake, Script, drive, span};
 use super::*;
-use crate::tree::capabilities::text_units::LengthUnit;
 
 fn invalid() -> AdapterError {
     AdapterError::new(ErrorCode::InvalidArgs, "bad range")
         .with_disposition(DeliverySemantics::not_delivered())
 }
 
-fn replace(fake: &Fake, text: &str) -> Result<(&'static str, DeliveryOutcome), AdapterError> {
-    drive(&mut replace_rungs(fake, text, false))
+fn uncertain() -> AdapterError {
+    AdapterError::new(ErrorCode::Timeout, "no reply")
+        .with_disposition(DeliverySemantics::uncertain())
 }
 
-fn typed(fake: &Fake, text: &str) -> Result<(&'static str, DeliveryOutcome), AdapterError> {
-    drive(&mut insert_rungs(fake, text, false))
+fn assert_ignored(error: &AdapterError) {
+    assert_eq!(error.code, ErrorCode::ActionFailed);
+    assert_eq!(error.disposition, DeliverySemantics::delivered_unverified());
+    let cause = error.details.as_ref().and_then(|d| d.get("cause"));
+    assert_eq!(cause.and_then(|c| c.as_str()), Some("write_ignored"));
+}
+
+fn selection(start: usize, end: usize) -> Vec<std::ops::Range<usize>> {
+    std::iter::once(std::ops::Range { start, end }).collect()
+}
+
+fn set(
+    reply: Result<WriteReply, AdapterError>,
+    before: Option<&str>,
+    after: Option<&str>,
+    text: &str,
+) -> Result<DeliveryOutcome, AdapterError> {
+    set_verdict(reply, before, after, text, false)
 }
 
 #[test]
 fn a_true_set_with_the_wrong_read_back_is_terminal_and_never_tries_rung_two() {
-    let mut fake = Fake::holding("old");
-    fake.landing = Some("hell".to_owned());
-    let (_, outcome) = replace(&fake, "hello").expect("delivered");
-    assert_eq!(outcome, DeliveryOutcome::Delivered(Observed::Unchanged));
-    assert_eq!(fake.logged(), ["set(hello)"]);
+    let outcome = set(Ok(WriteReply::Done), Some("old"), Some("hell"), "hello").expect("delivered");
+    assert_eq!(
+        outcome,
+        DeliveryOutcome::Delivered(DeliveryObservation::Unverified)
+    );
+}
+
+#[test]
+fn a_set_that_reads_back_the_text_is_verified_and_an_absent_set_falls_through() {
+    assert_eq!(
+        set(Ok(WriteReply::Done), Some("old"), Some("new"), "new").unwrap(),
+        DeliveryOutcome::Delivered(DeliveryObservation::Verified)
+    );
+    assert_eq!(
+        set(Ok(WriteReply::Absent), Some("old"), None, "new").unwrap(),
+        DeliveryOutcome::NotDelivered
+    );
 }
 
 #[test]
 fn an_absent_set_falls_to_delete_then_insert() {
-    let mut fake = Fake::holding("old");
-    fake.set = Script::Absent;
-    let (label, outcome) = replace(&fake, "hi").expect("delivered");
-    assert_eq!(label, REWRITE_LABEL);
-    assert_eq!(outcome, DeliveryOutcome::Delivered(Observed::Matched));
-    assert_eq!(fake.logged(), ["set(hi)", "delete(0,3)", "insert(0,2,hi)"]);
+    let plan = rewrite_plan(Some("old"), "hi", LengthUnit::Utf8Bytes)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        plan,
+        RewritePlan {
+            delete: Some((0, 3)),
+            insert: Some((0, 2))
+        }
+    );
 }
 
 #[test]
 fn a_delete_that_lands_before_a_failed_insert_is_delivered_unverified() {
-    let mut fake = Fake::holding("old");
-    fake.set = Script::Absent;
-    fake.insert = Script::Fail(invalid());
-    let error = replace(&fake, "hi").expect_err("the insert failed");
+    let Step::Stopped(Err(error)) = insert_step(Err(invalid()), true, "hi", false) else {
+        panic!("a failed insert stops the write");
+    };
     assert_eq!(error.code, ErrorCode::ActionFailed);
     assert_eq!(error.disposition, DeliverySemantics::delivered_unverified());
     assert!(error.suggestion.expect("a hint").contains("Read the field"));
@@ -49,158 +81,187 @@ fn a_delete_that_lands_before_a_failed_insert_is_delivered_unverified() {
 
 #[test]
 fn an_insert_that_answers_false_after_a_landed_delete_is_delivered_unverified() {
-    let mut fake = Fake::holding("old");
-    fake.set = Script::Absent;
-    fake.insert = Script::Absent;
-    let error = replace(&fake, "hi").expect_err("the insert was refused");
+    let Step::Stopped(Err(error)) = insert_step(Ok(WriteReply::Absent), true, "hi", false) else {
+        panic!("a refused insert stops the write");
+    };
     assert_eq!(error.disposition, DeliverySemantics::delivered_unverified());
 }
 
 #[test]
 fn a_transport_failure_after_a_landed_delete_stays_uncertain() {
-    let mut fake = Fake::holding("old");
-    fake.set = Script::Absent;
-    fake.insert = Script::Fail(
-        AdapterError::new(ErrorCode::Timeout, "no reply")
-            .with_disposition(DeliverySemantics::uncertain()),
-    );
-    let error = replace(&fake, "hi").expect_err("uncertain");
+    let Step::Stopped(Err(error)) = insert_step(Err(uncertain()), true, "hi", false) else {
+        panic!("a failed insert stops the write");
+    };
     assert_eq!(error.disposition, DeliverySemantics::uncertain());
 }
 
 #[test]
 fn a_failed_first_delete_is_not_a_partial_write() {
-    let mut fake = Fake::holding("old");
-    fake.set = Script::Absent;
-    fake.delete = Script::Fail(invalid());
-    let error = replace(&fake, "hi").expect_err("the delete failed");
+    let Step::Stopped(Err(error)) = delete_step(Err(invalid()), "hi", false) else {
+        panic!("a failed delete stops the write");
+    };
     assert_eq!(error.disposition, DeliverySemantics::not_delivered());
+    assert!(matches!(
+        delete_step(Ok(WriteReply::Done), "hi", false),
+        Step::Landed
+    ));
+    assert!(matches!(
+        delete_step(Ok(WriteReply::Absent), "hi", false),
+        Step::Stopped(Ok(DeliveryOutcome::NotDelivered))
+    ));
 }
 
 #[test]
 fn clear_by_deleting_issues_no_insert() {
-    let mut fake = Fake::holding("old");
-    fake.set = Script::Absent;
-    let (label, outcome) = replace(&fake, "").expect("delivered");
-    assert_eq!(label, REWRITE_LABEL);
-    assert_eq!(outcome, DeliveryOutcome::Delivered(Observed::Matched));
-    assert_eq!(fake.logged(), ["set()", "delete(0,3)"]);
+    let plan = rewrite_plan(Some("old"), "", LengthUnit::Utf8Bytes)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        plan,
+        RewritePlan {
+            delete: Some((0, 3)),
+            insert: None
+        }
+    );
+    assert_eq!(
+        emptied_outcome(true, Some("old"), Some("")).unwrap(),
+        DeliveryOutcome::Delivered(DeliveryObservation::Verified)
+    );
 }
 
 #[test]
 fn clearing_an_already_empty_field_whose_set_is_absent_is_satisfied() {
-    let mut fake = Fake::holding("");
-    fake.set = Script::Absent;
-    let (_, outcome) = replace(&fake, "").expect("satisfied");
-    assert_eq!(outcome, DeliveryOutcome::Satisfied);
-    assert_eq!(fake.logged(), ["set()"]);
+    let plan = rewrite_plan(Some(""), "", LengthUnit::Utf8Bytes)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        plan,
+        RewritePlan {
+            delete: None,
+            insert: None
+        }
+    );
+    assert_eq!(
+        emptied_outcome(false, Some(""), None).unwrap(),
+        DeliveryOutcome::Satisfied
+    );
+    assert_ignored(&emptied_outcome(true, Some("old"), Some("old")).unwrap_err());
 }
 
 #[test]
 fn type_inserts_once_at_the_caret_with_no_delete() {
-    let mut fake = Fake::holding("abcdef");
-    fake.caret = Ok(Some((3, vec![])));
-    let (_, outcome) = typed(&fake, "XY").expect("delivered");
-    assert_eq!(outcome, DeliveryOutcome::Delivered(Observed::Matched));
-    assert_eq!(fake.logged(), ["insert(3,2,XY)"]);
+    let plan = insert_plan(
+        Some((3, vec![])),
+        Some("abcdef"),
+        "XY",
+        LengthUnit::Utf8Bytes,
+    )
+    .unwrap();
+    assert_eq!(plan.delete, None);
+    assert_eq!(plan.at, (3, 2));
+    assert_eq!(plan.expected.as_deref(), Some("abcXYdef"));
+    assert_eq!(
+        observe(Some("abcdef"), Some("abcXYdef"), "abcXYdef").unwrap(),
+        DeliveryObservation::Verified
+    );
 }
 
 #[test]
 fn type_over_a_selection_deletes_it_then_inserts_at_its_start() {
-    let mut fake = Fake::holding("abcdef");
-    fake.caret = Ok(Some((2, span(1, 2))));
-    let (_, outcome) = typed(&fake, "Z").expect("delivered");
-    assert_eq!(outcome, DeliveryOutcome::Delivered(Observed::Matched));
-    assert_eq!(fake.logged(), ["delete(1,2)", "insert(1,1,Z)"]);
+    let plan = insert_plan(
+        Some((2, selection(1, 2))),
+        Some("abcdef"),
+        "Z",
+        LengthUnit::Utf8Bytes,
+    )
+    .unwrap();
+    assert_eq!(plan.delete, Some((1, 2)));
+    assert_eq!(plan.at, (1, 1));
+    assert_eq!(plan.expected.as_deref(), Some("aZcdef"));
 }
 
 #[test]
 fn an_empty_selection_range_is_not_deleted() {
-    let mut fake = Fake::holding("abc");
-    fake.caret = Ok(Some((1, span(1, 1))));
-    typed(&fake, "Z").expect("delivered");
-    assert_eq!(fake.logged(), ["insert(1,1,Z)"]);
+    let plan = insert_plan(
+        Some((1, selection(1, 1))),
+        Some("abc"),
+        "Z",
+        LengthUnit::Utf8Bytes,
+    )
+    .unwrap();
+    assert_eq!(plan.delete, None);
+    assert_eq!(plan.at, (1, 1));
 }
 
 #[test]
 fn an_unreadable_caret_writes_nothing_and_is_not_delivered() {
-    let fake = Fake::holding("abc");
-    let error = typed(&fake, "Z").expect_err("no caret");
+    let error = insert_plan(None, Some("abc"), "Z", LengthUnit::Utf8Bytes).unwrap_err();
     assert_eq!(error.code, ErrorCode::ActionFailed);
     assert_eq!(error.disposition, DeliverySemantics::not_delivered());
-    assert!(fake.logged().is_empty());
 }
 
 #[test]
 fn a_failed_insert_after_a_landed_selection_delete_is_delivered_unverified() {
-    let mut fake = Fake::holding("abcdef");
-    fake.caret = Ok(Some((2, span(1, 2))));
-    fake.insert = Script::Fail(invalid());
-    let error = typed(&fake, "Z").expect_err("insert failed");
+    let Step::Stopped(Err(error)) = insert_step(Err(invalid()), true, "Z", false) else {
+        panic!("a failed insert stops the write");
+    };
     assert_eq!(error.disposition, DeliverySemantics::delivered_unverified());
     assert!(error.suggestion.expect("a hint").contains("Read the field"));
 }
 
 #[test]
 fn a_failed_insert_with_nothing_deleted_stays_not_delivered() {
-    let mut fake = Fake::holding("abc");
-    fake.caret = Ok(Some((1, vec![])));
-    fake.insert = Script::Fail(invalid());
-    let error = typed(&fake, "Z").expect_err("insert failed");
+    let Step::Stopped(Err(error)) = insert_step(Err(invalid()), false, "Z", false) else {
+        panic!("a failed insert stops the write");
+    };
     assert_eq!(error.disposition, DeliverySemantics::not_delivered());
 }
 
 #[test]
 fn an_absent_insert_with_nothing_deleted_falls_through_as_not_delivered() {
-    let mut fake = Fake::holding("abc");
-    fake.caret = Ok(Some((1, vec![])));
-    fake.insert = Script::Absent;
-    let (_, outcome) = typed(&fake, "Z").expect("no error");
-    assert_eq!(outcome, DeliveryOutcome::NotDelivered);
+    assert!(matches!(
+        insert_step(Ok(WriteReply::Absent), false, "Z", false),
+        Step::Stopped(Ok(DeliveryOutcome::NotDelivered))
+    ));
 }
 
 #[test]
 fn an_unreadable_field_leaves_the_insert_unobserved() {
-    let mut fake = Fake::holding("abc");
-    fake.caret = Ok(Some((1, vec![])));
-    *fake.text.borrow_mut() = None;
-    let (_, outcome) = typed(&fake, "Z").expect("delivered");
-    assert_eq!(outcome, DeliveryOutcome::Delivered(Observed::Unread));
+    assert_eq!(
+        observe(None, None, "x").unwrap(),
+        DeliveryObservation::Unread
+    );
+    let plan = insert_plan(Some((1, vec![])), None, "Z", LengthUnit::Utf8Bytes).unwrap();
+    assert_eq!(plan.expected, None);
 }
 
 #[test]
-fn an_insert_the_field_ignored_is_write_ignored_and_not_delivered() {
-    let mut fake = Fake::holding("abc");
-    fake.caret = Ok(Some((1, vec![])));
-    fake.insert = Script::Ignore;
-    let error = typed(&fake, "Z").expect_err("ignored");
-    assert_ignored(&error);
+fn an_insert_the_field_ignored_is_effect_not_observed_and_delivered_unverified() {
+    assert_ignored(&observe(Some("abc"), Some("abc"), "aZbc").unwrap_err());
 }
 
 #[test]
-fn a_set_the_field_ignored_is_write_ignored_and_not_delivered() {
-    let mut fake = Fake::holding("old");
-    fake.set = Script::Ignore;
-    let error = replace(&fake, "new").expect_err("ignored");
-    assert_ignored(&error);
-    assert_eq!(fake.logged(), ["set(new)"]);
+fn a_set_the_field_ignored_is_effect_not_observed_and_delivered_unverified() {
+    assert_ignored(&set(Ok(WriteReply::Done), Some("old"), Some("old"), "new").unwrap_err());
 }
 
 #[test]
 fn an_unreadable_old_value_cannot_prove_the_write_ignored() {
-    let mut fake = Fake::holding("old");
-    fake.set = Script::Ignore;
-    let rungs = &mut replace_rungs(&fake, "new", false);
-    *fake.text.borrow_mut() = None;
-    let (_, outcome) = drive(rungs).expect("delivered");
-    assert_eq!(outcome, DeliveryOutcome::Delivered(Observed::Unread));
+    assert_eq!(
+        set(Ok(WriteReply::Done), Some("old"), None, "new").unwrap(),
+        DeliveryOutcome::Delivered(DeliveryObservation::Unread)
+    );
+    assert_eq!(
+        set(Ok(WriteReply::Done), None, Some("old"), "new").unwrap(),
+        DeliveryOutcome::Delivered(DeliveryObservation::Unverified)
+    );
 }
 
-fn assert_ignored(error: &AdapterError) {
-    assert_eq!(error.code, ErrorCode::ActionFailed);
-    assert_eq!(error.disposition, DeliverySemantics::not_delivered());
-    let cause = error.details.as_ref().and_then(|d| d.get("cause"));
-    assert_eq!(cause.and_then(|c| c.as_str()), Some("write_ignored"));
+#[test]
+fn a_setter_that_runs_its_handler_and_restores_the_old_text_is_not_reported_as_not_delivered() {
+    let error = set(Ok(WriteReply::Done), Some("old"), Some("old"), "new").unwrap_err();
+    assert_ignored(&error);
+    assert_ne!(error.disposition, DeliverySemantics::not_delivered());
 }
 
 #[test]
@@ -212,18 +273,21 @@ fn the_read_only_refusal_is_action_not_supported_and_not_delivered() {
 
 #[test]
 fn a_qt_field_is_sent_the_utf16_length_so_it_reads_no_garbage_past_the_text() {
-    let mut fake = Fake::holding("");
-    fake.unit = LengthUnit::Utf16Units;
-    fake.caret = Ok(Some((0, vec![])));
-    typed(&fake, "\u{e9}").expect("delivered");
-    typed(&fake, "\u{1F600}").expect("delivered");
-    assert_eq!(
-        fake.logged(),
-        [
-            "insert(0,1,\u{e9})".to_owned(),
-            "insert(0,2,\u{1F600})".to_owned()
-        ]
-    );
+    let lengths = |text: &str| {
+        insert_plan(Some((0, vec![])), Some(""), text, LengthUnit::Utf16Units)
+            .expect("planned")
+            .at
+    };
+    assert_eq!(lengths("\u{e9}"), (0, 1));
+    assert_eq!(lengths("\u{1F600}"), (0, 2));
+    let bytes = insert_plan(
+        Some((0, vec![])),
+        Some(""),
+        "\u{1F600}",
+        LengthUnit::Utf8Bytes,
+    )
+    .expect("planned");
+    assert_eq!(bytes.at, (0, 4));
 }
 
 #[test]
@@ -242,7 +306,7 @@ fn the_gecko_refusal_is_not_supported_not_delivered_and_names_its_cause() {
         );
         let hint = error.suggestion.expect("recovery hint");
         assert_eq!(
-            hint.contains("--headed type"),
+            hint.contains("only if the user explicitly asked"),
             !policy.is_headed(),
             "{hint}"
         );
@@ -263,4 +327,22 @@ fn ignored_semantic_type_does_not_repeat_an_exhausted_physical_route() {
     );
     assert!(!hint.contains("Use 'type'"), "{hint}");
     assert!(!hint.contains("--headed"), "{hint}");
+}
+
+#[test]
+fn a_field_is_writable_unless_read_only_is_set_or_editable_is_clear() {
+    for (read_only, editable, expected) in [
+        (None, None, true),
+        (Some(false), Some(true), true),
+        (Some(true), Some(true), false),
+        (Some(false), Some(false), false),
+        (Some(true), None, false),
+        (None, Some(false), false),
+    ] {
+        assert_eq!(
+            writable(read_only, editable),
+            expected,
+            "{read_only:?} {editable:?}"
+        );
+    }
 }

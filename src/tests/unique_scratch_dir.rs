@@ -11,6 +11,14 @@ pub(crate) fn unique_scratch_dir(prefix: &str, label: &str) -> PathBuf {
         "agent-desktop-{prefix}-{label}-{}-{id}",
         std::process::id()
     ));
+    #[cfg(target_os = "windows")]
+    {
+        use agent_desktop_core::PrivateFileOps;
+        agent_desktop_windows::WindowsPrivateFile
+            .ensure_private(&root)
+            .expect("create scratch root");
+    }
+    #[cfg(not(target_os = "windows"))]
     std::fs::create_dir_all(&root).expect("create scratch root");
     root
 }

@@ -2,11 +2,10 @@ use std::time::Duration;
 
 use agent_desktop_core::{AdapterError, DeliverySemantics, ErrorCode, Modifier, Point};
 
-use super::pointer_plan::{pause, point_xy};
-use crate::input::keyboard::key_plan::{key_down_steps, key_up_steps, modifier_codes};
+use super::pointer_plan::{button_plan, point_xy};
+use crate::input::keyboard::key_plan::modifier_codes;
 use crate::input::keyboard::keymap::Keymap;
 use crate::input::plan::Plan;
-use crate::input::step::Step;
 
 pub(crate) const BUTTON_WHEEL_UP: u8 = 4;
 pub(crate) const BUTTON_WHEEL_DOWN: u8 = 5;
@@ -44,28 +43,17 @@ pub(crate) fn plan_wheel(
         let mut remaining = clicks.unsigned_abs();
         while remaining > 0 {
             let burst = remaining.min(MAX_CLICKS_PER_EVENT);
-            plans.push(event_plan(&held, (x, y), code, burst));
+            plans.push(button_plan(
+                &held,
+                (x, y),
+                code,
+                burst,
+                (Duration::ZERO, WHEEL_CLICK_GAP),
+            ));
             remaining -= burst;
         }
     }
     Ok(plans)
-}
-
-fn event_plan(held: &[(Modifier, u8)], (x, y): (i32, i32), code: u8, clicks: u32) -> Plan {
-    let mut steps = key_down_steps(held);
-    steps.push(Step::MoveTo { x, y });
-    for index in 0..clicks {
-        steps.push(Step::Button { code, down: true });
-        steps.push(Step::Button { code, down: false });
-        if index + 1 < clicks {
-            steps.extend(pause(WHEEL_CLICK_GAP));
-        }
-    }
-    steps.extend(key_up_steps(held));
-    Plan {
-        steps,
-        release_origin: Some((x, y)),
-    }
 }
 
 fn clicks(delta: f64) -> Result<i32, AdapterError> {

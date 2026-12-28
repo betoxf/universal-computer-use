@@ -1,14 +1,14 @@
 use agent_desktop_core::ErrorCode;
 
 use super::{outermost, rooted};
-use crate::system::menu::menu_surface::{MenuFamily, MenuPopup};
+use crate::system::menu::menu_surface::MenuPopup;
 use crate::tree::AtspiElement;
 use crate::tree::menu::menu_context::MenuContext;
 
 fn popup(path: &str) -> MenuPopup {
     MenuPopup {
         root: AtspiElement::new(":1.2", path, 7),
-        family: MenuFamily::Qt,
+        top_level: false,
         items: 3,
         context: MenuContext::test(path, 3),
     }
@@ -19,6 +19,12 @@ fn a_closed_menu_is_not_found_and_never_an_empty_tree() {
     let error = outermost(Vec::new()).map(|_| ()).expect_err("no popup");
     assert_eq!(error.code, ErrorCode::ElementNotFound);
     assert!(error.suggestion.is_some());
+}
+
+#[test]
+fn a_closed_menu_is_a_confirmed_surface_absence_for_the_wait() {
+    let error = outermost(Vec::new()).map(|_| ()).expect_err("no popup");
+    assert!(error.is_confirmed_surface_absence(agent_desktop_core::SnapshotSurface::Menu));
 }
 
 #[test]
@@ -35,7 +41,7 @@ fn the_popup_root_is_its_own_frame_and_not_the_window() {
 
 mod pruning {
     use super::super::{BULK_CHILDREN, is_cut_short_beyond_pruning, is_pruned};
-    use crate::tree::live::test_support::read_of;
+    use crate::tree::test_support::helpers::read_of;
     use crate::tree::vocabulary::role_numbers::{LIST, PANEL, TABLE};
     use crate::tree::{ObservedRead, WalkedNode};
 

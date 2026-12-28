@@ -11,28 +11,25 @@
 //! and DACL verification does not fit `system/adapter.rs`'s remaining
 //! headroom under the 400-line cap, the same reasoning that already forced
 //! `system/private_file` into a directory: `sid` (token/well-known SID
-//! reads), `directory` (private lock-directory creation and validation),
-//! `dacl` (DACL authoring and read-back), `identity` (file-identity
-//! comparison and the exclusivity probe).
+//! reads), `dacl` (the lease DACL shapes and their read-back), `directory`
+//! (token-derived root resolution, protected creation, and the pinned per-user
+//! lease folder), `lock` (the lock open, contention, and post-open
+//! verification), and `identity` (file identity and the exclusivity probe).
 
 mod dacl;
 mod directory;
 mod identity;
-mod scoped;
+mod lock;
 mod sid;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
 
-use agent_desktop_core::{AdapterError, Deadline, ErrorCode, InteractionLease, ProcessLeaseGuard};
-use windows_sys::Win32::Foundation::{
-    CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_ACCESS_DENIED,
-    ERROR_SHARING_VIOLATION, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+use agent_desktop_core::{
+    AdapterError, Deadline, ErrorCode, INTERACTION_LEASE_PURPOSE, InteractionLease,
+    InteractionLeaseScope, ProcessLeaseGuard, interaction_lease_timeout,
 };
-use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, OPEN_ALWAYS, OPEN_EXISTING,
-};
-use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 /// Read by the adapter override to choose adoption over self-acquire.
 /// Deliberately distinct from a live e2e harness's own process-handoff
@@ -42,20 +39,44 @@ use windows_sys::Win32::System::Threading::GetCurrentProcess;
 pub(crate) const INTERACTION_LEASE_HANDLE_ENV: &str = "AGENT_DESKTOP_INTERACTION_LEASE_HANDLE";
 
 const LOCK_FILE_NAME: &str = "interaction.lock";
-const LEASE_PURPOSE: &str = "desktop interaction lease";
+const GATE_FILE_NAME: &str = "interaction.gate";
+const LEASE_PURPOSE: &str = INTERACTION_LEASE_PURPOSE;
 
-pub(crate) fn acquire(deadline: Deadline) -> Result<InteractionLease, AdapterError> {
-    acquire_impl(&directory::canonical_root()?, deadline)
-}
-
-pub(crate) fn acquire_scoped(
-    scope: &agent_desktop_core::InteractionLeaseScope,
+/// The lease a parent handed over in [`INTERACTION_LEASE_HANDLE_ENV`], which is
+/// the machine-wide one, or a lease of this process's own for `scope`.
+pub(crate) fn acquire_or_adopt(
+    scope: &InteractionLeaseScope,
     deadline: Deadline,
 ) -> Result<InteractionLease, AdapterError> {
-    scoped::acquire_scope(scope, deadline)
+    let Ok(value) = std::env::var(INTERACTION_LEASE_HANDLE_ENV) else {
+        return acquire(scope, deadline);
+    };
+    let raw = value.parse::<isize>().map_err(|_| {
+        AdapterError::new(
+            ErrorCode::InvalidArgs,
+            "Inherited interaction lease handle must be a valid integer",
+        )
+    })?;
+    adopt_inherited(raw, deadline)
 }
 
-pub(crate) fn adopt_inherited(
+/// Takes the lease for `scope`. The machine-wide lease opens the lock file with
+/// no sharing. An application lease opens it shared, so it waits for a
+/// machine-wide lease and a machine-wide lease waits for it, and then opens the
+/// application's own lock files beside it with no sharing.
+///
+/// A shared open succeeds past a machine-wide lease that waits, so application
+/// leases of other processes that keep overlapping would hold that one off.
+/// Every lease therefore waits for the lock file behind a gate, which one at a
+/// time holds.
+fn acquire(
+    scope: &InteractionLeaseScope,
+    deadline: Deadline,
+) -> Result<InteractionLease, AdapterError> {
+    acquire_impl(&directory::canonical_root()?, scope, deadline)
+}
+
+fn adopt_inherited(
     raw_handle: isize,
     deadline: Deadline,
 ) -> Result<InteractionLease, AdapterError> {
@@ -89,7 +110,7 @@ pub(crate) fn acquire_at(
     root: &Path,
     deadline: Deadline,
 ) -> Result<InteractionLease, AdapterError> {
-    acquire_impl(root, deadline)
+    acquire_impl(root, &InteractionLeaseScope::global(), deadline)
 }
 
 #[cfg(test)]
@@ -101,23 +122,45 @@ pub(crate) fn adopt_inherited_at(
     adopt_inherited_impl(root, raw_handle, deadline)
 }
 
+#[cfg(test)]
 fn lock_path_under(root: &Path) -> Result<PathBuf, AdapterError> {
-    let token_user = sid::process_token_user_sid().map_err(win32_internal_from)?;
-    let sid_text = token_user.to_string_form().map_err(win32_internal_from)?;
-    Ok(root.join(sid_text).join(LOCK_FILE_NAME))
+    Ok(root.join(directory::leaf_name()?).join(LOCK_FILE_NAME))
 }
 
-fn acquire_impl(root: &Path, deadline: Deadline) -> Result<InteractionLease, AdapterError> {
-    let process_guard = ProcessLeaseGuard::acquire(deadline)?;
+fn acquire_impl(
+    root: &Path,
+    scope: &InteractionLeaseScope,
+    deadline: Deadline,
+) -> Result<InteractionLease, AdapterError> {
+    let stems = scope.app_lock_stems();
+    let process_guard = ProcessLeaseGuard::acquire_apps(&stems, deadline)?;
     let process_contention = process_guard.contention_count();
-    let path = lock_path_under(root)?;
-    let directory = lock_directory(&path)?;
-    directory::ensure_private(directory)?;
-    let (handle, file_contention) = acquire_file_handle(&path, deadline)?;
-    let contention = file_contention.saturating_add(process_contention);
+    let pinned = directory::ensure_private(root)?;
+    let path = pinned.lock_path();
+    let share = if stems.is_empty() {
+        lock::EXCLUSIVE
+    } else {
+        lock::SHARED
+    };
+    let gate = path.with_file_name(GATE_FILE_NAME);
+    let (gate, gate_contention) = lock::acquire(&gate, lock::EXCLUSIVE, deadline)?;
+    let (handle, file_contention) = lock::acquire(&path, share, deadline)?;
+    drop(gate);
+    let mut contention = file_contention
+        .saturating_add(gate_contention)
+        .saturating_add(process_contention);
+    let mut apps = Vec::with_capacity(stems.len());
+    for stem in &stems {
+        let path = path.with_file_name(format!("app-{stem}.lock"));
+        let (handle, waited) = lock::acquire(&path, lock::EXCLUSIVE, deadline)?;
+        contention = contention.saturating_add(waited);
+        apps.push(handle);
+    }
     let guard = WindowsLeaseGuard {
         handle,
+        _apps: apps,
         _process: process_guard,
+        _pinned: pinned,
     };
     Ok(InteractionLease::guarded_with_contention(
         deadline, guard, contention,
@@ -130,9 +173,10 @@ fn adopt_inherited_impl(
     deadline: Deadline,
 ) -> Result<InteractionLease, AdapterError> {
     let process_guard = ProcessLeaseGuard::acquire(deadline)?;
-    let path = lock_path_under(root)?;
-    directory::ensure_private(lock_directory(&path)?)?;
-    let inherited: HANDLE = raw_handle as HANDLE;
+    let pinned = directory::ensure_private(root)?;
+    let path = pinned.lock_path();
+    let inherited: windows_sys::Win32::Foundation::HANDLE =
+        raw_handle as windows_sys::Win32::Foundation::HANDLE;
     if !identity::is_disk_file(inherited) {
         return Err(policy_denied(
             None,
@@ -145,7 +189,12 @@ fn adopt_inherited_impl(
             &format!("could not read inherited interaction lease identity: {error}"),
         )
     })?;
-    let canonical_identity = read_attribute_only_identity(&path)?;
+    let canonical_identity = lock::read_attribute_only_identity(&path).map_err(|error| {
+        policy_denied(
+            None,
+            &format!("could not read the canonical lock path's identity: {error}"),
+        )
+    })?;
     if inherited_identity != canonical_identity {
         return Err(policy_denied(
             None,
@@ -158,160 +207,47 @@ fn adopt_inherited_impl(
             "Inherited interaction lease is not held exclusively",
         ));
     }
-    let duplicated = duplicate_private(inherited)?;
+    let duplicated = lock::adopt(inherited)?;
+    lock::verify_adopted(&duplicated, &path)?;
     let contention = process_guard.contention_count();
     let guard = WindowsLeaseGuard {
-        handle: duplicated,
+        handle: lock::OwnedLockHandle::from(duplicated),
+        _apps: Vec::new(),
         _process: process_guard,
+        _pinned: pinned,
     };
     Ok(InteractionLease::guarded_with_contention(
         deadline, guard, contention,
     ))
 }
 
-fn lock_directory(lock_path: &Path) -> Result<&Path, AdapterError> {
-    lock_path
-        .parent()
-        .ok_or_else(|| AdapterError::internal("interaction lease path has no parent directory"))
-}
-
-fn acquire_file_handle(
-    path: &Path,
-    deadline: Deadline,
-) -> Result<(OwnedLockHandle, u64), AdapterError> {
-    let wide = identity::to_wide(path);
-    let mut contention = 0_u64;
-    loop {
-        if deadline.is_expired() {
-            return Err(lock_timeout(deadline, path, contention));
-        }
-        let handle = unsafe {
-            CreateFileW(
-                wide.as_ptr(),
-                GENERIC_READ | GENERIC_WRITE,
-                0,
-                std::ptr::null(),
-                OPEN_ALWAYS,
-                FILE_ATTRIBUTE_NORMAL,
-                std::ptr::null_mut(),
-            )
-        };
-        if handle != INVALID_HANDLE_VALUE {
-            if deadline.is_expired() {
-                unsafe { CloseHandle(handle) };
-                return Err(lock_timeout(deadline, path, contention));
-            }
-            return Ok((OwnedLockHandle(handle), contention));
-        }
-        let error = std::io::Error::last_os_error();
-        match error.raw_os_error().map(|code| code as u32) {
-            Some(ERROR_SHARING_VIOLATION) => {
-                contention = contention.saturating_add(1);
-                let remaining = deadline.remaining();
-                if remaining.is_zero() {
-                    return Err(lock_timeout(deadline, path, contention));
-                }
-                std::thread::sleep(remaining.min(std::time::Duration::from_millis(10)));
-            }
-            Some(ERROR_ACCESS_DENIED) => {
-                let rid = sid::process_token_integrity_rid().ok();
-                return Err(integrity_denied(rid));
-            }
-            _ => {
-                return Err(AdapterError::internal(format!(
-                    "CreateFileW failed acquiring the interaction lease: {error}"
-                )));
-            }
-        }
-    }
-}
-
-fn read_attribute_only_identity(path: &Path) -> Result<identity::FileIdentity, AdapterError> {
-    let wide = identity::to_wide(path);
-    let handle = unsafe {
-        CreateFileW(
-            wide.as_ptr(),
-            FILE_READ_ATTRIBUTES,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            std::ptr::null(),
-            OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL,
-            std::ptr::null_mut(),
-        )
-    };
-    if handle == INVALID_HANDLE_VALUE {
-        return Err(policy_denied(
-            None,
-            &format!(
-                "could not open the canonical lock path for identity comparison: {}",
-                std::io::Error::last_os_error()
-            ),
-        ));
-    }
-    let result = identity::file_identity(handle);
-    unsafe { CloseHandle(handle) };
-    result.map_err(|error| {
-        policy_denied(
-            None,
-            &format!("could not read the canonical lock path's identity: {error}"),
-        )
-    })
-}
-
-fn duplicate_private(source: HANDLE) -> Result<OwnedLockHandle, AdapterError> {
-    let mut target: HANDLE = std::ptr::null_mut();
-    let ok = unsafe {
-        DuplicateHandle(
-            GetCurrentProcess(),
-            source,
-            GetCurrentProcess(),
-            &mut target,
-            0,
-            0,
-            DUPLICATE_SAME_ACCESS,
-        )
-    };
-    if ok == 0 {
-        return Err(win32_internal(
-            "DuplicateHandle failed adopting the interaction lease",
-        ));
-    }
-    Ok(OwnedLockHandle(target))
-}
-
-struct OwnedLockHandle(HANDLE);
-
-unsafe impl Send for OwnedLockHandle {}
-unsafe impl Sync for OwnedLockHandle {}
-
-impl Drop for OwnedLockHandle {
-    fn drop(&mut self) {
-        if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
-            unsafe {
-                CloseHandle(self.0);
-            }
-        }
-    }
-}
-
-/// Owns both halves of what this process holds: the open lock handle and
-/// the in-process double-acquire guard. Neither field is read again once
-/// constructed - both exist purely for the release their `Drop` performs
-/// when core's `InteractionLease` drops this guard.
+/// Owns the lock handle, the application lock handles beside it, the in-process
+/// double-acquire guard, and the pinned per-user lease folder. None of them is
+/// read again once constructed -
+/// they exist for what their `Drop` releases, which is the lock itself and the
+/// pin that kept the lease folder's name unswappable for as long as the lease
+/// lived.
 struct WindowsLeaseGuard {
     #[allow(dead_code)]
-    handle: OwnedLockHandle,
+    handle: lock::OwnedLockHandle,
+    #[allow(dead_code)]
+    _apps: Vec<lock::OwnedLockHandle>,
     #[allow(dead_code)]
     _process: ProcessLeaseGuard,
+    #[allow(dead_code)]
+    _pinned: directory::PinnedLeaseDir,
 }
 
 fn lock_timeout(deadline: Deadline, path: &Path, contention_count: u64) -> AdapterError {
-    deadline.timeout_error().with_details(serde_json::json!({
-        "kind": "lock_timeout",
-        "purpose": LEASE_PURPOSE,
-        "path": path.display().to_string(),
-        "contention_count": contention_count,
-    }))
+    interaction_lease_timeout(
+        deadline,
+        serde_json::json!({
+            "kind": "lock_timeout",
+            "purpose": LEASE_PURPOSE,
+            "path": path.display().to_string(),
+            "contention_count": contention_count,
+        }),
+    )
 }
 
 fn policy_denied(kind: Option<&str>, message: &str) -> AdapterError {
@@ -334,11 +270,83 @@ fn integrity_denied(rid: Option<u32>) -> AdapterError {
     .with_details(details)
 }
 
-fn win32_internal(message: &str) -> AdapterError {
+/// A lock directory that cannot be trusted stops the command before the lease
+/// is taken, so nothing was delivered and a retry cannot double-deliver.
+pub(super) fn untrusted(message: &str) -> AdapterError {
+    AdapterError::new(ErrorCode::Internal, message)
+        .with_details(serde_json::json!({
+            "kind": "lease_directory_untrusted",
+        }))
+        .with_disposition(agent_desktop_core::DeliverySemantics::not_delivered())
+}
+
+pub(super) fn untrusted_at(path: &Path, message: &str) -> AdapterError {
+    untrusted(message).with_details(serde_json::json!({ "path": path.to_string_lossy() }))
+}
+
+pub(super) fn io_untrusted(error: std::io::Error) -> AdapterError {
+    let denied = error.kind() == std::io::ErrorKind::PermissionDenied;
+    let refusal = untrusted(&format!("lock directory is not trustworthy: {error}"));
+    if denied {
+        return refusal.with_suggestion(
+            "The lock directory belongs to another account, was created at a different elevation, \
+             or lets an account outside SYSTEM and Administrators remove it. Remove it as an \
+             administrator so agent-desktop creates it again, or run from the account and \
+             elevation that created it.",
+        );
+    }
+    refusal
+}
+
+/// Names the step that failed, so a refusal reported from a machine this code
+/// has never run on says which call was refused.
+pub(super) fn step(step: &'static str) -> impl FnOnce(std::io::Error) -> AdapterError {
+    move |error| io_untrusted(error).with_details(serde_json::json!({ "step": step }))
+}
+
+/// [`step`], plus the path the refused call was working on.
+pub(super) fn at<'a>(
+    path: &'a Path,
+    step: &'static str,
+) -> impl FnOnce(std::io::Error) -> AdapterError + 'a {
+    move |error| {
+        io_untrusted(error).with_details(serde_json::json!({
+            "path": path.to_string_lossy(),
+            "step": step,
+        }))
+    }
+}
+
+/// Refuses an untrusted user profile directory without ever recommending
+/// deleting the profile folder itself.
+pub(super) fn untrusted_profile(path: &Path, message: &str) -> AdapterError {
+    untrusted_at(path, message).with_suggestion(
+        "Check the owner and permissions on the user profile directory so only SYSTEM, \
+         BUILTIN\\Administrators, and this account can modify it. Do not delete the Windows user \
+         profile folder.",
+    )
+}
+
+/// [`untrusted_profile`] for an I/O or security check failure on the user
+/// profile directory, naming the step that failed.
+pub(super) fn at_profile<'a>(
+    path: &'a Path,
+    step: &'static str,
+) -> impl FnOnce(std::io::Error) -> AdapterError + 'a {
+    move |error| {
+        untrusted_profile(
+            path,
+            &format!("user profile directory is not trustworthy: {error}"),
+        )
+        .with_details(serde_json::json!({ "step": step }))
+    }
+}
+
+pub(super) fn win32_internal(message: &str) -> AdapterError {
     AdapterError::internal(format!("{message}: {}", std::io::Error::last_os_error()))
 }
 
-fn win32_internal_from(error: std::io::Error) -> AdapterError {
+pub(super) fn win32_internal_from(error: std::io::Error) -> AdapterError {
     AdapterError::internal(error.to_string())
 }
 
@@ -353,3 +361,7 @@ mod adoption_tests;
 #[cfg(test)]
 #[path = "directory_tests.rs"]
 mod directory_tests;
+
+#[cfg(test)]
+#[path = "directory_acl_tests.rs"]
+mod directory_acl_tests;

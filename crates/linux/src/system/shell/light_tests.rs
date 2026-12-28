@@ -1,16 +1,16 @@
 use crate::system::shell::fake_tree::{SENTINEL, at};
 use crate::tree::AtspiElement;
-use crate::tree::placement::visibility::is_placed;
+use crate::tree::placement::extents::aimable;
 use crate::tree::properties::absence::UNKNOWN_OBJECT;
 use agent_desktop_core::{AdapterError, ErrorCode};
 
 #[test]
 fn extents_name_a_place_only_with_area_and_no_sentinel() {
-    assert!(is_placed(at(0, 0, 72, 32)));
-    assert!(is_placed(at(-10, -1, 60, 84)));
-    assert!(!is_placed(at(0, 0, 0, 32)));
-    assert!(!is_placed(at(0, 0, 10, 0)));
-    assert!(!is_placed(SENTINEL));
+    assert!(aimable(at(0, 0, 72, 32)));
+    assert!(aimable(at(-10, -1, 60, 84)));
+    assert!(!aimable(at(0, 0, 0, 32)));
+    assert!(!aimable(at(0, 0, 10, 0)));
+    assert!(!aimable(SENTINEL));
 }
 
 #[test]
@@ -30,7 +30,7 @@ fn a_node_that_died_between_listing_and_reading_is_missing_and_not_broken() {
 }
 
 #[test]
-#[ignore = "owns a private bus; run inside scripts/private-session.sh --wm"]
+#[ignore = "owns a private bus; run inside tests/e2e-linux/session/private-session.sh --wm"]
 fn shell_live_lost_role_connection_is_not_a_destroyed_node() {
     use std::io::{BufRead, BufReader};
     use std::process::{Child, Command, Stdio};

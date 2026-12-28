@@ -3,37 +3,46 @@ use std::sync::Arc;
 use agent_desktop_core::DeliverySemantics;
 
 use crate::input::keyboard::keymap_edit::KeymapEdit;
-use crate::input::x11::fake_sink::{FakeSink, deadline, run, start_keymap};
+use crate::input::x11::seam_log_tests::{Logged, roomy};
+use crate::input::x11::wire_hooks_tests::fail_at;
 
 #[test]
 fn text_planning_recovers_own_pending_remaps_before_reading_the_keymap() {
-    use crate::input::{held_input::HeldInput, x11::held_journal::HeldJournal};
+    use crate::input::held_journal::HeldJournal;
+    use crate::input::held_scope::HeldInput;
     for recovery_fails in [false, true] {
-        let dir = std::env::temp_dir().join(format!(
-            "ad-planning-remap-{}-{recovery_fails}",
-            std::process::id()
-        ));
-        let fake = FakeSink::new();
-        fake.world().keymap.keysyms[8..10].copy_from_slice(&[0x01004f60; 2]);
-        if recovery_fails {
-            fake.world().fail_on_event = Some(1);
-        }
-        let journal = HeldJournal::at(dir.clone(), ":7", std::process::id());
+        let dir = crate::system::test_support::scratch_dir::ScratchDir::new("ad-planning-remap")
+            .into_path();
+        let logged = Logged::start();
+        let baseline = logged.sink().keymap().expect("a keymap");
+        let original = logged.keysyms_of(12);
+        logged
+            .sink()
+            .edit_keymap(&KeymapEdit {
+                keycode: 12,
+                keysyms: vec![0x01004f60; 2],
+            })
+            .expect("the pending remap");
+        let journal = HeldJournal::at(dir.clone(), logged.scope(), std::process::id());
         journal
             .record(
                 &HeldInput::default(),
                 &[KeymapEdit {
                     keycode: 12,
-                    keysyms: vec![0, 0],
+                    keysyms: original,
                 }],
             )
             .unwrap();
-        let sink = fake.clone();
+        let sink = if recovery_fails {
+            logged.sink_with(fail_at(1))
+        } else {
+            logged.sink()
+        };
         let map = super::read_keymap(
             move || Ok(sink),
-            Some(journal),
+            Some(dir.clone()),
             Arc::default(),
-            deadline(5_000),
+            roomy(),
             None,
         );
         if recovery_fails {
@@ -42,10 +51,12 @@ fn text_planning_recovers_own_pending_remaps_before_reading_the_keymap() {
             assert!(dir.join(format!("{}.json", std::process::id())).exists());
         } else {
             let map = map.expect("recovered map");
-            assert_eq!(map, start_keymap());
+            assert_eq!(map, baseline);
             let plans = crate::input::keyboard::text_plan::plan_text(&map, "你").unwrap();
-            run(&fake, plans, &mut || Ok(()), deadline(5_000), None).unwrap();
-            assert_eq!(fake.world().keymap, start_keymap());
+            logged
+                .run(plans, &mut || Ok(()), roomy(), None, None)
+                .unwrap();
+            assert_eq!(logged.sink().keymap().expect("a keymap"), baseline);
             assert!(!dir.join(format!("{}.json", std::process::id())).exists());
         }
         std::fs::remove_dir_all(dir).unwrap();

@@ -4,9 +4,9 @@ use agent_desktop_core::{
 };
 use serde_json::json;
 
-use super::targets::{Wanted, choose_target, content_of};
+use super::targets::{Wanted, choose_target, over_cap, present};
 use super::x11_requestor::X11Requestor;
-use crate::system::display::display_server;
+use crate::system::display;
 use crate::system::x11::{self, MonitorFault};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,15 +47,9 @@ pub(crate) fn fault_error(fault: Fault, owner_pid: Option<u32>) -> AdapterError 
                 None => error,
             }
         }
-        Fault::Connect(fault) => display_server::fault_error("X11", Some(fault)),
+        Fault::Connect(fault) => display::fault_error("X11", Some(fault)),
         Fault::Protocol(message) => AdapterError::new(ErrorCode::ActionFailed, message),
-        Fault::OverCap => AdapterError::new(
-            ErrorCode::ActionFailed,
-            format!(
-                "The clipboard holds more than the {} MiB cap",
-                MAX_PNG_INPUT_BYTES / (1024 * 1024)
-            ),
-        ),
+        Fault::OverCap => over_cap(),
     };
     error.with_disposition(DeliverySemantics::not_delivered())
 }
@@ -85,12 +79,19 @@ fn fetch(
     let Some(wanted) = choose_target(&offered, format) else {
         return Ok(None);
     };
-    let bytes = match requestor.request(wanted.target_name(), deadline)? {
-        Converted::Refused => return Ok(None),
-        Converted::Value(bytes) => bytes,
-        Converted::Incr => collect_incr(requestor, deadline)?,
-    };
-    Ok(Some((wanted, bytes)))
+    Ok(read_target(requestor, wanted.target_name(), deadline)?.map(|bytes| (wanted, bytes)))
+}
+
+pub(crate) fn read_target(
+    requestor: &mut dyn Requestor,
+    target: &str,
+    deadline: Deadline,
+) -> Result<Option<Vec<u8>>, Fault> {
+    match requestor.request(target, deadline)? {
+        Converted::Refused => Ok(None),
+        Converted::Value(bytes) => Ok(Some(bytes)),
+        Converted::Incr => collect_incr(requestor, deadline).map(Some),
+    }
 }
 
 /// Reads what the selection owner holds, in the shape `format` asks for.
@@ -113,12 +114,9 @@ pub(crate) fn read_with(
     let Some((wanted, bytes)) = fetched else {
         return Ok(None);
     };
-    match content_of(&wanted, bytes)
-        .map_err(|error| error.with_disposition(DeliverySemantics::not_delivered()))?
-    {
-        ClipboardContent::FileUrls(paths) if paths.is_empty() => Ok(None),
-        content => Ok(Some(content)),
-    }
+    present(&wanted, bytes, |error| {
+        error.with_disposition(DeliverySemantics::not_delivered())
+    })
 }
 
 pub(crate) fn read_x11(
@@ -136,6 +134,19 @@ pub(crate) fn read_x11(
     })
     .finish(deadline)
     .unwrap_or_else(|| Err(fault_error(Fault::Timeout, None)))
+}
+
+const VERIFY_GRACE_MS: u64 = 1_000;
+
+pub(crate) fn unresponsive(message: &str) -> AdapterError {
+    AdapterError::new(ErrorCode::AppUnresponsive, message)
+        .with_disposition(DeliverySemantics::delivered_unverified())
+}
+
+/// A deadline of its own for a read-back after the lease deadline may have
+/// passed, falling back to `fallback` when none can be made.
+pub(crate) fn fresh_deadline(fallback: Deadline) -> Deadline {
+    Deadline::after(VERIFY_GRACE_MS).unwrap_or(fallback)
 }
 
 #[cfg(test)]

@@ -223,11 +223,24 @@ fn read_private_bounded_refuses_when_the_owner_seam_forces_a_foreign_principal()
         refused.to_string().contains("foreign principal"),
         "the refused read must name the foreign principal: {refused}"
     );
+    let payload = agent_desktop_core::ErrorPayload::from_app_error(
+        &agent_desktop_core::AppError::Io(refused),
+    );
+    assert_eq!(payload.details.unwrap()["path"], artifact.to_str().unwrap());
+    let suggestion = payload.suggestion.unwrap();
+    assert!(
+        suggestion.contains("this user, SYSTEM and Administrators"),
+        "{suggestion}"
+    );
+    assert!(suggestion.contains("AGENT_DESKTOP_HOME"), "{suggestion}");
 }
 
+/// The refusal paths are the only place this suite hands over a raw SID: a
+/// null pointer is never dereferenced, and the malformed header is a local,
+/// readable buffer, so both meet the constructor's contract.
 #[test]
 fn copied_from_valid_rejects_a_null_and_an_oversized_sid_with_invalid_data() {
-    let null_kind = SidBuffer::copied_from_valid(std::ptr::null_mut())
+    let null_kind = unsafe { SidBuffer::copied_from_valid(std::ptr::null_mut()) }
         .err()
         .map(|error| error.kind());
     assert_eq!(null_kind, Some(ErrorKind::InvalidData));
@@ -235,7 +248,7 @@ fn copied_from_valid_rejects_a_null_and_an_oversized_sid_with_invalid_data() {
     let mut oversized = [0_u8; 16];
     oversized[0] = 1;
     oversized[1] = 200;
-    let oversized_kind = SidBuffer::copied_from_valid(oversized.as_mut_ptr().cast())
+    let oversized_kind = unsafe { SidBuffer::copied_from_valid(oversized.as_mut_ptr().cast()) }
         .err()
         .map(|error| error.kind());
     assert_eq!(oversized_kind, Some(ErrorKind::InvalidData));
@@ -256,7 +269,7 @@ fn a_profile_artifact_keeps_system_admins_and_user_and_never_users_across_create
     ops.write_atomic(&artifact, b"{}")
         .expect("the pinned create-path write must succeed under the user profile");
     let created = inherited_ace_entries(&artifact);
-    assert_every_ace_is_inherited(&created);
+    assert_every_ace_is_explicit(&created);
     assert_profile_security_principals(&created);
 
     assert!(
@@ -268,12 +281,16 @@ fn a_profile_artifact_keeps_system_admins_and_user_and_never_users_across_create
     assert_profile_security_principals(&inherited_ace_entries(&artifact));
 }
 
-fn assert_every_ace_is_inherited(entries: &[(String, bool)]) {
+/// Finding #6: a private leaf states its own ACEs at creation instead of
+/// receiving them from the profile above it, which is what stops a retained
+/// parent `WRITE_DAC` handle from installing an inheritable grant that
+/// reaches the leaf.
+fn assert_every_ace_is_explicit(entries: &[(String, bool)]) {
     assert!(!entries.is_empty(), "the artifact must report ACL entries");
     for (sid, inherited) in entries {
         assert!(
-            *inherited,
-            "every entry on a freshly created profile leaf must be inherited; {sid} is explicit"
+            !*inherited,
+            "every entry on a private leaf must be explicit; {sid} still arrives by inheritance"
         );
     }
 }

@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use super::*;
-use crate::tree::live::test_support::read_of;
+use crate::tree::test_support::helpers::read_of;
 use crate::tree::vocabulary::role_numbers::{DOCUMENT_FRAME, DOCUMENT_WEB, PANEL};
 
 const MS: fn(u64) -> Duration = Duration::from_millis;
@@ -88,8 +88,8 @@ fn settle_and_tree_predicate_boundaries() {
 #[test]
 fn both_web_document_roles_require_a_read_non_busy_state() {
     use crate::tree::Field;
-    use crate::tree::live::test_support::words;
-    use crate::tree::vocabulary::state_bits::BUSY;
+    use crate::tree::test_support::helpers::words;
+    use crate::tree::vocabulary::states::BUSY;
     for role in [DOCUMENT_WEB, DOCUMENT_FRAME] {
         let mut document = node(role, vec![]);
         assert!(has_web_document(&document));
@@ -99,4 +99,69 @@ fn both_web_document_roles_require_a_read_non_busy_state() {
         document.payload.node.traits.states = Field::Failed("unread".to_owned());
         assert!(!ready(&document));
     }
+}
+
+fn locator_request(
+    materialization: agent_desktop_core::LocatorMaterialization,
+    deadline: Deadline,
+) -> ObservationRequest {
+    let query = agent_desktop_core::LocatorQuery {
+        identity: agent_desktop_core::IdentityPredicate {
+            role: Some("button".into()),
+            ..Default::default()
+        },
+        ..agent_desktop_core::LocatorQuery::default()
+    };
+    let resolve = agent_desktop_core::LocatorResolveRequest {
+        selection: agent_desktop_core::LocatorSelection::Count,
+        deadline,
+        max_raw_depth: 50,
+        surface: None,
+        materialization,
+    };
+    ObservationRequest::locator(&query, &resolve, deadline)
+}
+
+/// A stateless count publishes no ref and matches without geometry, so its walk
+/// reads no extents. A count that filters by state still needs extents so
+/// `offscreen` clipping stays accurate, and a selected-match find or snapshot
+/// records rectangles, so all three keep the full read.
+#[test]
+fn a_request_that_records_no_rectangle_reads_no_extents() {
+    let deadline = Deadline::after(5_000).expect("deadline");
+
+    let count = locator_request(agent_desktop_core::LocatorMaterialization::None, deadline);
+    assert!(!needs_geometry(&count));
+    assert_eq!(full_read(&count), ReadPurpose::Query);
+
+    let mut offscreen_query = agent_desktop_core::LocatorQuery::default();
+    offscreen_query
+        .states
+        .push(agent_desktop_core::StatePredicate {
+            token: "offscreen".into(),
+            expected: Some(true),
+        });
+    let offscreen_resolve = agent_desktop_core::LocatorResolveRequest {
+        selection: agent_desktop_core::LocatorSelection::Count,
+        deadline,
+        max_raw_depth: 50,
+        surface: None,
+        materialization: agent_desktop_core::LocatorMaterialization::None,
+    };
+    let offscreen_count =
+        ObservationRequest::locator(&offscreen_query, &offscreen_resolve, deadline);
+    assert!(needs_geometry(&offscreen_count));
+    assert_eq!(full_read(&offscreen_count), ReadPurpose::Snapshot);
+
+    let selected = locator_request(
+        agent_desktop_core::LocatorMaterialization::SelectedMatches,
+        deadline,
+    );
+    assert!(needs_geometry(&selected));
+    assert_eq!(full_read(&selected), ReadPurpose::Snapshot);
+
+    let snapshot =
+        ObservationRequest::snapshot(&agent_desktop_core::TreeOptions::default(), deadline);
+    assert!(needs_geometry(&snapshot));
+    assert_eq!(full_read(&snapshot), ReadPurpose::Snapshot);
 }

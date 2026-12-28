@@ -1,17 +1,18 @@
 use crate::{
     AppError, Rect,
     adapter::{PlatformAdapter, optional_live_read},
-    commands::helpers::resolve_ref_with_context,
+    commands::helpers::{operation_deadline, resolve_ref_with_deadline},
     context::CommandContext,
     refs::RefEntry,
     tree::element_state::ElementState,
-    tree::state::{self, CHECKED, EXPANDED, FOCUSED, SELECTED, VisibilityEvidence},
+    tree::state::{self, CHECKED, FOCUSED, SELECTED, VisibilityEvidence},
 };
 use serde_json::{Value, json};
 
 pub struct IsArgs {
     pub ref_id: String,
     pub property: IsProperty,
+    pub timeout_ms: Option<u64>,
 }
 
 pub enum IsProperty {
@@ -28,7 +29,8 @@ pub fn execute(
     adapter: &dyn PlatformAdapter,
     context: &CommandContext,
 ) -> Result<Value, AppError> {
-    let (entry, handle) = resolve_ref_with_context(&args.ref_id, adapter, context)?;
+    let deadline = operation_deadline(args.timeout_ms)?;
+    let (entry, handle) = resolve_ref_with_deadline(&args.ref_id, adapter, context, deadline)?;
 
     let prop_name = match args.property {
         IsProperty::Visible => "visible",
@@ -39,7 +41,6 @@ pub fn execute(
         IsProperty::Selected => "selected",
     };
 
-    let deadline = crate::Deadline::standard()?;
     let live_state = optional_live_read(adapter.get_live_state(&handle, deadline))?;
     let state = live_state
         .clone()
@@ -76,12 +77,12 @@ pub fn execute(
         ),
         IsProperty::Expanded => (
             crate::tree::roles::is_expandable_role(&entry.identity.role)
-                || state::has_state(&state.states, EXPANDED)
+                || state::expansion(&state.states).is_some()
                 || crate::actions::capability::contains_any(
                     &entry.capabilities.available_actions,
                     crate::actions::capability::EXPANDED_APPLICABILITY,
                 ),
-            state::has_state(&state.states, EXPANDED),
+            state::expansion(&state.states) == Some(true),
         ),
         IsProperty::Selected => (true, state::has_state(&state.states, SELECTED)),
     };

@@ -1,5 +1,6 @@
 use super::*;
-use crate::input::clipboard::test_nonce::test_nonce;
+use crate::input::clipboard::test_support::test_nonce;
+use crate::system::test_support::scratch_dir::ScratchDir;
 use agent_desktop_core::Deadline;
 
 fn record(nonce: &str) -> OwnerRecord {
@@ -10,19 +11,6 @@ fn record(nonce: &str) -> OwnerRecord {
         window: 0x40_0001,
         nonce: nonce.into(),
     }
-}
-
-fn scratch(label: &str) -> PathBuf {
-    use std::os::unix::fs::DirBuilderExt;
-
-    let name = format!("owner-record-{label}");
-    let name = agent_desktop_core::temporary_file_name(std::ffi::OsStr::new(&name));
-    let dir = std::env::temp_dir().join(name);
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&dir)
-        .expect("exclusive private temporary directory");
-    dir
 }
 
 #[test]
@@ -56,12 +44,13 @@ fn a_nonce_that_is_short_or_has_separators_has_no_file_name() {
 
 #[test]
 fn a_failure_outcome_carries_its_message_and_is_not_a_record() {
-    let dir = scratch("failure");
+    let guard_dir = ScratchDir::new("owner-record-failure");
+    let dir = guard_dir.path().to_path_buf();
     let nonce = test_nonce();
     publish_failure(&dir, ":7", &nonce, "payload missing").expect("publish");
     assert_eq!(
-        read_outcome(&dir, ":7", &nonce),
-        Some(Outcome::Failed("payload missing".into()))
+        read_handshake(&dir, ":7", &nonce),
+        Some(Handshake::Failed("payload missing".into()))
     );
     assert!(
         records_in(&dir, ":7", Deadline::standard().unwrap())
@@ -72,7 +61,8 @@ fn a_failure_outcome_carries_its_message_and_is_not_a_record() {
 
 #[test]
 fn records_are_listed_per_display_only() {
-    let dir = scratch("listing");
+    let guard_dir = ScratchDir::new("owner-record-listing");
+    let dir = guard_dir.path().to_path_buf();
     let seven_nonce = test_nonce();
     let mut seven = record(&seven_nonce);
     seven.pid = std::process::id();
@@ -97,7 +87,8 @@ fn records_are_listed_per_display_only() {
 
 #[test]
 fn stale_and_other_display_records_do_not_block_the_live_owner() {
-    let dir = scratch("stale-limit");
+    let guard_dir = ScratchDir::new("owner-record-stale-limit");
+    let dir = guard_dir.path().to_path_buf();
     let mut live = record(&test_nonce());
     live.pid = std::process::id();
     live.start_ticks = start_ticks_of(live.pid).expect("live process");
@@ -127,7 +118,8 @@ fn stale_and_other_display_records_do_not_block_the_live_owner() {
 
 #[test]
 fn an_expired_scan_does_not_read_or_reclaim_records() {
-    let dir = scratch("expired-scan");
+    let guard_dir = ScratchDir::new("owner-record-expired-scan");
+    let dir = guard_dir.path().to_path_buf();
     publish(&dir, &record(&test_nonce())).unwrap();
     let error = records_in(&dir, ":7", Deadline::after(0).unwrap()).unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
@@ -136,7 +128,8 @@ fn an_expired_scan_does_not_read_or_reclaim_records() {
 
 #[test]
 fn an_exiting_owner_removes_its_own_record() {
-    let dir = scratch("own");
+    let guard_dir = ScratchDir::new("owner-record-own");
+    let dir = guard_dir.path().to_path_buf();
     let own = record(&test_nonce());
     publish(&dir, &own).expect("publish");
     remove_own(&dir, &own);
@@ -149,7 +142,8 @@ fn an_exiting_owner_removes_its_own_record() {
 
 #[test]
 fn a_file_under_our_name_with_another_nonce_is_not_removed() {
-    let dir = scratch("foreign");
+    let guard_dir = ScratchDir::new("owner-record-foreign");
+    let dir = guard_dir.path().to_path_buf();
     let own = record(&test_nonce());
     let name = file_name(&own.display, &own.nonce).expect("name");
     owner_files::ensure_private_dir(&dir).expect("dir");
@@ -165,7 +159,9 @@ fn a_file_under_our_name_with_another_nonce_is_not_removed() {
 fn records_in_rejects_a_symlink_record() {
     use std::os::unix::fs::symlink;
 
-    let dir = scratch("symlink");
+    let guard_dir = ScratchDir::new("owner-record-symlink");
+
+    let dir = guard_dir.path().to_path_buf();
     owner_files::ensure_private_dir(&dir).expect("private dir");
     let name = file_name(":7", &test_nonce()).expect("name");
     let target = dir.join("target.json");
@@ -180,7 +176,8 @@ fn records_in_rejects_a_symlink_record() {
 #[cfg(unix)]
 #[test]
 fn records_in_rejects_a_fifo_without_waiting_for_a_writer() {
-    let dir = scratch("fifo");
+    let guard_dir = ScratchDir::new("owner-record-fifo");
+    let dir = guard_dir.path().to_path_buf();
     owner_files::ensure_private_dir(&dir).expect("private dir");
     let name =
         std::ffi::CString::new(file_name(":7", &test_nonce()).expect("name")).expect("C string");
@@ -204,7 +201,8 @@ fn records_in_rejects_a_fifo_without_waiting_for_a_writer() {
 #[cfg(unix)]
 #[test]
 fn records_in_rejects_an_oversized_record() {
-    let dir = scratch("oversized");
+    let guard_dir = ScratchDir::new("owner-record-oversized");
+    let dir = guard_dir.path().to_path_buf();
     owner_files::ensure_private_dir(&dir).expect("private dir");
     let name = file_name(":7", &test_nonce()).expect("name");
     std::fs::write(
@@ -225,7 +223,9 @@ fn records_in_rejects_an_oversized_record() {
 fn records_in_rejects_a_permissive_directory() {
     use std::os::unix::fs::PermissionsExt;
 
-    let dir = scratch("permissive");
+    let guard_dir = ScratchDir::new("owner-record-permissive");
+
+    let dir = guard_dir.path().to_path_buf();
     owner_files::ensure_private_dir(&dir).expect("private dir");
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777))
         .expect("permissive mode");

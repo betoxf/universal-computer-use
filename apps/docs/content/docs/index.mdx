@@ -18,6 +18,7 @@ agent-desktop skills get desktop    # the guide your agent should load first
 - **No model inside.** It never embeds an LLM, has no GUI, and has no interactive prompt. Every command prints one JSON envelope and exits.
 - **Desktop apps only.** It does not automate web pages; use [agent-browser](https://agent-browser.dev) for those. For the web contents of a Chromium or Electron app you launch, agent-desktop opens a DevTools port that agent-browser connects to. See [Chromium and Electron apps](/desktop/guides/chromium-and-electron).
 - **Limited to what apps expose.** It reads accessibility trees and does not match pixels, so it cannot see a UI that publishes no accessibility tree.
+- **Free and open source.** Apache-2.0, published on npm as `agent-desktop`. No account, license key, or usage metering; you pay only for the model your agent runs.
 
 ## The loop in four commands
 
@@ -61,11 +62,12 @@ Core never imports a platform crate, and platform crates never import each other
   </tbody>
 </table>
 
-The CLI has the same 60 command names on every platform. Four of them (`key-down`, `key-up`, `mouse-down`, `mouse-up`) fail closed everywhere. Each platform page lists what works headless, what needs `--headed`, and what refuses.
+The CLI has the same 61 command names on every platform. Four of them (`key-down`, `key-up`, `mouse-down`, `mouse-up`) fail closed everywhere. Each platform page lists what works headless, what needs `--headed`, and what refuses.
 
 ## Next steps
 
+- [Choosing an approach](/desktop/guides/choosing-an-approach): how it compares with screenshot computer-use, PyAutoGUI and nut.js, platform automation libraries, and sandboxed desktops.
 - [Installation](/desktop/installation): install the CLI, verify it, and grant permissions.
 - [Quick start](/desktop/quick-start): one complete run against a real app.
 - [Skills](/desktop/skills): the guides your agent reads before it acts.
-- [Commands](/desktop/commands): all 60 commands.
+- [Commands](/desktop/commands): all 61 commands.

@@ -61,6 +61,7 @@ fn expired_snapshot_deadline_persists_partial_tree_and_releases_the_store_lock()
         &SnapshotTarget {
             app_name: Some("TestApp"),
             window_id: None,
+            since: None,
         },
         &context,
         30,
@@ -79,6 +80,7 @@ fn expired_snapshot_deadline_persists_partial_tree_and_releases_the_store_lock()
         &SnapshotTarget {
             app_name: Some("TestApp"),
             window_id: None,
+            since: None,
         },
         &context,
         1_000,

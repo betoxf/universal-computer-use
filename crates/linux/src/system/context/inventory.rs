@@ -1,29 +1,20 @@
+use crate::system::display::session_capabilities::SessionCapabilities;
 use std::collections::HashSet;
 
 use agent_desktop_core::{AdapterError, AppInventory, AppInventoryQuery, Deadline};
 
 use crate::system::SharedBus;
 use crate::system::app::app_ops::{info, one_entry_per_process, scoped_outcome};
-use crate::system::process::unresponsive::{settle_matches, stopped_target};
+use crate::system::process::process_state::{settle_matches, stopped_target};
 use crate::system::process::{proc_scan::find_running, proc_stat};
-use crate::system::registry::app_outcome::AppOutcome;
 use crate::system::registry::registry_app::RegistryApp;
+use crate::system::registry::registry_frames::AppOutcome;
 use crate::system::registry::registry_frames::RootRead;
 use crate::system::registry::{Registry, read_registry_query};
-use crate::system::signal::signal_inventory::read_selected;
+use crate::system::window::surface_read::{SurfaceRead, read_frames_of};
 
 pub(crate) fn matches(query: AppInventoryQuery<'_>, app: &RegistryApp) -> bool {
-    match query {
-        AppInventoryQuery::All => true,
-        AppInventoryQuery::NameOrAlias(name) => {
-            query.matches_display_name(&app.name) || app.matches(name)
-        }
-        AppInventoryQuery::Exact { name, bundle_id } => match bundle_id {
-            Some(id) => crate::system::app::app_name::desktop_id(&app.facts)
-                .is_some_and(|actual| actual.eq_ignore_ascii_case(id)),
-            None => app.matches(name),
-        },
-    }
+    query.admits(&app.app_info())
 }
 
 /// Reads one selected registry population, then enriches only its presentation.
@@ -34,7 +25,7 @@ pub(crate) fn query(
 ) -> Result<AppInventory, AdapterError> {
     let mut registry = read_registry_query(
         bus,
-        &crate::system::registry::app_query::AppQuery {
+        &crate::system::registry::registry_app::AppQuery {
             pid: None,
             select: &|app| matches(query, app),
             enrich: true,
@@ -49,7 +40,16 @@ pub(crate) fn query(
     let (windows, outcomes) = if matches!(query, AppInventoryQuery::Exact { .. }) {
         (Vec::new(), Vec::new())
     } else {
-        read_selected(bus, &registry, |_| true, deadline)?
+        let SurfaceRead {
+            windows, outcomes, ..
+        } = read_frames_of(
+            bus,
+            &SessionCapabilities::current(),
+            &registry,
+            |_| true,
+            deadline,
+        )?;
+        (windows, outcomes)
     };
     let windowed = windows.into_iter().map(|window| window.app).collect();
     finish(registry, query, &windowed, &outcomes)
@@ -111,8 +111,14 @@ fn finish(
     );
     let apps = match query {
         AppInventoryQuery::Exact { name, bundle_id } => {
+            let apps = query.select(apps);
+            let selected: HashSet<u32> = apps.iter().map(|app| app.pid.get()).collect();
             let apps = settle_matches(apps, || {
-                stopped_target(&registry, |_| true, proc_stat::is_stopped)
+                stopped_target(
+                    &registry,
+                    |app| selected.contains(&app.root.pid()),
+                    proc_stat::is_stopped,
+                )
             })?;
             if registry.skipped.is_empty() {
                 scoped_outcome(apps, bundle_id.unwrap_or(name), find_running)?

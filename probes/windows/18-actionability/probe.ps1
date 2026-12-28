@@ -18,7 +18,7 @@
 param(
     [ValidateSet('devbox', 'ci')][string]$Label = 'devbox',
     [switch]$SkipChromium,
-    [string]$UiAutomationVersion = '0.25.0'
+    [string]$UiAutomationVersion = '0.26.0'
 )
 
 $ErrorActionPreference = 'Stop'

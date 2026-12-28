@@ -3,33 +3,35 @@ use std::time::Duration;
 use serde_json::json;
 
 use crate::{
-    ActionRequest, AdapterError, Deadline, ErrorCode,
+    ActionRequest, AdapterError, Deadline, DeliverySemantics, ErrorCode, NativeHandle,
     ref_action::ref_action_context::RefActionContext,
     ref_action::ref_action_poll_state::RefActionPollState,
     ref_action::ref_action_wait_context::RefActionWaitContext,
     ref_action::ref_action_wait_evidence::{failed_check, should_scroll_after_preflight},
     ref_action::ref_action_wait_support::{trace_resolve_error, trace_resolve_ok},
     ref_action::{ResolvedRefAction, into_adapter_error, preflight_resolved},
-    refs::ref_resolve_deadline::{POLL_INTERVAL, land_within_deadline},
+    refs::ref_landing::RefLanding,
+    refs::ref_resolve_deadline::attempt_within_deadline,
     refs::resolve_attempt_outcome::ResolveAttemptOutcome,
+    wait::deadline::{POLL_INTERVAL, STABILITY_POLL_INTERVAL},
 };
 
-const STABILITY_POLL_INTERVAL: Duration = Duration::from_millis(16);
-
-/// Waits until the target looks actionable and returns only counters. The
-/// resolved handle is deliberately not handed to dispatch: this loop runs
-/// *before* the interaction lease is taken, because the lease is a
-/// cross-process lock and holding it for the whole wait budget would serialize
-/// every agent-desktop process on the machine. Anything resolved here was
-/// therefore observed without exclusivity, so dispatch re-resolves under the
-/// lease, and that resolve is the correctness boundary. This loop only lands
-/// the ref provisionally, which skips the whole-window count in the common
-/// case, so an action pays for one whole-window read rather than two.
+/// Waits until the target looks actionable and returns the counters and the
+/// handle it proved. This loop runs *before* the interaction lease is taken,
+/// because the lease is a cross-process lock and holding it for the whole wait
+/// budget, or for a slow whole-window read, would serialize every
+/// agent-desktop process on the machine. It lands the ref provisionally while
+/// it waits, then counts the live matches once, when the target looks
+/// actionable, so an action pays for one whole-window read, outside the lease.
+/// Dispatch confirms the handle under the lease with a read of that element
+/// alone, and that confirmation is the correctness boundary. A headed action
+/// that focuses a window first hands no handle on: the focus can change what
+/// the window shows, so dispatch resolves after it, under the lease.
 pub(crate) fn execute_poll_loop(
     context: RefActionWaitContext<'_>,
     request: &ActionRequest,
     deadline: Deadline,
-) -> Result<RefActionPollState, AdapterError> {
+) -> Result<(RefActionPollState, Option<NativeHandle>), AdapterError> {
     let mut state = RefActionPollState {
         expected_bounds_hash: context
             .entry
@@ -40,7 +42,20 @@ pub(crate) fn execute_poll_loop(
     };
     loop {
         state.resolve_attempts = state.resolve_attempts.saturating_add(1);
-        match land_within_deadline(context.adapter, context.entry, deadline) {
+        let counted = std::cell::Cell::new(false);
+        let landing = std::cell::Cell::new(RefLanding::Original);
+        match attempt_within_deadline(deadline, |slice| {
+            crate::refs::resolve_saved_ref::saved_ref_landing::land_saved_ref_counted(
+                context.adapter,
+                context.entry,
+                slice,
+            )
+            .map(|(handle, was_counted, how)| {
+                counted.set(was_counted);
+                landing.set(how);
+                handle
+            })
+        }) {
             ResolveAttemptOutcome::DeadlinePassed => return Err(timeout(&state, deadline)),
             ResolveAttemptOutcome::Failed(error) => {
                 handle_resolve_failure(
@@ -50,26 +65,65 @@ pub(crate) fn execute_poll_loop(
                     deadline,
                 )?;
             }
-            ResolveAttemptOutcome::Resolved(handle) => {
+            ResolveAttemptOutcome::Resolved(landed) => {
+                let mut handle = landed;
                 trace_resolve_ok(context.context, context.ref_id);
                 state.note_resolved();
                 ensure_before_deadline(deadline, &state)?;
+                let proof_entry = (landing.get() == RefLanding::Replacement)
+                    .then(|| crate::ref_action::capture_proof_entry(context.entry));
+                let judged = RefActionWaitContext {
+                    entry: proof_entry.as_ref().unwrap_or(context.entry),
+                    ..context
+                };
                 let target =
-                    ResolvedRefAction::new(RefActionContext::new(context, deadline), &handle);
+                    ResolvedRefAction::new(RefActionContext::new(judged, deadline), &handle);
                 state.preflight_attempts = state.preflight_attempts.saturating_add(1);
                 if let Err(error) = preflight_resolved(&target, request, state.stability()) {
                     let error = into_adapter_error(error);
-                    let focus_pending = request.headed_requirement().requires_focus()
-                        && failed_check(&error, "receives_events");
+                    let focus_pending =
+                        request.headed_focus().is_some() && failed_check(&error, "receives_events");
                     let scroll_can_help = should_scroll_after_preflight(request, &error)
                         && !failed_check(&error, "enabled");
                     if !focus_pending && !scroll_can_help {
+                        if let Some(refusal) =
+                            inactive_app_refusal(context, request, &error, deadline)
+                        {
+                            return Err(state.attach_error_metrics(refusal));
+                        }
                         handle_actionability_failure(&mut state, error, deadline)?;
                         continue;
                     }
                 }
                 ensure_before_deadline(deadline, &state)?;
-                return Ok(state);
+                let focus_first = request.headed_focus().is_some();
+                if !counted.get() && !focus_first {
+                    match attempt_within_deadline(deadline, |slice| {
+                        crate::refs::resolve_saved_ref::resolve_saved_ref(
+                            context.adapter,
+                            context.entry,
+                            slice,
+                            None,
+                        )
+                    }) {
+                        ResolveAttemptOutcome::DeadlinePassed => {
+                            return Err(timeout(&state, deadline));
+                        }
+                        ResolveAttemptOutcome::Failed(error) => {
+                            handle_resolve_failure(
+                                context,
+                                &mut state,
+                                crate::ref_action::mark_pre_dispatch_resolution_failure(error),
+                                deadline,
+                            )?;
+                            continue;
+                        }
+                        ResolveAttemptOutcome::Resolved(counted_handle) => {
+                            handle = counted_handle;
+                        }
+                    }
+                }
+                return Ok((state, (!focus_first).then_some(handle)));
             }
         }
     }
@@ -89,14 +143,11 @@ fn handle_actionability_failure(
     let stability_changed = failed_check(&error, "stable");
     state.record_preflight_error(&error);
     ensure_before_deadline(deadline, state)?;
-    sleep_until_next_poll(
-        deadline,
-        if stability_changed {
-            STABILITY_POLL_INTERVAL
-        } else {
-            POLL_INTERVAL
-        },
-    );
+    deadline.pause(if stability_changed {
+        STABILITY_POLL_INTERVAL
+    } else {
+        POLL_INTERVAL
+    });
     Ok(())
 }
 
@@ -123,7 +174,7 @@ fn handle_resolve_failure(
     }
     state.saw_ambiguity |= error.code == ErrorCode::AmbiguousTarget;
     state.record_resolve_error(&error);
-    sleep_until_next_poll(deadline, POLL_INTERVAL);
+    deadline.pause(POLL_INTERVAL);
     Ok(())
 }
 
@@ -137,14 +188,7 @@ fn ensure_before_deadline(
     Ok(())
 }
 
-fn sleep_until_next_poll(deadline: Deadline, interval: Duration) {
-    let remaining = deadline.remaining();
-    if !remaining.is_zero() {
-        crate::wait::deadline::sleep(interval.min(remaining));
-    }
-}
-
-fn is_permanent_error(code: &ErrorCode) -> bool {
+pub(crate) fn is_permanent_error(code: &ErrorCode) -> bool {
     matches!(
         code,
         ErrorCode::PermDenied
@@ -182,9 +226,16 @@ fn timeout(state: &RefActionPollState, deadline: Deadline) -> AdapterError {
     {
         object.insert("transient_ambiguity".into(), true.into());
     }
-    AdapterError::timeout("Target did not become actionable within the wait budget")
-        .with_details(details)
-        .with_disposition(crate::DeliverySemantics::not_delivered())
+    let mut error =
+        AdapterError::timeout("Target did not become actionable within the wait budget")
+            .with_details(details)
+            .with_disposition(crate::DeliverySemantics::not_delivered());
+    if state.target_stayed_disabled() {
+        error = error.with_suggestion(
+            "The target stayed disabled and nothing was sent. Waiting longer does not enable it: change the app state that disables it (for example fill a required field), then take a fresh snapshot and retry.",
+        );
+    }
+    error
 }
 
 fn settled_identity(
@@ -256,3 +307,55 @@ pub(crate) fn timeout_with_last_report(last_report: serde_json::Value) -> Adapte
 #[cfg(test)]
 #[path = "ref_action_poll_tests.rs"]
 mod tests;
+
+/// How long a disabled target may stay disabled before the application is
+/// asked whether it is in the background. A control that a prior step just
+/// enabled flips within this time, so the grace keeps that sequence working.
+const DISABLED_GRACE: Duration = Duration::from_millis(1_000);
+
+/// Whether a target that stays disabled should be refused because its
+/// application is not active. Only headless actions qualify: a headed action
+/// brings the window forward before it reads the target.
+fn refuses_inactive_app(
+    headed: bool,
+    enabled_failed: bool,
+    elapsed: Duration,
+    frontmost: impl FnOnce() -> Option<bool>,
+) -> bool {
+    !headed && enabled_failed && elapsed >= DISABLED_GRACE && frontmost() == Some(false)
+}
+
+fn inactive_app_refusal(
+    context: RefActionWaitContext<'_>,
+    request: &ActionRequest,
+    error: &AdapterError,
+    deadline: Deadline,
+) -> Option<AdapterError> {
+    refuses_inactive_app(
+        request.policy.is_headed(),
+        failed_check(error, "enabled"),
+        deadline.elapsed(),
+        || {
+            context
+                .adapter
+                .app_is_frontmost(context.entry.process.pid.get(), deadline)
+        },
+    )
+    .then(inactive_app_error)
+}
+
+fn inactive_app_error() -> AdapterError {
+    AdapterError::new(
+        ErrorCode::ActionFailed,
+        "The target is disabled while its application is in the background",
+    )
+    .with_details(json!({
+        "kind": "target_disabled_app_inactive",
+        "physical_delivery_started": false,
+    }))
+    .with_disposition(DeliverySemantics::not_delivered())
+    .with_suggestion(format!(
+        "Some applications disable commands such as Save until they are the active application, and waiting does not enable them. {} If the application is already active, change the state that disables the target, then take a fresh snapshot.",
+        crate::headed_mode_suggestion("brings the application forward before it acts")
+    ))
+}

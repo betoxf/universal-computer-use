@@ -28,38 +28,6 @@ fn mode() -> WaitModeArgs {
 }
 
 #[test]
-fn event_with_window_title_narrowing_is_a_single_mode() {
-    let result = validate_wait_mode(&args(WaitModeArgs {
-        event: Some("window-opened".into()),
-        window: Some("Untitled".into()),
-        ..mode()
-    }));
-    assert!(
-        result.is_ok(),
-        "--window alongside --event must narrow the event wait, not count as a second mode: {result:?}"
-    );
-}
-
-#[test]
-fn event_alone_is_still_a_single_mode() {
-    let result = validate_wait_mode(&args(WaitModeArgs {
-        event: Some("window-opened".into()),
-        ..mode()
-    }));
-    assert!(result.is_ok());
-}
-
-#[test]
-fn window_and_element_together_remain_ambiguous() {
-    let result = validate_wait_mode(&args(WaitModeArgs {
-        window: Some("Untitled".into()),
-        element: Some("@e1".into()),
-        ..mode()
-    }));
-    assert!(result.is_err());
-}
-
-#[test]
 fn from_args_threads_window_title_into_event_mode() {
     let parsed = WaitMode::from_args(args(WaitModeArgs {
         event: Some("window-opened".into()),
@@ -112,33 +80,24 @@ fn from_args_threads_text_filter_into_notification_mode() {
 }
 
 #[test]
-fn surface_and_element_together_remain_ambiguous() {
-    let result = validate_wait_mode(&args(WaitModeArgs {
-        surface: Some(SurfaceWait::Menu),
-        element: Some("@e1".into()),
-        ..mode()
-    }));
-
-    assert_eq!(result.unwrap_err().code(), "INVALID_ARGS");
-}
-
-#[test]
 fn app_event_rejects_window_filter_immediately() {
-    let result = validate_wait_mode(&args(WaitModeArgs {
+    let result = args(WaitModeArgs {
         event: Some("app-launched".into()),
         window_id: Some("w-1".into()),
         ..mode()
-    }));
+    })
+    .validate_mode();
 
     assert_eq!(result.unwrap_err().code(), "INVALID_ARGS");
 }
 
 #[test]
 fn surface_event_requires_app_scope() {
-    let result = validate_wait_mode(&args(WaitModeArgs {
+    let result = args(WaitModeArgs {
         event: Some("surface-appeared".into()),
         ..mode()
-    }));
+    })
+    .validate_mode();
 
     assert_eq!(result.unwrap_err().code(), "INVALID_ARGS");
 }
@@ -151,5 +110,24 @@ fn surface_event_accepts_app_scope() {
     });
     request.app = Some("TextEdit".into());
 
-    assert!(validate_wait_mode(&request).is_ok());
+    assert!(request.validate_mode().is_ok());
+}
+
+#[test]
+fn mode_lists_in_errors_name_every_mode_flag() {
+    let missing = WaitMode::from_args(args(mode())).err().expect("no mode");
+    let ambiguous = WaitMode::from_args(args(WaitModeArgs {
+        text: Some("a".into()),
+        window: Some("b".into()),
+        ..mode()
+    }))
+    .err()
+    .expect("two modes");
+    let text = format!(
+        "{missing:?} {ambiguous:?} {}",
+        missing.suggestion().unwrap_or_default()
+    );
+    for flag in ["--surface", "--menu-closed"] {
+        assert!(text.contains(flag), "{flag} missing from {text}");
+    }
 }

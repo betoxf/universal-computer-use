@@ -12,9 +12,9 @@ use super::owner_entry::{
     BUILD_IDENTITY_ENV, DISPLAY_ENV, MARKER_ENV, NONCE_ENV, PAYLOAD_FD_ENV, build_identity,
 };
 use crate::input::clipboard::payload::GENERATION;
+use crate::system::display::session_capabilities::{DISPLAY_VARIABLE, WAYLAND_VARIABLE};
 
-const INHERITED_FROM_PARENT: [&str; 5] = [
-    "DISPLAY",
+const INHERITED_FROM_PARENT: [&str; 4] = [
     "XAUTHORITY",
     "XDG_RUNTIME_DIR",
     "AGENT_DESKTOP_HOME",
@@ -40,28 +40,43 @@ pub(crate) fn build_command(
     payload_fd: i32,
     parent_env: &dyn Fn(&str) -> Option<String>,
 ) -> Command {
-    let mut command = Command::new(helper);
-    command.env_clear().envs(
-        INHERITED_FROM_PARENT
-            .into_iter()
-            .filter_map(|name| parent_env(name).map(|value| (name, value))),
-    );
+    let mut command = child_command(helper, &INHERITED_FROM_PARENT, parent_env);
+    let transport = if display.starts_with('/') {
+        (WAYLAND_VARIABLE, display.to_owned())
+    } else {
+        (DISPLAY_VARIABLE, display.to_owned())
+    };
     let own = [
-        ("DISPLAY", display.to_owned()),
+        transport,
         (DISPLAY_ENV, display.to_owned()),
         (MARKER_ENV, GENERATION.to_string()),
         (BUILD_IDENTITY_ENV, build_identity()),
         (PAYLOAD_FD_ENV, payload_fd.to_string()),
         (NONCE_ENV, nonce.to_owned()),
     ];
-    command
-        .envs(own)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    command.envs(own);
     unsafe {
         command.pre_exec(move || share_with_child(payload_fd));
     }
+    command
+}
+
+pub(crate) fn child_command(
+    program: &Path,
+    inherited: &[&str],
+    parent_env: &dyn Fn(&str) -> Option<String>,
+) -> Command {
+    let mut command = Command::new(program);
+    command
+        .env_clear()
+        .envs(
+            inherited
+                .iter()
+                .filter_map(|name| parent_env(name).map(|value| (*name, value))),
+        )
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     command
 }
 

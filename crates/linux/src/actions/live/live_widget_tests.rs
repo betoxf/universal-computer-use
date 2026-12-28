@@ -10,13 +10,13 @@ use super::live_widget_scripts::{
     BROWSER_PAGE, GTK3_WIDGETS, GTK4_WIDGETS, QT_MAIN, QT_PLAIN, QT_WIDGETS,
 };
 use crate::LinuxAdapter;
-use crate::system::window::window_id;
+use crate::system::bus::window_id;
 use crate::tree::capabilities::text_selection::{read_caret_and_selection, read_selection};
-use crate::tree::live::live_launch::{Launched, nonce};
+use crate::tree::test_support::live_launch::{Launched, nonce};
 use crate::tree::vocabulary::role_numbers::{
     CHECK_BOX, CHECK_MENU_ITEM, COMBO_BOX, LIST, PUSH_BUTTON,
 };
-use crate::tree::vocabulary::state_bits::{CHECKED, SELECTED};
+use crate::tree::vocabulary::states::{CHECKED, SELECTED};
 
 const ALL: [Toolkit; 3] = [Toolkit::Gtk3, Toolkit::Gtk4, Toolkit::Qt];
 const BROWSER_SECONDS: u64 = 90;
@@ -58,7 +58,7 @@ fn checked_stays_at(bench: &Bench, handle: &NativeHandle, wanted: bool) -> bool 
 }
 
 #[test]
-#[ignore = "drives real desktop applications; run through scripts/private-session.sh --wm"]
+#[ignore = "drives real desktop applications; run through tests/e2e-linux/session/private-session.sh --wm"]
 fn a_click_runs_the_handler_of_a_button_in_every_toolkit() {
     each_scripts(&widgets(), &ALL, |toolkit, bench| {
         let button = bench
@@ -72,7 +72,7 @@ fn a_click_runs_the_handler_of_a_button_in_every_toolkit() {
 }
 
 #[test]
-#[ignore = "drives real desktop applications; run through scripts/private-session.sh --wm"]
+#[ignore = "drives real desktop applications; run through tests/e2e-linux/session/private-session.sh --wm"]
 fn toggle_check_and_uncheck_move_a_check_box_and_never_write_twice() {
     each_scripts(&widgets(), &ALL, |toolkit, bench| {
         let flag = bench
@@ -123,7 +123,7 @@ fn toggle_check_and_uncheck_move_a_check_box_and_never_write_twice() {
 }
 
 #[test]
-#[ignore = "drives real desktop applications; run through scripts/private-session.sh --wm"]
+#[ignore = "drives real desktop applications; run through tests/e2e-linux/session/private-session.sh --wm"]
 fn select_by_display_value_chooses_the_item_of_a_combo_box() {
     each_scripts(
         &widgets(),
@@ -158,7 +158,7 @@ fn select_by_display_value_chooses_the_item_of_a_combo_box() {
 }
 
 #[test]
-#[ignore = "drives real desktop applications; run through scripts/private-session.sh --wm"]
+#[ignore = "drives real desktop applications; run through tests/e2e-linux/session/private-session.sh --wm"]
 fn select_by_display_value_chooses_the_item_of_a_qt_list() {
     each_scripts(&widgets(), &[Toolkit::Qt], |toolkit, bench| {
         let list = bench
@@ -174,7 +174,7 @@ fn select_by_display_value_chooses_the_item_of_a_qt_list() {
 }
 
 #[test]
-#[ignore = "drives real desktop applications; run through scripts/private-session.sh --wm"]
+#[ignore = "drives real desktop applications; run through tests/e2e-linux/session/private-session.sh --wm"]
 fn the_selection_reads_in_utf16_and_the_caret_in_code_points() {
     each_scripts(
         &widgets(),
@@ -225,7 +225,7 @@ fn frame_of_app(adapter: &LinuxAdapter, app: &str) -> crate::tree::AtspiElement 
 }
 
 #[test]
-#[ignore = "drives a real desktop application; run through scripts/private-session.sh --wm"]
+#[ignore = "drives a real desktop application; run through tests/e2e-linux/session/private-session.sh --wm"]
 fn the_read_only_menu_item_of_gnome_terminal_toggles() {
     let adapter = LinuxAdapter::new();
     let mut launched = Launched::new();
@@ -301,7 +301,7 @@ fn drive_page(bench: &Bench, tag: &str, label: &str) {
 }
 
 #[test]
-#[ignore = "drives a real desktop application; run through scripts/private-session.sh --wm"]
+#[ignore = "drives a real desktop application; run through tests/e2e-linux/session/private-session.sh --wm"]
 fn a_gecko_page_takes_a_click_and_a_check() {
     let snap = "/snap/firefox/current";
     let library_path = format!(
@@ -329,7 +329,7 @@ fn a_gecko_page_takes_a_click_and_a_check() {
 }
 
 #[test]
-#[ignore = "drives real desktop applications; run through scripts/private-session.sh --wm"]
+#[ignore = "drives real desktop applications; run through tests/e2e-linux/session/private-session.sh --wm"]
 fn a_plain_qwidget_and_a_qmainwindow_are_both_listed_windows() {
     let (python, environment) = super::live_bench_env::qt_environment();
     let tag = nonce("qtlist");

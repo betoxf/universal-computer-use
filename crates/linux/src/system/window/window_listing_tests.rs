@@ -1,8 +1,8 @@
 use super::*;
 use crate::system::process::process_facts::ProcessFacts;
-use crate::system::process::toolkit_id::ToolkitId;
 use crate::system::registry::registry_app::assemble;
-use crate::tree::live::test_support::{attributes, read_of, words};
+use crate::tree::properties::toolkit_id::ToolkitId;
+use crate::tree::test_support::helpers::{attributes, read_of, words};
 use crate::tree::{AtspiElement, Extents, Field};
 
 fn app(toolkit: Option<(&str, &str)>) -> RegistryApp {
@@ -12,12 +12,13 @@ fn app(toolkit: Option<(&str, &str)>) -> RegistryApp {
             executable: None,
             comm: "x".to_owned(),
             exe_basename: Some("x".to_owned()),
-            instance: "boot:42".to_owned(),
+            instance: "0123456789abcdef0123456789abcdef:42".to_owned(),
         },
         Some(Some("App".to_owned())),
         ToolkitId {
             name: toolkit.map(|(name, _)| name.to_owned()),
             version: toolkit.map(|(_, version)| version.to_owned()),
+            ..Default::default()
         },
     )
 }
@@ -40,7 +41,10 @@ fn a_shown_active_frame_becomes_a_window_with_the_process_instance() {
     };
     assert_eq!(window.info.title, "Doc");
     assert_eq!(window.info.app, "x");
-    assert_eq!(window.info.process_instance.as_deref(), Some("boot:42"));
+    assert_eq!(
+        window.info.process_instance.as_deref(),
+        Some("0123456789abcdef0123456789abcdef:42")
+    );
     assert_eq!(window.info.state.visible, Some(true));
     assert!(window.active);
     assert!(window.frame.global_position);
@@ -112,7 +116,7 @@ fn a_frame_that_neither_shows_nor_is_iconified_is_unshown_and_the_others_are_not
 
 #[test]
 fn component_children_are_listed_with_their_dialog_and_sheet_evidence() {
-    use crate::tree::vocabulary::state_bits::{ACTIVE, MODAL, SHOWING, VISIBLE};
+    use crate::tree::vocabulary::states::{ACTIVE, MODAL, SHOWING, VISIBLE};
     let app = app(Some(("gtk", "3.24")));
     let nodes = vec![
         frame(
@@ -145,7 +149,7 @@ fn component_children_are_listed_with_their_dialog_and_sheet_evidence() {
 
 #[test]
 fn popup_menu_children_are_excluded_but_buttons_and_unread_children_stay_listed() {
-    use crate::tree::vocabulary::state_bits::{ACTIVE, SHOWING, VISIBLE};
+    use crate::tree::vocabulary::states::{ACTIVE, SHOWING, VISIBLE};
     let app = app(Some(("gtk", "3.24")));
     let mut nodes = vec![
         frame(69, "", "/gtk", &[ACTIVE, SHOWING, VISIBLE]),

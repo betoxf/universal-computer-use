@@ -1,12 +1,10 @@
-use std::collections::HashMap;
-
+use super::{TrayTarget, call};
 use agent_desktop_core::{AdapterError, Deadline};
+use std::collections::HashMap;
 use zbus::Connection;
 use zbus::zvariant::{OwnedValue, Value};
 
-use super::call;
-
-const MENU_INTERFACE: &str = "com.canonical.dbusmenu";
+pub(super) const MENU_INTERFACE: &str = "com.canonical.dbusmenu";
 const MAX_DEPTH: usize = 16;
 const MAX_ENTRIES: usize = 2_000;
 
@@ -206,6 +204,58 @@ pub(crate) fn read(
     Ok(parse(&raw))
 }
 
+fn gone(label: &str) -> AdapterError {
+    AdapterError::stale_ref_because(format!(
+        "The menu entry '{label}' is no longer in the tray item's menu"
+    ))
+}
+
+fn replaced(label: &str) -> AdapterError {
+    AdapterError::stale_ref_because(format!(
+        "The menu entry '{label}' is now a different entry than the one the ref was taken from"
+    ))
+}
+
+fn ambiguous(label: &str) -> AdapterError {
+    AdapterError::ambiguous_target(format!(
+        "Several entries at one level of the tray menu are labelled '{label}'"
+    ))
+}
+
+/// Finds the entry a ref names by walking its label path from the menu root.
+/// Repeated labels at one level are ambiguous, a missing label is gone, and a
+/// label that now carries another entry id is a different entry: the layout
+/// revision alone decides nothing, because a revision moves on every change
+/// elsewhere in the menu.
+pub(crate) fn find<'a>(
+    layout: &'a Layout,
+    target: &TrayTarget,
+) -> Result<&'a LayoutEntry, AdapterError> {
+    let mut level = &layout.root;
+    for label in &target.label_path {
+        let mut named = level.children.iter().filter(|child| &child.label == label);
+        let (Some(entry), None) = (named.next(), named.next()) else {
+            return Err(
+                if level.children.iter().any(|child| &child.label == label) {
+                    ambiguous(label)
+                } else {
+                    gone(label)
+                },
+            );
+        };
+        level = entry;
+    }
+    let label = target.label_path.last().map_or("", String::as_str);
+    if Some(level.id) == target.entry_id {
+        Ok(level)
+    } else {
+        Err(replaced(label))
+    }
+}
+
+#[cfg(test)]
+#[path = "menu_resolve_tests.rs"]
+mod menu_resolve_tests;
 #[cfg(test)]
 #[path = "menu_layout_tests.rs"]
 mod tests;

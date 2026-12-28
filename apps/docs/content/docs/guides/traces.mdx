@@ -74,7 +74,7 @@ agent-desktop --trace /tmp/run.jsonl find --app gnome-calculator --role button -
 jq -c 'select(.event == "command.end")' /tmp/run.jsonl
 ```
 
-The file is created private. While `--trace` is set, the session's trace directory receives nothing. A trace write failure does not fail the command unless you add `--trace-strict`.
+The file must be private: a regular file you own with one link. On Windows its folder must also exist and be private (only you, SYSTEM and Administrators); a folder that grants `Users` write is refused with `INVALID_ARGS`, so use a new folder under your profile. The file is created private. While `--trace` is set, the session's trace directory receives nothing. A trace write failure does not fail the command unless you add `--trace-strict`.
 
 ## Capture screenshots with a session
 
@@ -102,7 +102,7 @@ agent-desktop --debug --screenshot /tmp/click-debug.html click @s8f3k2p9:e12
   Snapshot trees, window titles, clipboard reads, notifications, screenshots, and command results contain what you asked agent-desktop to inspect. Treat these files as private.
 </Callout>
 
-- Trace lines replace sensitive fields, such as `text`, `value`, `name`, `title`, `url`, `label`, `description`, and `password`, with `{ "redacted": true }`. Command names, app names, ref and snapshot ids, error codes, and durations stay readable.
+- Trace lines replace sensitive fields, such as `text`, `value`, `name`, `title`, `url`, `label`, `description`, and `password`, and credential names such as `authorization`, `cookie`, `api_key`, `access_token` and `private_key`, with `{ "redacted": true }`. Command names, app names, ref and snapshot ids, error codes, and durations stay readable.
 - Session screenshots, the exported HTML that embeds them, and visual debug files are not redacted.
 - Keep these files, and the transcripts of the calling agent, out of public repositories and issue reports.
 

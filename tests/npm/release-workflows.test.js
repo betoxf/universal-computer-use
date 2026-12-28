@@ -169,7 +169,7 @@ test('the Linux consumer job runs both architectures against the dry-run archive
 });
 
 test('the Linux FFI archive README text states the limits the C API has', () => {
-  const readme = read('scripts/ffi-archive-readme-linux.md');
+  const readme = read('crates/ffi/archive-readme-linux.md');
   for (const phrase of ['glibc 2.35', 'SONAME', '-rpath', 'one at a time', 'ad_snapshot', 'carry text only', HELPER, 'wl-clipboard']) {
     assert.ok(readme.includes(phrase), `README text must state "${phrase}"`);
   }

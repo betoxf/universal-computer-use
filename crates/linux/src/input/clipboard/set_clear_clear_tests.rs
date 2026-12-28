@@ -1,5 +1,5 @@
 use super::*;
-use crate::input::clipboard::test_nonce::test_nonce;
+use crate::input::clipboard::test_support::test_nonce;
 
 #[test]
 fn clear_releases_the_selection_and_stops_a_live_recorded_owner() {

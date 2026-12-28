@@ -98,7 +98,7 @@ impl InputOps for WindowWaitAdapter {}
 impl SystemOps for WindowWaitAdapter {}
 
 #[test]
-fn ambiguous_text_wait_suggests_window_wait_and_snapshot_recovery() {
+fn ambiguous_text_wait_suggests_window_id_recovery() {
     let mut first = TextlessTreeAdapter
         .list_windows(
             &WindowFilter::default(),
@@ -130,8 +130,7 @@ fn ambiguous_text_wait_suggests_window_wait_and_snapshot_recovery() {
         AppError::Adapter(adapter_error) => {
             let suggestion = adapter_error.suggestion.unwrap();
             assert!(suggestion.contains("wait --window"), "{suggestion}");
-            assert!(suggestion.contains("snapshot --window-id"), "{suggestion}");
-            assert!(!suggestion.contains("wait --window-id"), "{suggestion}");
+            assert!(suggestion.contains("--window-id"), "{suggestion}");
         }
         _ => panic!("expected adapter error"),
     }

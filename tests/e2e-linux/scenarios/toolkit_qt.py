@@ -4,7 +4,7 @@ import time
 
 from oracle.atspi_raw import poll
 from oracle.proc import members
-from runner.helper import (command, delayed, managed, one, ref, require, root,
+from runner.helper import (command, delayed, managed, nodes, one, ref, require, root,
                            snapshot, stale_twin, remove)
 from runner.legs import implementation
 from runner.verdict import LegContext
@@ -55,8 +55,16 @@ def open_raw(tree):
     require(menu.do_action("showMenu") or menu.do_action("press") or menu.do_action("click"))
 
 
+def product_name(ctx, app):
+    listed = ctx.product(["list-windows"])
+    require(listed.ok, listed.raw)
+    names = {item["app_name"] for item in nodes(listed.data) if item.get("id") in app.windows}
+    require(len(names) == 1, f"expected one product name for the fixture: {names}")
+    return names.pop()
+
+
 def wait_menu(ctx, app, opened, *, timeout=2000, code=None):
-    return command(ctx, ["wait", "--menu" if opened else "--menu-closed", "--app", app.name,
+    return command(ctx, ["wait", "--menu" if opened else "--menu-closed", "--app", product_name(ctx, app),
                          "--timeout", str(timeout)], code=code)
 
 
@@ -162,3 +170,70 @@ def wait_menu_closes(ctx: LegContext) -> None:
 @implementation("toolkit_qt.menu_already_open")
 def menu_already_open(ctx: LegContext) -> None:
     menu_transition(ctx, True, already=True)
+
+
+def click_counts(records):
+    return records.count("click-a"), records.count("click-b")
+
+
+def survivor_got_one_click(before, after):
+    require(after[:len(before)] == before, "activation log was rewritten")
+    (a0, b0), (a1, b1) = click_counts(before), click_counts(after)
+    return (a1 - a0, b1 - b0) == (1, 0)
+
+
+@contextlib.contextmanager
+def twin_app(ctx):
+    path = ctx.tier.runtime_dir / "qt-twins.log"
+    remove(path)
+    baseline = {"members": members(ctx.tier.runtime_dir), "log": None}
+    ctx.before("applog", baseline)
+    try:
+        with managed(ctx, "Qt Twins") as app:
+            yield app, path
+    finally:
+        remove(path)
+        for suffix in (".hide-b", ".hide-b-consumed"):
+            remove(path.with_suffix(suffix))
+        restored = {"members": members(ctx.tier.runtime_dir), "log": None}
+        require(restored == baseline)
+        ctx.restored("applog", restored)
+
+
+def twin_ref(ctx, window_id):
+    data = ctx.product(["find", "--exact", "--limit", "0", "--role", "button", "--name", "Press me"],
+                       window_id=window_id).data
+    found = {item["ref_id"] for item in nodes(data) if isinstance(item.get("ref_id"), str)}
+    require(len(found) == 1, f"expected one ref in {window_id}: {found}")
+    return found.pop()
+
+
+def listed_twins(ctx, app):
+    response = ctx.product(["list-windows"])
+    if not response.ok:
+        return []
+    return [item["id"] for item in nodes(response.data) if item.get("id") in app.windows]
+
+
+@implementation("toolkit_qt.sibling_hidden_window_survivor_clicks")
+def sibling_hidden_window_survivor_clicks(ctx: LegContext) -> None:
+    with twin_app(ctx) as (app, path):
+        require(len(app.windows) == 2, f"expected two frames: {app.windows}")
+        require(poll(lambda: sorted(listed_twins(ctx, app)) == sorted(app.windows), 3),
+                "both same-title windows are listed before one hides")
+        refs = {window: twin_ref(ctx, window) for window in app.windows}
+        path.with_suffix(".hide-b").write_text("")
+        require(poll(lambda: "hidden-b" in events(path), 3), "the second window did not hide")
+        require(poll(lambda: len(listed_twins(ctx, app)) == 1, 3), "list-windows must show exactly one window")
+        survivor = listed_twins(ctx, app)[0]
+        require(survivor in app.windows)
+        gone = next(window for window in app.windows if window != survivor)
+        before = events(path)
+        ctx.product(["click", twin_ref(ctx, survivor)], headed=True)
+        require(poll(lambda: click_counts(events(path)) != click_counts(before), 2, floor_s=0.3))
+        after = events(path)
+        require(survivor_got_one_click(before, after), f"click counts {click_counts(before)} -> {click_counts(after)}")
+        ctx.after("applog", {"members": members(ctx.tier.runtime_dir), "log": None})
+        refused = ctx.product(["click", refs[gone]], headed=True)
+        require(not refused.ok and (refused.error or {}).get("code") == "STALE_REF", refused.raw)
+        require(events(path) == after, "the refused click changed the app log")

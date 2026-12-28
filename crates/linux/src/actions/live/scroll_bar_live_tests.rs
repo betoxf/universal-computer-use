@@ -2,9 +2,9 @@ use agent_desktop_core::{Deadline, DeliverySemantics, ErrorCode};
 
 use super::live_bench::Bench;
 use super::live_scroll_tests::read;
-use crate::actions::scroll::scroll_into_view::{BarFound, ScrollPort};
 use crate::actions::scroll::scroll_plan::Axis;
-use crate::tree::live::live_launch::{Launched, nonce};
+use crate::actions::scroll::scroll_ref::BarFound;
+use crate::tree::test_support::live_launch::{Launched, nonce};
 
 const APP: &str = r#"
 import json, pathlib, sys
@@ -42,7 +42,7 @@ Gtk.main()
 "#;
 
 #[test]
-#[ignore = "drives GTK in scripts/private-session.sh --wm"]
+#[ignore = "drives GTK in tests/e2e-linux/session/private-session.sh --wm"]
 fn tied_scroll_bars_refuse_without_writes_and_a_unique_bar_moves_only_its_value() {
     for route in ["direct", "crawl"] {
         let mut launched = Launched::new();
@@ -72,6 +72,7 @@ fn tied_scroll_bars_refuse_without_writes_and_a_unique_bar_moves_only_its_value(
         let port = || {
             crate::actions::scroll::scroll_bus::BusPort::new(
                 bench.adapter().bus(),
+                crate::actions::call::test_caps(),
                 &target,
                 element,
                 Deadline::after(3000).unwrap(),

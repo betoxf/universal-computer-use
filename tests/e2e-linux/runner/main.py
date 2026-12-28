@@ -14,7 +14,7 @@ from pathlib import Path
 HARNESS_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(HARNESS_ROOT))
 
-TIER_CHOICES = ("x11-openbox", "x11-mutter", "wayland")
+TIER_CHOICES = ("x11-openbox", "x11-mutter", "wayland", "wayland-wlr")
 TIER_DEADLINE_S = 90.0
 LEASE_FD_ENV = "AGENT_DESKTOP_INTERACTION_LEASE_FD"
 SUITE_ENV = "AGENT_DESKTOP_E2E_SUITE"
@@ -139,6 +139,9 @@ def _run_leg(impl, leg, tier_obj, tier_name: str, mode: str, suite_dir: Path, ve
             detail = "; ".join(failures)
     except TierUnavailable:
         raise
+    except report.LegSkipped as error:
+        outcome = report.SKIPPED
+        detail = str(error)
     except NotImplementedError as error:
         outcome = report.BLOCKED
         detail = str(error)
@@ -176,7 +179,7 @@ def _run_leg(impl, leg, tier_obj, tier_name: str, mode: str, suite_dir: Path, ve
 
 
 def _run_tier(tier_name: str, legs_for_tier, impls, suite_dir: Path, verify_binary: bool):
-    from runner import apps, readiness, report, session, stage, verdict
+    from runner import apps, gate, readiness, report, session, stage, verdict
 
     outcomes = [report.LegOutcome(leg.id, tier_name, mode, leg.disposition, leg.reason)
                 for leg in legs_for_tier
@@ -186,11 +189,18 @@ def _run_tier(tier_name: str, legs_for_tier, impls, suite_dir: Path, verify_bina
                      if leg.disposition not in (report.OUTSTANDING, report.OWNER)]
     if not legs_for_tier:
         return outcomes
+    unmet = gate.tier_unmet(tier_name)
+    if unmet:
+        return outcomes + [
+            report.LegOutcome(leg.id, tier_name, mode, report.TIER_UNAVAILABLE, "; ".join(unmet))
+            for leg in legs_for_tier for mode in leg.modes
+        ]
     try:
         with session.start_tier(tier_name, TIER_DEADLINE_S) as tier_obj:
             try:
                 readiness.wait_ready(tier_obj)
-                apps.prime_desktop(tier_obj)
+                if tier_name != "wayland-wlr":
+                    apps.prime_desktop(tier_obj)
             except (OSError, AssertionError, RuntimeError) as error:
                 raise session.TierUnavailable(f"{tier_name}: desktop warm-up failed: {error}") from error
             for leg in legs_for_tier:
@@ -258,7 +268,7 @@ def _run_tier(tier_name: str, legs_for_tier, impls, suite_dir: Path, verify_bina
 def main(argv: list[str]) -> int:
     args = parse_args(argv)
     import scenarios
-    from runner import gate, legs, report, session, stage, verdict
+    from runner import gate, legs, report, session, session_base, stage, verdict
 
     tiers = (args.tier,) if args.tier else TIER_CHOICES
     selected_ids = ({name.strip() for name in args.leg.split(",")} if args.leg
@@ -305,12 +315,12 @@ def main(argv: list[str]) -> int:
             return report.exit_code(0, True)
     os.environ["AGENT_DESKTOP_E2E_BIN"] = str(binary)
 
-    session_base = Path(
-        env.get("AGENT_DESKTOP_SESSION_BASE")
-        or (Path(env["XDG_RUNTIME_DIR"]) / "agent-desktop-sessions"
-            if env.get("XDG_RUNTIME_DIR") else Path(f"/tmp/agent-desktop-sessions-{os.getuid()}"))
-    )
-    session.sweep_strays(session_base)
+    try:
+        base = session_base.verified(env)
+    except session_base.SessionBaseError as error:
+        print(f"gate: {error}", file=sys.stderr)
+        return report.exit_code(0, True)
+    session.sweep_strays(base)
 
     impls = legs.implementations()
     outcomes = []

@@ -4,7 +4,6 @@ use agent_desktop_core::{
 };
 
 use super::formats::{self, GNOME_FILES, PNG, TEXT_TARGETS, URI_LIST};
-use super::uri_list;
 
 const FILE_TARGETS: [&str; 2] = [URI_LIST, GNOME_FILES];
 
@@ -56,7 +55,7 @@ pub(crate) fn choose_target(offered: &[String], format: ClipboardFormat) -> Opti
     }
 }
 
-fn over_cap() -> AdapterError {
+pub(crate) fn over_cap() -> AdapterError {
     AdapterError::new(
         ErrorCode::ActionFailed,
         format!(
@@ -64,6 +63,19 @@ fn over_cap() -> AdapterError {
             MAX_PNG_INPUT_BYTES / (1024 * 1024)
         ),
     )
+}
+
+/// The content a reader hands back: a file list with no usable entry is
+/// absent, every other content is present. `refine` shapes a read failure.
+pub(crate) fn present(
+    wanted: &Wanted,
+    bytes: Vec<u8>,
+    refine: impl FnOnce(AdapterError) -> AdapterError,
+) -> Result<Option<ClipboardContent>, AdapterError> {
+    match content_of(wanted, bytes).map_err(refine)? {
+        ClipboardContent::FileUrls(paths) if paths.is_empty() => Ok(None),
+        content => Ok(Some(content)),
+    }
 }
 
 /// Builds the content `wanted` names from the bytes an owner sent. A file
@@ -95,9 +107,9 @@ pub(crate) fn content_of(
         }
         Wanted::FileUrls(target) => {
             let paths = if *target == GNOME_FILES {
-                uri_list::parse_gnome_copied_files(&bytes)?
+                formats::parse_gnome_copied_files(&bytes)?
             } else {
-                uri_list::parse_uri_list(&bytes)?
+                formats::parse_uri_list(&bytes)?
             };
             Ok(ClipboardContent::FileUrls(paths))
         }

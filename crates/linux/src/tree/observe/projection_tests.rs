@@ -6,10 +6,11 @@ use agent_desktop_core::{
     ObservedTree, Rect, WindowInfo, WindowState,
 };
 
-use super::{Projector, project, project_node};
+use super::{Projector, project, project_identity_node, project_node};
 use crate::tree::capabilities::value_read::ValueRead;
-use crate::tree::live::test_support::read_of;
+use crate::tree::test_support::helpers::read_of;
 use crate::tree::vocabulary::role_numbers::{PANEL, PUSH_BUTTON, SLIDER};
+use crate::tree::walk::WalkBudget;
 use crate::tree::walk::walker::walk_levels;
 use crate::tree::walk::wrapper::classify;
 use crate::tree::{
@@ -36,7 +37,7 @@ fn node_of(read: ObservedRead) -> WalkedNode<ObservedRead> {
 
 fn evidence_of(read: ObservedRead) -> agent_desktop_core::LocatorEvidence {
     let limits = WalkLimits::default();
-    project_node(&read, false, &limits)
+    project_node(&read, false, &limits, "")
 }
 
 fn walk(
@@ -216,7 +217,10 @@ fn a_name_over_the_field_budget_is_cut_and_counted() {
     };
     let mut projector = Projector {
         limits: &limits,
+        guid: "",
         stats: LocatorStats::default(),
+        session: crate::system::display::session_capabilities::SessionCapabilities::current(),
+        with_capabilities: true,
     };
     let read = read_of(PUSH_BUTTON, "a very long name", &["click"]);
     let evidence = projector.evidence_of(&read, false);
@@ -314,7 +318,10 @@ fn siblings_out_of_native_order_are_rejected_so_the_index_reaches_core() {
 fn a_walk_that_was_cut_short_projects_incomplete_and_the_all_or_nothing_read_refuses_it() {
     let edges = HashMap::from([(0, vec![1, 2, 3, 4])]);
     let limits = WalkLimits {
-        max_nodes: 3,
+        budget: WalkBudget {
+            max_nodes: 3,
+            ..WalkBudget::default()
+        },
         ..WalkLimits::default()
     };
     let tree = observed(
@@ -355,3 +362,33 @@ fn the_walk_statistics_reach_the_observation() {
 
 #[path = "projection_retained_tests.rs"]
 mod retained_tests;
+
+#[test]
+fn a_transient_object_keeps_no_element_token() {
+    use crate::tree::test_support::helpers::{read_of, words};
+    use crate::tree::vocabulary::states::{SHOWING, TRANSIENT};
+    let mut read = read_of(39, "cell", &[]);
+    assert!(!super::is_transient(&read.node));
+    read.node.traits.states = Field::Present(words(&[SHOWING, TRANSIENT]));
+    assert!(super::is_transient(&read.node));
+}
+
+#[test]
+fn an_identity_projection_matches_the_full_one_and_leaves_capabilities_unknown() {
+    let read = read_of(PUSH_BUTTON, "Save", &["click"]);
+    let limits = WalkLimits::default();
+    let full = project_node(&read, false, &limits, "g");
+    let identity = project_identity_node(&read, false, &limits, "g");
+    assert!(matches!(
+        full.ref_evidence.available_actions,
+        LocatorField::Known(_)
+    ));
+    assert_eq!(
+        identity.ref_evidence.available_actions,
+        LocatorField::Unknown
+    );
+    assert_eq!(identity.role, full.role);
+    assert_eq!(identity.name, full.name);
+    assert_eq!(identity.description, full.description);
+    assert_eq!(identity.identifiers, full.identifiers);
+}

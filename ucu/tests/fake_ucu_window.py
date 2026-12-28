@@ -381,6 +381,8 @@ def main():
             print(f'"{sys.argv[3]}" main=false fullscreen=false frame=10,20 300x200 {token}')
             sys.exit(0 if "--activate" in sys.argv else 4)  # brought to the user, it is in front of them all the same
         print(f"args: {' '.join(sys.argv[1:])}")
+        if "Uncertain" in sys.argv:
+            sys.exit(5)
         sys.exit(2 if "Missing" in sys.argv else 0)
     threading.Thread(target=relay_reports, daemon=True).start()
     for line in sys.stdin:

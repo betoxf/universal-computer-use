@@ -1,28 +1,24 @@
 use std::ops::Range;
 
-use agent_desktop_core::{AdapterError, DeliverySemantics, ErrorCode, InteractionPolicy};
+use agent_desktop_core::{
+    AdapterError, ChainRung, DeliveryObservation, DeliveryOutcome, DeliverySemantics, ErrorCode,
+    InteractionPolicy, StepMechanism,
+};
 
-use super::mutation::{WriteReply, with_value_chars};
-use super::secure_write::{guarded_read, scrub};
-use crate::actions::chain::chain_delivery_outcome::DeliveryOutcome;
-use crate::actions::chain::chain_observed::Observed;
-use crate::actions::chain::chain_rung::Rung;
-use crate::tree::capabilities::text_selection::CaretAndSelection;
-use crate::tree::capabilities::text_units::{LengthUnit, insert_length};
+use super::mutation::{
+    WriteKind, WriteReply, effect_not_observed, guarded, judge_effect, scrub, with_value_chars,
+};
+use super::write_call::{Call, invoke};
+use crate::actions::call::Target;
+use crate::tree::capabilities::text_selection::{CaretAndSelection, read_caret_and_selection};
+use crate::tree::capabilities::text_selection::{LengthUnit, insert_length};
+use crate::tree::live_read::live_offscreen::toolkit_of;
+use crate::tree::properties::toolkit_trust::insert_length_unit;
 
 pub(crate) const EDITABLE_TEXT: &str = "org.a11y.atspi.EditableText";
 pub(crate) const REPLACE_LABEL: &str = "EditableText.SetTextContents";
 pub(crate) const REWRITE_LABEL: &str = "EditableText.DeleteText+InsertText";
 pub(crate) const INSERT_LABEL: &str = "EditableText.InsertText";
-
-pub(crate) trait TextPort {
-    fn set_contents(&self, text: &str) -> Result<WriteReply, AdapterError>;
-    fn delete(&self, start: i32, end: i32) -> Result<WriteReply, AdapterError>;
-    fn insert(&self, position: i32, text: &str, length: i32) -> Result<WriteReply, AdapterError>;
-    fn read(&self) -> Option<String>;
-    fn length_unit(&self) -> LengthUnit;
-    fn caret(&self) -> Result<Option<CaretAndSelection>, AdapterError>;
-}
 
 pub(crate) fn writable(read_only: Option<bool>, editable: Option<bool>) -> bool {
     read_only != Some(true) && editable != Some(false)
@@ -42,54 +38,107 @@ pub(crate) fn editable_text_ignored(policy: InteractionPolicy, action: &str) -> 
         "This toolkit accepts EditableText writes and applies none of them",
     )
     .with_suggestion(if policy.is_headed() && action == "type" {
-        "The headed physical route and semantic text writes are unavailable; choose another input-capable target"
+        "The headed physical route and semantic text writes are unavailable; choose another input-capable target".to_owned()
     } else if policy.is_headed() {
-        "Use 'type' in the current headed mode to send real key events; select the existing text first if you intend to replace it"
+        "Use 'type' in the current headed mode to send real key events; select the existing text first if you intend to replace it".to_owned()
     } else {
-        "Use '--headed type' to send real key events; select the existing text first if you intend to replace it"
+        format!(
+            "{} For 'type', select the existing text first if you intend to replace it.",
+            agent_desktop_core::headed_mode_suggestion("sends synthetic keys and may take the foreground")
+        )
     })
     .with_details(serde_json::json!({ "cause": "toolkit_ignores_editable_text" }))
     .with_disposition(DeliverySemantics::not_delivered())
 }
 
-fn too_long<E>(_: E) -> AdapterError {
+pub(super) fn too_long<E>(_: E) -> AdapterError {
     AdapterError::new(ErrorCode::InvalidArgs, "The text is too long to address")
         .with_disposition(DeliverySemantics::not_delivered())
 }
 
-fn offset(value: usize) -> Result<i32, AdapterError> {
+pub(super) fn offset(value: usize) -> Result<i32, AdapterError> {
     i32::try_from(value).map_err(too_long)
 }
 
-fn text_error(error: AdapterError, text: &str, secure: bool) -> AdapterError {
+pub(super) fn text_error(error: AdapterError, text: &str, secure: bool) -> AdapterError {
     with_value_chars(scrub(error, text, secure), text.chars().count())
 }
 
 pub(crate) fn write_ignored() -> AdapterError {
-    AdapterError::new(
-        ErrorCode::ActionFailed,
+    effect_not_observed(
         "The field still holds its old text, so the write was not applied",
+        "Use physical typing for this field",
     )
-    .with_suggestion("Use physical typing for this field")
-    .with_details(serde_json::json!({ "cause": "write_ignored" }))
-    .with_disposition(DeliverySemantics::not_delivered())
 }
 
-fn judge(
-    port: &dyn TextPort,
-    secure: bool,
-    before: Option<&str>,
-    expected: &str,
-) -> Result<Observed, AdapterError> {
-    match guarded_read(port, secure) {
-        None => Ok(Observed::Unread),
-        Some(read) if read == expected => Ok(Observed::Matched),
-        Some(read) if before == Some(read.as_str()) => Err(write_ignored()),
-        Some(_) => Ok(Observed::Unchanged),
+pub(crate) struct LiveText<'a> {
+    pub(crate) target: &'a Target<'a>,
+}
+
+impl LiveText<'_> {
+    fn send<B: zbus::export::serde::Serialize + zbus::zvariant::DynamicType>(
+        &self,
+        method: &'static str,
+        body: &B,
+        kind: WriteKind,
+    ) -> Result<WriteReply, AdapterError> {
+        self.target.deadline.ensure_remaining()?;
+        invoke(
+            self.target,
+            Call {
+                interface: EDITABLE_TEXT,
+                method,
+                body,
+                kind,
+            },
+        )
+    }
+
+    fn set_contents(&self, text: &str) -> Result<WriteReply, AdapterError> {
+        self.send("SetTextContents", &(text,), WriteKind::SetTextContents)
+    }
+
+    pub(super) fn delete(&self, range: (i32, i32)) -> Result<WriteReply, AdapterError> {
+        self.send("DeleteText", &range, WriteKind::DeleteText)
+    }
+
+    pub(super) fn insert(&self, at: (i32, i32), text: &str) -> Result<WriteReply, AdapterError> {
+        self.send("InsertText", &(at.0, text, at.1), WriteKind::InsertText)
+    }
+
+    fn read(&self, secure: bool) -> Option<String> {
+        guarded(secure, || {
+            let view = self.target.view().ok()?;
+            view.value().map(str::to_owned)
+        })
+    }
+
+    pub(super) fn unit(&self) -> LengthUnit {
+        let target = self.target;
+        insert_length_unit(&toolkit_of(target.bus, target.element, target.deadline))
+    }
+
+    pub(super) fn caret(&self) -> Result<Option<CaretAndSelection>, AdapterError> {
+        let target = self.target;
+        read_caret_and_selection(target.bus, target.element, target.deadline)
     }
 }
 
-fn after_delete(cause: Option<AdapterError>) -> AdapterError {
+pub(crate) fn observe(
+    before: Option<&str>,
+    after: Option<&str>,
+    expected: &str,
+) -> Result<DeliveryObservation, AdapterError> {
+    judge_effect(
+        &expected,
+        before.as_ref(),
+        after.as_ref(),
+        |a, b| a == b,
+        write_ignored,
+    )
+}
+
+pub(super) fn after_delete(cause: Option<AdapterError>) -> AdapterError {
     let uncertain = cause
         .as_ref()
         .is_some_and(|error| error.disposition == DeliverySemantics::uncertain());
@@ -110,70 +159,144 @@ fn after_delete(cause: Option<AdapterError>) -> AdapterError {
     }
 }
 
+pub(crate) enum Step {
+    Landed,
+    Stopped(Result<DeliveryOutcome, AdapterError>),
+}
+
+pub(crate) fn delete_step(
+    reply: Result<WriteReply, AdapterError>,
+    text: &str,
+    secure: bool,
+) -> Step {
+    match reply {
+        Ok(WriteReply::Done) => Step::Landed,
+        Ok(WriteReply::Absent) => Step::Stopped(Ok(DeliveryOutcome::NotDelivered)),
+        Err(error) => Step::Stopped(Err(text_error(error, text, secure))),
+    }
+}
+
+pub(crate) fn insert_step(
+    reply: Result<WriteReply, AdapterError>,
+    removed: bool,
+    text: &str,
+    secure: bool,
+) -> Step {
+    match reply {
+        Ok(WriteReply::Done) => Step::Landed,
+        Ok(WriteReply::Absent) if removed => Step::Stopped(Err(after_delete(None))),
+        Ok(WriteReply::Absent) => Step::Stopped(Ok(DeliveryOutcome::NotDelivered)),
+        Err(error) if removed => {
+            Step::Stopped(Err(text_error(after_delete(Some(error)), text, secure)))
+        }
+        Err(error) => Step::Stopped(Err(text_error(error, text, secure))),
+    }
+}
+
+pub(crate) fn set_verdict(
+    reply: Result<WriteReply, AdapterError>,
+    before: Option<&str>,
+    after: Option<&str>,
+    text: &str,
+    secure: bool,
+) -> Result<DeliveryOutcome, AdapterError> {
+    match reply.map_err(|error| text_error(error, text, secure))? {
+        WriteReply::Absent => Ok(DeliveryOutcome::NotDelivered),
+        WriteReply::Done => Ok(DeliveryOutcome::Delivered(observe(before, after, text)?)),
+    }
+}
+
 pub(crate) fn replace_rungs<'a>(
-    port: &'a dyn TextPort,
+    live: &'a LiveText<'a>,
     text: &'a str,
     secure: bool,
-) -> Vec<Rung<'a>> {
+) -> Vec<ChainRung<'a>> {
     let set = move || {
-        let before = guarded_read(port, secure);
-        match port
-            .set_contents(text)
-            .map_err(|error| text_error(error, text, secure))?
-        {
-            WriteReply::Absent => Ok(DeliveryOutcome::NotDelivered),
-            WriteReply::Done => Ok(DeliveryOutcome::Delivered(judge(
-                port,
-                secure,
-                before.as_deref(),
-                text,
-            )?)),
-        }
+        let before = live.read(secure);
+        let reply = live.set_contents(text);
+        let after = matches!(reply, Ok(WriteReply::Done))
+            .then(|| live.read(secure))
+            .flatten();
+        set_verdict(reply, before.as_deref(), after.as_deref(), text, secure)
     };
-    let rewrite = move || rewrite(port, text, secure);
+    let rewrite = move || rewrite(live, text, secure);
     vec![
-        Rung {
+        ChainRung {
             label: REPLACE_LABEL,
+            effects: &[],
+            mechanism: StepMechanism::SemanticApi,
             run: Box::new(set),
         },
-        Rung {
+        ChainRung {
             label: REWRITE_LABEL,
+            effects: &[],
+            mechanism: StepMechanism::SemanticApi,
             run: Box::new(rewrite),
         },
     ]
 }
 
-fn rewrite(port: &dyn TextPort, text: &str, secure: bool) -> Result<DeliveryOutcome, AdapterError> {
-    let Some(old) = guarded_read(port, secure) else {
-        return Ok(DeliveryOutcome::NotDelivered);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RewritePlan {
+    pub(crate) delete: Option<(i32, i32)>,
+    pub(crate) insert: Option<(i32, i32)>,
+}
+
+pub(crate) fn rewrite_plan(
+    old: Option<&str>,
+    text: &str,
+    unit: LengthUnit,
+) -> Result<Option<RewritePlan>, AdapterError> {
+    let Some(old) = old else {
+        return Ok(None);
     };
     let count = old.chars().count();
-    let removed = count > 0;
+    let delete = if count > 0 {
+        Some((0, offset(count)?))
+    } else {
+        None
+    };
+    let insert = if text.is_empty() {
+        None
+    } else {
+        Some((0, insert_length(text, unit).map_err(too_long)?))
+    };
+    Ok(Some(RewritePlan { delete, insert }))
+}
+
+pub(crate) fn emptied_outcome(
+    removed: bool,
+    before: Option<&str>,
+    after: Option<&str>,
+) -> Result<DeliveryOutcome, AdapterError> {
     if removed {
-        match port.delete(0, offset(count)?) {
-            Ok(WriteReply::Done) => {}
-            Ok(WriteReply::Absent) => return Ok(DeliveryOutcome::NotDelivered),
-            Err(error) => return Err(text_error(error, text, secure)),
-        }
+        Ok(DeliveryOutcome::Delivered(observe(before, after, "")?))
+    } else {
+        Ok(DeliveryOutcome::Satisfied)
     }
-    if text.is_empty() {
-        let outcome = if removed {
-            DeliveryOutcome::Delivered(judge(port, secure, None, text)?)
-        } else {
-            DeliveryOutcome::Satisfied
-        };
-        return Ok(outcome);
+}
+
+fn rewrite(live: &LiveText<'_>, text: &str, secure: bool) -> Result<DeliveryOutcome, AdapterError> {
+    let old = live.read(secure);
+    let Some(plan) = rewrite_plan(old.as_deref(), text, live.unit())? else {
+        return Ok(DeliveryOutcome::NotDelivered);
+    };
+    let removed = plan.delete.is_some();
+    if let Some(range) = plan.delete
+        && let Step::Stopped(done) = delete_step(live.delete(range), text, secure)
+    {
+        return done;
     }
-    match port.insert(
-        0,
-        text,
-        insert_length(text, port.length_unit()).map_err(too_long)?,
-    ) {
-        Ok(WriteReply::Done) => Ok(DeliveryOutcome::Delivered(judge(port, secure, None, text)?)),
-        Ok(WriteReply::Absent) if removed => Err(after_delete(None)),
-        Ok(WriteReply::Absent) => Ok(DeliveryOutcome::NotDelivered),
-        Err(error) if removed => Err(text_error(after_delete(Some(error)), text, secure)),
-        Err(error) => Err(text_error(error, text, secure)),
+    let Some(at) = plan.insert else {
+        return emptied_outcome(removed, old.as_deref(), live.read(secure).as_deref());
+    };
+    match insert_step(live.insert(at, text), removed, text, secure) {
+        Step::Stopped(done) => done,
+        Step::Landed => Ok(DeliveryOutcome::Delivered(observe(
+            None,
+            live.read(secure).as_deref(),
+            text,
+        )?)),
     }
 }
 
@@ -188,7 +311,7 @@ pub(crate) fn expected_after(before: &str, replaced: Range<usize>, text: &str) -
     Some(spliced)
 }
 
-fn unreadable_caret() -> AdapterError {
+pub(super) fn unreadable_caret() -> AdapterError {
     AdapterError::new(
         ErrorCode::ActionFailed,
         "The caret position could not be read, so the text was not inserted",
@@ -197,63 +320,77 @@ fn unreadable_caret() -> AdapterError {
     .with_disposition(DeliverySemantics::not_delivered())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InsertPlan {
+    pub(crate) delete: Option<(i32, i32)>,
+    pub(crate) at: (i32, i32),
+    pub(crate) expected: Option<String>,
+}
+
+pub(crate) fn insert_plan(
+    caret: Option<CaretAndSelection>,
+    before: Option<&str>,
+    text: &str,
+    unit: LengthUnit,
+) -> Result<InsertPlan, AdapterError> {
+    let Some((caret, selections)) = caret else {
+        return Err(unreadable_caret());
+    };
+    let selected = selections.into_iter().find(|range| range.start < range.end);
+    let replaced = selected.clone().unwrap_or(caret..caret);
+    let delete = match &selected {
+        Some(range) => Some((offset(range.start)?, offset(range.end)?)),
+        None => None,
+    };
+    Ok(InsertPlan {
+        delete,
+        at: (
+            offset(replaced.start)?,
+            insert_length(text, unit).map_err(too_long)?,
+        ),
+        expected: before.and_then(|old| expected_after(old, replaced, text)),
+    })
+}
+
 pub(crate) fn insert_rungs<'a>(
-    port: &'a dyn TextPort,
+    live: &'a LiveText<'a>,
     text: &'a str,
     secure: bool,
-) -> Vec<Rung<'a>> {
-    vec![Rung {
+) -> Vec<ChainRung<'a>> {
+    vec![ChainRung {
         label: INSERT_LABEL,
-        run: Box::new(move || insert_at_caret(port, text, secure)),
+        effects: &[],
+        mechanism: StepMechanism::SemanticApi,
+        run: Box::new(move || insert_at_caret(live, text, secure)),
     }]
 }
 
 fn insert_at_caret(
-    port: &dyn TextPort,
+    live: &LiveText<'_>,
     text: &str,
     secure: bool,
 ) -> Result<DeliveryOutcome, AdapterError> {
     if text.is_empty() {
         return Ok(DeliveryOutcome::Satisfied);
     }
-    let Some((caret, selections)) = port.caret().map_err(|e| text_error(e, text, secure))? else {
-        return Err(unreadable_caret());
-    };
-    let selected = selections.into_iter().find(|range| range.start < range.end);
-    let before = guarded_read(port, secure);
-    let replaced = selected.clone().unwrap_or(caret..caret);
-    let removed = selected.is_some();
-    if removed {
-        match port.delete(offset(replaced.start)?, offset(replaced.end)?) {
-            Ok(WriteReply::Done) => {}
-            Ok(WriteReply::Absent) => return Ok(DeliveryOutcome::NotDelivered),
-            Err(error) => return Err(text_error(error, text, secure)),
-        }
+    let caret = live.caret().map_err(|e| text_error(e, text, secure))?;
+    let before = live.read(secure);
+    let plan = insert_plan(caret, before.as_deref(), text, live.unit())?;
+    let removed = plan.delete.is_some();
+    if let Some(range) = plan.delete
+        && let Step::Stopped(done) = delete_step(live.delete(range), text, secure)
+    {
+        return done;
     }
-    let sent = port.insert(
-        offset(replaced.start)?,
-        text,
-        insert_length(text, port.length_unit()).map_err(too_long)?,
-    );
-    let expected = before
-        .as_deref()
-        .and_then(|old| expected_after(old, replaced, text));
-    match sent {
-        Ok(WriteReply::Done) => Ok(DeliveryOutcome::Delivered(match expected {
-            Some(expected) => judge(port, secure, before.as_deref(), &expected)?,
-            None => Observed::Unread,
+    match insert_step(live.insert(plan.at, text), removed, text, secure) {
+        Step::Stopped(done) => done,
+        Step::Landed => Ok(DeliveryOutcome::Delivered(match &plan.expected {
+            Some(expected) => observe(before.as_deref(), live.read(secure).as_deref(), expected)?,
+            None => DeliveryObservation::Unread,
         })),
-        Ok(WriteReply::Absent) if removed => Err(after_delete(None)),
-        Ok(WriteReply::Absent) => Ok(DeliveryOutcome::NotDelivered),
-        Err(error) if removed => Err(text_error(after_delete(Some(error)), text, secure)),
-        Err(error) => Err(text_error(error, text, secure)),
     }
 }
 
 #[cfg(test)]
-#[path = "text_write_fakes.rs"]
-pub(crate) mod fakes;
-
-#[cfg(test)]
 #[path = "text_write_tests.rs"]
-mod tests;
+mod text_write_tests;

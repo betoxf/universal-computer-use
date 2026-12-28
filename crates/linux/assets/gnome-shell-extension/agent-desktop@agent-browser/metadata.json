@@ -1,0 +1,13 @@
+{
+  "uuid": "agent-desktop@agent-browser",
+  "name": "agent-desktop",
+  "description": "Lets the agent-desktop CLI find out that it runs inside a GNOME Wayland session.",
+  "shell-version": [
+    "46",
+    "47",
+    "48",
+    "49",
+    "50"
+  ],
+  "url": "https://github.com/vercel-labs/agent-desktop"
+}

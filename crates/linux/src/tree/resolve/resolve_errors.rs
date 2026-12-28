@@ -7,20 +7,24 @@ use crate::system::{
 };
 use crate::tree::AtspiElement;
 
-fn settled(message: &str, kind: &str) -> AdapterError {
+fn stale(message: &str, kind: &str, retryable: bool) -> AdapterError {
     AdapterError::stale_ref_because(message).with_details(json!({
         "kind": kind,
         "complete": true,
-        "retryable": false,
+        "retryable": retryable,
     }))
 }
 
+fn settled(message: &str, kind: &str) -> AdapterError {
+    stale(message, kind, false)
+}
+
 fn unsettled(message: &str, kind: &str) -> AdapterError {
-    AdapterError::stale_ref_because(message).with_details(json!({
-        "kind": kind,
-        "complete": true,
-        "retryable": true,
-    }))
+    stale(message, kind, true)
+}
+
+pub(crate) fn unanswered() -> AdapterError {
+    AdapterError::timeout("The accessible object did not answer in time")
 }
 
 /// The search read the whole tree and no node answers to the stored evidence.
@@ -112,19 +116,20 @@ pub(crate) fn window_replaced() -> AdapterError {
     )
 }
 
+/// The boot id is unreadable, so a process with the stored pid and start time
+/// cannot be told from the one the ref was taken from.
+pub(crate) fn process_identity_unproven() -> AdapterError {
+    settled(
+        "The target's process identity cannot be proven on this host because the boot id is unreadable",
+        "process_identity_unproven",
+    )
+}
+
 /// The ref carries no process-instance token to verify its window with.
 pub(crate) fn window_unverifiable() -> AdapterError {
     settled(
         "Stored ref has no process-instance token to verify its window with",
         "resolve_window_unverifiable",
-    )
-}
-
-/// The ref carries nothing any live element could be checked against.
-pub(crate) fn unverifiable_entry() -> AdapterError {
-    settled(
-        "Stored ref carries no identifier, no stable text and no usable bounds to match a live element with",
-        "resolve_unverifiable_entry",
     )
 }
 
@@ -170,6 +175,14 @@ pub(crate) fn is_incomplete(error: &AdapterError) -> bool {
 /// scoped listings give for the same state. An incomplete identity on an
 /// answering process is a retryable stale ref, never proof of an unresponsive
 /// application. Every other error passes through.
+pub(crate) fn stopped_aware_timeout(error: AdapterError, pid: u32) -> AdapterError {
+    if error.code == ErrorCode::Timeout {
+        stopped_aware(error, stopped_app(pid).as_deref())
+    } else {
+        error
+    }
+}
+
 pub(crate) fn stopped_aware(mut error: AdapterError, stopped_app: Option<&str>) -> AdapterError {
     match stopped_app {
         Some(name) if error.code == ErrorCode::Timeout || is_incomplete(&error) => {

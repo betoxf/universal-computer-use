@@ -1,10 +1,8 @@
+use super::item::ItemEvidence;
+use super::menu_layout::Layout;
+use super::node_evidence::{ITEM_ROLE, fresh, item_states, name_field};
+use super::{TrayTarget, call, item, menu_layout, node_evidence, watcher};
 use agent_desktop_core::{AdapterError, Deadline, ErrorCode, ObservedSubtree};
-
-use super::item;
-use super::menu_layout;
-use super::node_evidence::{ITEM_ROLE, fresh, item_states};
-use super::tray_item::TrayItem;
-use super::{TrayTarget, call, capability, menu_nodes, registration, watcher};
 
 /// One read of every item the watcher lists, with identity, capabilities and
 /// menu, without inferring a native widget from its title.
@@ -44,7 +42,7 @@ pub(crate) fn read(deadline: Deadline) -> Result<TrayView, AdapterError> {
     let listed = watcher::registered_items(deadline)?;
     let connection = call::session(deadline)?;
     let mut items: Vec<TrayItem> = Vec::new();
-    for registered in registration::parse_all(&listed) {
+    for registered in watcher::parse_all(&listed) {
         let Some(owner) = call::unique_owner(&connection, &registered.bus_name, deadline)? else {
             continue;
         };
@@ -71,7 +69,7 @@ fn menu_children(item: &TrayItem, first_index: usize) -> Vec<ObservedSubtree> {
     let (Some(layout), Some(menu)) = (&item.layout, &item.evidence.menu) else {
         return Vec::new();
     };
-    menu_nodes::subtrees(&item.target, menu, layout)
+    node_evidence::subtrees(&item.target, menu, layout)
         .into_iter()
         .enumerate()
         .map(|(offset, node)| node.with_source_child_index(first_index + offset))
@@ -86,10 +84,10 @@ impl TrayView {
             .map(|item| {
                 let evidence = fresh(
                     ITEM_ROLE,
-                    &item.evidence.title,
+                    name_field(&item.evidence.title),
                     &item.target,
                     item_states(item.evidence.passive, Vec::new()),
-                    capability::actions(&item.evidence.methods),
+                    node_evidence::actions(&item.evidence.methods),
                 );
                 ObservedSubtree::new(evidence, menu_children(item, 0), true, None)
             })
@@ -97,10 +95,15 @@ impl TrayView {
     }
 }
 
-#[cfg(test)]
-#[path = "view_tests.rs"]
-mod tests;
+pub(crate) struct TrayItem {
+    pub(crate) target: TrayTarget,
+    pub(super) evidence: ItemEvidence,
+    pub(crate) layout: Option<Layout>,
+}
 
 #[cfg(test)]
 #[path = "read_tests.rs"]
 mod read_tests;
+#[cfg(test)]
+#[path = "view_tests.rs"]
+mod tests;

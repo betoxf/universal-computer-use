@@ -1,12 +1,12 @@
 use super::*;
 use crate::system::launch::choose_window;
 use crate::system::process::process_facts::ProcessFacts;
-use crate::system::process::toolkit_id::ToolkitId;
-use crate::system::registry::app_outcome::AppOutcome;
 use crate::system::registry::registry_app::assemble;
+use crate::system::registry::registry_frames::AppOutcome;
 use crate::system::signal::signal_inventory::pass_over;
-use crate::system::x11::X11State;
+use crate::system::x11::X11Read;
 use crate::tree::AtspiElement;
+use crate::tree::properties::toolkit_id::ToolkitId;
 
 #[test]
 fn residents_require_the_same_canonical_executable_but_not_the_same_arguments() {
@@ -21,11 +21,11 @@ fn residents_require_the_same_canonical_executable_but_not_the_same_arguments() 
             ..requested.clone()
         }),
         pid: 7,
-        instance: "boot:7".to_owned(),
+        instance: "0123456789abcdef0123456789abcdef:7".to_owned(),
         name: "tool".to_owned(),
     };
     assert!(same_executable(Some(&requested), &owner));
-    assert!(!requested.matches(owner.executable.as_ref().unwrap()));
+    assert!(requested.is_running_as(owner.executable.as_ref().unwrap()));
     owner.executable.as_mut().unwrap().argv = None;
     assert!(same_executable(Some(&requested), &owner));
     owner.executable.as_mut().unwrap().executable = "/other/tool".into();
@@ -37,11 +37,26 @@ fn residents_require_the_same_canonical_executable_but_not_the_same_arguments() 
 }
 
 #[test]
+fn a_launch_that_asks_for_a_mode_is_the_process_running_in_that_mode() {
+    use crate::system::process::executable_identity::ExecutableIdentity;
+    let identity = |argv: &[&str]| ExecutableIdentity {
+        executable: "/usr/bin/tool".into(),
+        argv: Some(argv.iter().map(|word| (*word).into()).collect()),
+    };
+    let gui = identity(&["tool", "--gui"]);
+
+    assert!(gui.is_running_as(&identity(&["tool", "--gui"])));
+    assert!(gui.is_running_as(&identity(&["tool", "--gui", "--daemon"])));
+    assert!(!gui.is_running_as(&identity(&["tool", "--cli"])));
+    assert!(!gui.is_running_as(&identity(&["tool"])));
+}
+
+#[test]
 fn an_old_frame_omitted_by_an_incomplete_baseline_cannot_be_a_launch_window() {
     let owner = Running {
         executable: None,
         pid: 5,
-        instance: "boot:9".to_owned(),
+        instance: "0123456789abcdef0123456789abcdef:9".to_owned(),
         name: "tool".to_owned(),
     };
     let registry = Registry {
@@ -65,7 +80,7 @@ fn an_old_frame_omitted_by_an_incomplete_baseline_cannot_be_a_launch_window() {
             read: RootRead::TimedOut,
         }],
         Vec::new(),
-        &X11State::Unavailable,
+        &X11Read::Unavailable,
     );
     let old = agent_desktop_core::WindowInfo {
         id: "w-old".to_owned(),
@@ -99,6 +114,7 @@ fn an_old_frame_omitted_by_an_incomplete_baseline_cannot_be_a_launch_window() {
     pass.recovered.push(0);
     pass.windows
         .push(crate::system::registry::listed_window::ListedWindow {
+            alert: false,
             app: 0,
             info: agent_desktop_core::WindowInfo {
                 id: "w-1.5-stopped-x42".to_owned(),

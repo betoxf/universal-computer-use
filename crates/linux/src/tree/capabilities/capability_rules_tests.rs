@@ -1,17 +1,17 @@
 use agent_desktop_core::LocatorField;
 
-use super::{Facts, rule_tokens, scroll_tokens, scroll_tokens_with};
-use crate::system::display::display_cause::Cause;
-use crate::system::display::display_server::DisplayServer;
-use crate::system::display::display_unavailable::Unavailable;
-use crate::tree::capabilities::action_names::capabilities;
-use crate::tree::live::test_support::{read_of, words};
-use crate::tree::vocabulary::role_numbers::{
-    CHECK_BOX, CHECK_MENU_ITEM, COMBO_BOX, DIAL, ENTRY, LEVEL_BAR, LIST, MENU_ITEM, PANEL,
-    PASSWORD_TEXT, PROGRESS_BAR, PUSH_BUTTON, RADIO_MENU_ITEM, SCROLL_BAR, SCROLL_PANE, SLIDER,
-    SPIN_BUTTON, TEXT, TOGGLE_BUTTON,
+use super::{Facts, rule_tokens, scroll_tokens_with};
+use crate::system::display::session_capabilities::{
+    DesktopTransport, DisplayCause, SessionCapabilities,
 };
-use crate::tree::vocabulary::state_bits::{
+use crate::tree::capabilities::action_names::capabilities;
+use crate::tree::test_support::helpers::{read_of, words};
+use crate::tree::vocabulary::role_numbers::{
+    CHECK_BOX, CHECK_MENU_ITEM, COMBO_BOX, DIAL, DOCUMENT_FRAME, DOCUMENT_WEB, ENTRY, LEVEL_BAR,
+    LIST, MENU_ITEM, PANEL, PASSWORD_TEXT, PROGRESS_BAR, PUSH_BUTTON, RADIO_MENU_ITEM, SCROLL_BAR,
+    SCROLL_PANE, SLIDER, SPIN_BUTTON, SWITCH, TEXT, TOGGLE_BUTTON, VIEWPORT,
+};
+use crate::tree::vocabulary::states::{
     EDITABLE, EXPANDABLE, EXPANDED, FOCUSABLE, HAS_POPUP, READ_ONLY, SENSITIVE,
 };
 use crate::tree::{Field, RawNode};
@@ -187,6 +187,7 @@ fn policy_rows_preserve_rule_tokens() {
         (TOGGLE_BUTTON, &enabled, &[], &["toggle"], 0, &["Click"]),
         (TOGGLE_BUTTON, &enabled, &[], &["switch"], 0, &["Click"]),
         (TOGGLE_BUTTON, &enabled, &[], &["uncheck"], 0, &["Click"]),
+        (SWITCH, &enabled, &[], &["Toggle"], 0, &["Click"]),
     ];
     for &(role, states, interfaces, names, children, expected) in cases {
         assert_eq!(
@@ -290,31 +291,98 @@ fn failed_decision_reads_are_unknown_but_layout_interfaces_are_not() {
 #[test]
 fn scroll_policy_keeps_x11_wayland_and_bounds_gates() {
     let pane = node(SCROLL_PANE, &[SENSITIVE], &[COMPONENT], &[], 0);
-    let x11 = DisplayServer::X11(":9".to_owned());
+    let x11 = SessionCapabilities::for_test(DesktopTransport::X11Native(":9".to_owned()), None);
+    let wayland = SessionCapabilities::for_test(DesktopTransport::Wayland("/run/w".into()), None);
+    let bus_only =
+        SessionCapabilities::for_test(DesktopTransport::BusOnly(DisplayCause::NotConfigured), None);
     assert_eq!(scroll_tokens_with(&pane, &x11), ["Scroll"]);
-    assert!(scroll_tokens_with(&pane, &DisplayServer::Wayland).is_empty());
-    assert!(
-        scroll_tokens_with(
-            &pane,
-            &DisplayServer::Unavailable(Unavailable {
-                cause: Cause::NotConfigured,
-                detail: String::new(),
-            })
-        )
-        .is_empty()
+    assert!(scroll_tokens_with(&pane, &wayland).is_empty());
+    assert!(scroll_tokens_with(&pane, &bus_only).is_empty());
+    for role in [VIEWPORT, LIST, DOCUMENT_FRAME, DOCUMENT_WEB] {
+        let target = node(role, &[SENSITIVE], &[COMPONENT], &[], 0);
+        assert_eq!(scroll_tokens_with(&target, &x11), ["Scroll"], "role {role}");
+    }
+    for role in [PUSH_BUTTON, PANEL] {
+        let target = node(role, &[SENSITIVE], &[COMPONENT], &[], 0);
+        assert!(scroll_tokens_with(&target, &x11).is_empty(), "role {role}");
+    }
+    assert!(scroll_tokens_with(&node(SCROLL_PANE, &[SENSITIVE], &[], &[], 0), &x11).is_empty());
+    let action_only = node(
+        SCROLL_PANE,
+        &[SENSITIVE],
+        &["org.a11y.atspi.Action"],
+        &[],
+        0,
     );
-    assert!(
-        scroll_tokens_with(&node(PUSH_BUTTON, &[SENSITIVE], &[COMPONENT], &[], 0), &x11).is_empty()
-    );
-    assert!(scroll_tokens(&node(SCROLL_PANE, &[SENSITIVE], &[], &[], 0)).is_empty());
+    assert!(scroll_tokens_with(&action_only, &x11).is_empty());
     for raw in [
         node(SCROLL_BAR, &[SENSITIVE], &[VALUE], &[], 0),
         node(SCROLL_PANE, &[SENSITIVE], &[SELECTION], &["click"], 5),
     ] {
-        assert!(scroll_tokens(&raw).is_empty());
+        assert!(scroll_tokens_with(&raw, &x11).is_empty());
         let LocatorField::Known(tokens) = capabilities(&raw) else {
             panic!("expected known capabilities");
         };
         assert!(!tokens.iter().any(|token| token == "Scroll"));
     }
+}
+
+#[test]
+fn an_editable_table_cell_with_the_value_interface_takes_set_value() {
+    use crate::tree::vocabulary::role_numbers::TABLE_CELL;
+    let editable = [SENSITIVE, EDITABLE];
+    let value = "org.a11y.atspi.Value";
+    let with = rule_tokens_for(TABLE_CELL, &editable, &[value], &[], 0);
+    assert!(with.contains(&"SetValue"), "{with:?}");
+    let read_only = rule_tokens_for(
+        TABLE_CELL,
+        &[SENSITIVE, EDITABLE, READ_ONLY],
+        &[value],
+        &[],
+        0,
+    );
+    assert!(!read_only.contains(&"SetValue"));
+    let not_editable = rule_tokens_for(TABLE_CELL, &[SENSITIVE], &[value], &[], 0);
+    assert!(!not_editable.contains(&"SetValue"));
+    let no_value = rule_tokens_for(TABLE_CELL, &editable, &[], &[], 0);
+    assert!(!no_value.contains(&"SetValue"));
+}
+
+#[test]
+fn a_selectable_table_cell_of_a_selection_parent_takes_select_and_click_and_no_other_role_does() {
+    use crate::tree::vocabulary::role_numbers::TABLE_CELL;
+    use crate::tree::vocabulary::states::SELECTABLE;
+    let states = [SENSITIVE, SELECTABLE];
+    let mut raw = node(TABLE_CELL, &states, &[], &[], 0);
+    let without = rule_tokens(&Facts::of(&raw).expect("every read present"));
+    assert!(!without.contains(&"Select") && !without.contains(&"Click"));
+    let ancestry =
+        crate::tree::element::ancestry::of_root(&raw.element).with_selecting_parent(true);
+    raw.element.set_ancestry(ancestry);
+    let with = rule_tokens(&Facts::of(&raw).expect("every read present"));
+    assert!(
+        with.contains(&"Select") && with.contains(&"Click"),
+        "{with:?}"
+    );
+    raw.traits.states = Field::Present(words(&[SENSITIVE]));
+    let unselectable = rule_tokens(&Facts::of(&raw).expect("every read present"));
+    assert!(!unselectable.contains(&"Select"));
+    use crate::tree::vocabulary::role_numbers::{LIST_ITEM, PUSH_BUTTON};
+    for role in [PUSH_BUTTON, 99] {
+        let mut other = node(role, &states, &[], &[], 0);
+        let ancestry =
+            crate::tree::element::ancestry::of_root(&other.element).with_selecting_parent(true);
+        other.element.set_ancestry(ancestry);
+        let tokens = rule_tokens(&Facts::of(&other).expect("every read present"));
+        assert!(
+            !tokens.contains(&"Select") && !tokens.contains(&"Click"),
+            "role {role}: {tokens:?}"
+        );
+    }
+    let mut item = node(LIST_ITEM, &states, &[], &[], 0);
+    let ancestry =
+        crate::tree::element::ancestry::of_root(&item.element).with_selecting_parent(true);
+    item.element.set_ancestry(ancestry);
+    let tokens = rule_tokens(&Facts::of(&item).expect("every read present"));
+    assert!(!tokens.contains(&"Click"), "{tokens:?}");
 }

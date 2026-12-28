@@ -1,9 +1,8 @@
 use super::*;
-use agent_desktop_core::InputOps;
 
 #[test]
 fn targeted_press_uses_the_session_keyboard() {
-    use agent_desktop_core::SystemOps;
+    use agent_desktop_core::InputOps;
 
     assert!(WindowsAdapter::new().targeted_press_shares_session_keyboard());
 }
@@ -21,19 +20,6 @@ fn unknown_accessibility_is_unsupported_so_cli_and_ffi_agree() {
         crate::system::permissions::map_uia_access(UNRECOGNIZED_UIA_HRESULT),
         PermissionState::Unknown
     );
-}
-
-#[test]
-fn open_session_returns_a_live_session_instead_of_not_supported() {
-    let affinity = SessionAffinity {
-        session_id: Some("windows-com-session".into()),
-    };
-
-    let session = WindowsAdapter::new()
-        .open_session(&affinity, Deadline::after(5_000).unwrap())
-        .expect("windows must open an adapter session instead of failing closed");
-
-    session.close().expect("a fresh session must close cleanly");
 }
 
 #[cfg(target_os = "windows")]
@@ -55,7 +41,7 @@ fn permission_report_through_the_trait_probes_instead_of_defaulting() {
 #[cfg(target_os = "windows")]
 #[test]
 fn the_activation_path_acquires_a_windows_lease_and_settles() {
-    crate::system::fixture::test_support::with_interaction_lease_test_lock(|| {
+    crate::system::test_support::helpers::with_interaction_lease_test_lock(|| {
         let adapter = WindowsAdapter::new();
         let lease = SystemOps::acquire_interaction_lease(&adapter, Deadline::after(5_000).unwrap())
             .expect("the Windows lease override must not show up as not_supported");
@@ -156,7 +142,7 @@ fn screenshot_window_frame_is_wired_through_system_ops_to_the_exact_window_captu
 /// the "advertised" side of the advertise/resolve/emit equality the live
 /// tests pin.
 #[test]
-fn supported_surfaces_advertises_window_focused_sheet_menu_and_shell_kinds() {
+fn supported_surfaces_advertises_window_focused_sheet_menu_popover_and_shell_kinds() {
     let adapter = WindowsAdapter::new();
     assert_eq!(
         adapter.supported_surfaces(),
@@ -165,6 +151,7 @@ fn supported_surfaces_advertises_window_focused_sheet_menu_and_shell_kinds() {
             SnapshotSurface::Focused,
             SnapshotSurface::Sheet,
             SnapshotSurface::Menu,
+            SnapshotSurface::Popover,
             SnapshotSurface::StartMenu,
             SnapshotSurface::Taskbar,
             SnapshotSurface::SystemTray,
@@ -198,29 +185,4 @@ fn renderer_activation_state_is_scoped_per_process_not_global() {
 
     assert!(adapter.renderer_activation_attempted(&first));
     assert!(!adapter.renderer_activation_attempted(&second));
-}
-
-/// `key_event` through the trait, exactly as FFI reaches it: a standalone
-/// edge has no daemon to own the hold, so it must reject with zero
-/// synthesis regardless of `down`'s value.
-#[test]
-fn key_event_rejects_a_standalone_edge_through_the_trait() {
-    let adapter = WindowsAdapter::new();
-    let deadline = Deadline::after(5_000).expect("bounded deadline");
-    let lease = InteractionLease::guarded(deadline, ()).expect("lease");
-    let combo = KeyCombo {
-        key: "a".into(),
-        modifiers: Vec::new(),
-    };
-
-    let error = InputOps::key_event(&adapter, &combo, true, &lease)
-        .expect_err("a standalone key edge must reject");
-
-    assert_eq!(
-        error.code,
-        agent_desktop_core::ErrorCode::ActionNotSupported
-    );
-    let details = error.details.expect("standalone error carries details");
-    assert_eq!(details["raw_input_emitted"], false);
-    assert_eq!(details["requires_daemon_owned_transaction"], true);
 }

@@ -23,6 +23,47 @@ fn the_installed_binary_is_recognised_with_and_without_its_extension() {
     assert!(is_agent_desktop_image(Path::new("agent-desktop.exe")));
 }
 
+#[test]
+fn the_npm_package_binaries_are_recognised_in_any_case() {
+    for file in [
+        "agent-desktop-win32-x64.exe",
+        "agent-desktop-win32-arm64.exe",
+        "agent-desktop-win32-x64",
+        "AGENT-DESKTOP-WIN32-X64.EXE",
+        "Agent-Desktop-Win32-Arm64.Exe",
+    ] {
+        assert!(is_agent_desktop_image(&under_build_tree(file)), "{file}");
+    }
+}
+
+/// Every name here is one edit away from a name that passes. Spawn and the
+/// pipe-peer check read the same predicate, so refusing them here refuses
+/// them in both.
+#[test]
+fn names_near_the_shipped_ones_are_rejected() {
+    for file in [
+        "agent-desktop-win32-x64.exe.sha256",
+        "agent-desktop-win32-x64.sha256",
+        "agent-desktop-win32-x64.txt",
+        "agent-desktop.txt",
+        "agent-desktop-win32-x86.exe",
+        "agent-desktop-win32-ia32.exe",
+        "agent-desktop-win32-x64-helper.exe",
+        "agent-desktop-win32-.exe",
+        "agent-desktop-win32.exe",
+        "agent-desktop-linux-x64",
+        "agent-desktop-darwin-arm64",
+        "agent-desktop-darwin-x64.exe",
+        "agent-desktop-macos-helper.exe",
+        "agent-desktop-.exe",
+        "agent-desktop-x64.exe",
+        "xagent-desktop-win32-x64.exe",
+        "agent-desktop-win32-x64.exe.exe",
+    ] {
+        assert!(!is_agent_desktop_image(&under_build_tree(file)), "{file}");
+    }
+}
+
 /// `QueryFullProcessImageNameW` reports whatever case the file system holds,
 /// which on a case-insensitive volume is not necessarily the case the build
 /// produced.

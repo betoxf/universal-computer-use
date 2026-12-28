@@ -1,27 +1,19 @@
 use super::*;
-use crate::system::x11::stacking::stacked_window::StackedWindow;
-use crate::system::x11::window::desktop_placement::DesktopPlacement;
-use crate::system::x11::window::window_flags::WindowFlags;
-use crate::system::x11::window::window_kind::WindowKind;
+use crate::system::x11::protocol::{DesktopPlacement, WindowFlags, WindowKind};
+use crate::system::x11::stacking::types::StackedWindow;
 use crate::system::x11::{FrameExtents, X11Client};
 use crate::tree::hit_test::hit_descent::Described;
 use crate::tree::hit_test::hit_descent::tests::{FakeNodes, el};
+use crate::tree::placement::transform::Quarter;
+use crate::tree::test_support::helpers::{rect, x11_client};
 
 const CLIENT: u32 = 10;
-
-pub(crate) fn rect(x: i32, y: i32, width: i32, height: i32) -> Extents {
-    Extents {
-        x,
-        y,
-        width,
-        height,
-    }
-}
 
 fn toolkit(name: &str, version: &str) -> ToolkitId {
     ToolkitId {
         name: Some(name.to_owned()),
         version: Some(version.to_owned()),
+        ..Default::default()
     }
 }
 
@@ -89,20 +81,19 @@ pub(crate) fn windowing(origin: (i32, i32), above: Vec<StackedWindow>) -> Window
             override_redirect_above: Vec::new(),
             override_redirect_receiving: Vec::new(),
             override_redirect_names: Vec::new(),
+            layers: Vec::new(),
         },
         clients: Vec::new(),
+        scale: Some(Quarter::UNIT),
+        xwayland: false,
     }
 }
 
 fn client(id: u32, pid: u32, title: &str) -> X11Client {
     X11Client {
-        shadow: (0, 0, 0, 0),
-        id,
-        hidden: false,
         pid: Some(pid),
-        title: title.to_owned(),
-        extents: None,
-        bounds: None,
+        title: title.into(),
+        ..x11_client(id)
     }
 }
 
@@ -366,6 +357,9 @@ mod shadow;
 
 #[path = "hit_test_popup_tests.rs"]
 mod popup;
+
+#[path = "hit_test_scale_tests.rs"]
+mod scale;
 
 #[path = "hit_test_overlap_tests.rs"]
 mod overlap;

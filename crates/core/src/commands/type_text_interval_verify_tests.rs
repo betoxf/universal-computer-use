@@ -123,3 +123,18 @@ fn text_typed_part_way_through_the_field_cannot_be_verified() {
         "insufficient_evidence"
     );
 }
+
+#[test]
+fn a_burst_whose_line_breaks_the_field_stored_as_crlf_stays_verified() {
+    let result = verified(
+        &FieldAdapter {
+            value: Some("a\r\nb"),
+        },
+        Some("a\nb"),
+    );
+
+    assert_eq!(
+        result["disposition"],
+        json!(DeliverySemantics::delivered_verified())
+    );
+}

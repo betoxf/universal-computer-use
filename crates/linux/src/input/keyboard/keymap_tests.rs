@@ -48,6 +48,20 @@ fn lookup_layout_boundaries() {
 }
 
 #[test]
+fn side_specific_modifiers_take_their_own_keycode_from_a_shared_row() {
+    let keysyms = vec![0x61, 0xffe3, 0, 0, 0, 0xffe4];
+    let mut modifier_codes = vec![0u8; 16];
+    modifier_codes[4] = 9;
+    modifier_codes[5] = 13;
+    let map = Keymap::new(8, 1, keysyms, 2, modifier_codes);
+
+    assert_eq!(map.modifier_code(&Modifier::Ctrl), Some(9));
+    assert_eq!(map.modifier_code(&Modifier::LeftCtrl), Some(9));
+    assert_eq!(map.modifier_code(&Modifier::RightCtrl), Some(13));
+    assert_eq!(map.modifier_code(&Modifier::RightAlt), None);
+}
+
+#[test]
 fn spare_rows_are_bounded() {
     let map = Keymap::sample();
     assert_eq!(map.spare_keycodes(1), [14]);

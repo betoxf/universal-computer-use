@@ -1,18 +1,11 @@
 use super::*;
 use crate::system::x11::FrameExtents;
-use crate::system::x11::window::window_flags::WindowFlags;
-use crate::system::x11::window::window_kind::WindowKind;
+use crate::system::x11::protocol::WindowFlags;
+use crate::system::x11::protocol::WindowKind;
+use crate::system::x11::stacking::types::StackingSnapshot;
+use crate::tree::test_support::helpers::rect;
 
 const TARGET: u32 = 10;
-
-fn rect(x: i32, y: i32, width: i32, height: i32) -> Extents {
-    Extents {
-        x,
-        y,
-        width,
-        height,
-    }
-}
 
 fn stacked(id: u32, client: Extents) -> StackedWindow {
     StackedWindow {
@@ -35,13 +28,17 @@ fn stacked(id: u32, client: Extents) -> StackedWindow {
     }
 }
 
-fn read_of(stack: Vec<StackedWindow>, override_redirect: Vec<Extents>) -> StackingRead {
-    StackingRead::Ready(StackingSnapshot {
+fn read_of(
+    stack: Vec<StackedWindow>,
+    override_redirect: Vec<Extents>,
+) -> X11Read<StackingSnapshot> {
+    X11Read::Ready(StackingSnapshot {
         current_desktop: Some(0),
         stack,
         override_redirect_above: override_redirect,
         override_redirect_receiving: Vec::new(),
         override_redirect_names: Vec::new(),
+        layers: Vec::new(),
     })
 }
 
@@ -139,11 +136,7 @@ fn a_definite_cover_wins_over_an_unknown_one() {
 
 #[test]
 fn a_read_without_a_snapshot_or_without_the_target_is_unknown() {
-    for read in [
-        StackingRead::NotX11,
-        StackingRead::NoManager,
-        StackingRead::Unavailable,
-    ] {
+    for read in [X11Read::NotX11, X11Read::NoManager, X11Read::Unavailable] {
         assert_eq!(cover(&read, TARGET, target_rect()), Cover::Unknown);
     }
     let missing = read_of(vec![stacked(99, target_rect())], Vec::new());

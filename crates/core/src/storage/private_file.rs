@@ -1,7 +1,46 @@
+#[cfg(test)]
+use std::cell::Cell;
 use std::fs::File;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+
+#[cfg(test)]
+thread_local! {
+    static SKIP_FSYNC_FOR_TEST: Cell<bool> = const { Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) struct SkipFsyncGuard {
+    previous: bool,
+    _not_send: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+#[cfg(test)]
+impl Drop for SkipFsyncGuard {
+    fn drop(&mut self) {
+        SKIP_FSYNC_FOR_TEST.set(self.previous);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn without_fsync_for_test() -> SkipFsyncGuard {
+    SkipFsyncGuard {
+        previous: SKIP_FSYNC_FOR_TEST.replace(true),
+        _not_send: std::marker::PhantomData,
+    }
+}
+
+#[cfg(test)]
+fn should_skip_fsync() -> bool {
+    SKIP_FSYNC_FOR_TEST.get()
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+fn should_skip_fsync() -> bool {
+    false
+}
 
 pub(crate) fn open_private_lock(path: &Path, create: bool) -> std::io::Result<File> {
     crate::storage::private_file_ops::with_active_ops(|ops| ops.open_private_lock(path, create))
@@ -16,7 +55,7 @@ pub(crate) fn open_private_lock_portable(path: &Path, create: bool) -> std::io::
     options.read(true).write(true).create(create);
     configure_unix(&mut options, 0o600);
     let file = options.open(path)?;
-    validate_private_regular(&file)?;
+    validate_private_regular(&file, path)?;
     Ok(file)
 }
 
@@ -32,7 +71,7 @@ pub(crate) fn open_private_append_portable(path: &Path) -> std::io::Result<File>
     options.read(true).create(true).append(true);
     configure_unix(&mut options, 0o600);
     let file = options.open(path)?;
-    validate_private_regular(&file)?;
+    validate_private_regular(&file, path)?;
     Ok(file)
 }
 
@@ -67,13 +106,21 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 pub(crate) fn write_atomic_portable(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    write_atomic_with(
-        path,
-        bytes,
-        crate::storage::private_file_parent::ensure_private_portable,
-        sync_directory,
-        validate_private_destination,
-    )
+    write_atomic_with(path, bytes, &super::atomic_write::PRIVATE_WRITE)
+}
+
+/// Like `write_atomic`, for a file that is only a cache: the replace stays
+/// atomic and private but nothing is flushed to disk.
+pub(crate) fn write_cache_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    crate::storage::private_file_ops::with_active_ops(|ops| ops.write_cache_atomic(path, bytes))
+}
+
+pub(crate) fn write_cache_atomic_portable(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let unsynced = super::atomic_write::AtomicWrite {
+        durable: false,
+        ..super::atomic_write::PRIVATE_WRITE
+    };
+    write_atomic_with(path, bytes, &unsynced)
 }
 
 /// Writes user-requested output, deliberately bypassing the `PrivateFileOps`
@@ -92,13 +139,7 @@ pub(crate) fn write_atomic_portable(path: &Path, bytes: &[u8]) -> std::io::Resul
 /// `ReplaceFileW` fails over a destination another process holds open — a
 /// limitation of user output, not of private artifacts.
 pub(crate) fn write_user_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    write_atomic_with(
-        path,
-        bytes,
-        crate::storage::private_file_parent::ensure_user,
-        sync_user_directory,
-        validate_user_destination,
-    )
+    write_atomic_with(path, bytes, &super::atomic_write::USER_WRITE)
 }
 
 /// `Path::parent` yields `Some("")` for a bare relative filename, and both
@@ -109,9 +150,7 @@ pub(crate) fn write_user_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()
 fn write_atomic_with(
     path: &Path,
     bytes: &[u8],
-    ensure_parent: fn(&Path) -> std::io::Result<()>,
-    sync_parent: fn(&Path) -> std::io::Result<()>,
-    validate_destination: fn(&Path) -> std::io::Result<()>,
+    policy: &super::atomic_write::AtomicWrite,
 ) -> std::io::Result<()> {
     let parent = path
         .parent()
@@ -121,17 +160,24 @@ fn write_atomic_with(
     } else {
         parent
     };
-    ensure_parent(parent)?;
-    validate_destination(path)?;
+    (policy.ensure_parent)(parent)?;
+    (policy.validate_destination)(path)?;
     let (temporary, mut file) = create_temporary(path)?;
-    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    let skip_fsync = !policy.durable || should_skip_fsync();
+    let written = file
+        .write_all(bytes)
+        .and_then(|()| if skip_fsync { Ok(()) } else { file.sync_all() });
     drop(file);
     let result = written.and_then(|()| {
         #[cfg(test)]
         crash_before_rename_if_requested(path);
         replace_atomic(&temporary, path)?;
-        validate_private_regular(&open_private_read(path)?)?;
-        sync_parent(parent)
+        validate_private_regular(&open_private_read(path)?, path)?;
+        if skip_fsync {
+            Ok(())
+        } else {
+            (policy.sync_parent)(parent)
+        }
     });
     if result.is_err() {
         let _ = std::fs::remove_file(&temporary);
@@ -139,7 +185,7 @@ fn write_atomic_with(
     result
 }
 
-fn validate_private_destination(path: &Path) -> std::io::Result<()> {
+pub(super) fn validate_private_destination(path: &Path) -> std::io::Result<()> {
     match open_private_read(path) {
         Ok(_) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -147,7 +193,7 @@ fn validate_private_destination(path: &Path) -> std::io::Result<()> {
     }
 }
 
-fn validate_user_destination(path: &Path) -> std::io::Result<()> {
+pub(super) fn validate_user_destination(path: &Path) -> std::io::Result<()> {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
             Err(invalid_input("user output path is a symlink"))
@@ -161,7 +207,15 @@ fn validate_user_destination(path: &Path) -> std::io::Result<()> {
     }
 }
 
-pub(crate) fn validate_private_regular(file: &File) -> std::io::Result<std::fs::Metadata> {
+pub(crate) fn validate_private_regular(
+    file: &File,
+    path: &Path,
+) -> std::io::Result<std::fs::Metadata> {
+    validate_private_metadata(file)
+        .map_err(|error| super::private_file_parent::privacy_error(path, error, "600"))
+}
+
+fn validate_private_metadata(file: &File) -> std::io::Result<std::fs::Metadata> {
     let metadata = validate_regular(file)?;
     #[cfg(unix)]
     {
@@ -196,7 +250,7 @@ fn open_private_read(path: &Path) -> std::io::Result<File> {
     options.read(true);
     configure_unix(&mut options, 0);
     let file = options.open(path)?;
-    validate_private_regular(&file)?;
+    validate_private_regular(&file, path)?;
     Ok(file)
 }
 
@@ -214,7 +268,7 @@ fn create_temporary(path: &Path) -> std::io::Result<(PathBuf, File)> {
         configure_unix(&mut options, 0o600);
         match options.open(&temporary) {
             Ok(file) => {
-                validate_private_regular(&file)?;
+                validate_private_regular(&file, &temporary)?;
                 return Ok((temporary, file));
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -228,12 +282,12 @@ fn create_temporary(path: &Path) -> std::io::Result<(PathBuf, File)> {
 }
 
 #[cfg(windows)]
-fn sync_directory(_path: &Path) -> std::io::Result<()> {
+pub(super) fn sync_directory(_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
 #[cfg(not(windows))]
-fn sync_directory(path: &Path) -> std::io::Result<()> {
+pub(super) fn sync_directory(path: &Path) -> std::io::Result<()> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -245,12 +299,12 @@ fn sync_directory(path: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(windows)]
-fn sync_user_directory(_path: &Path) -> std::io::Result<()> {
+pub(super) fn sync_user_directory(_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
 #[cfg(not(windows))]
-fn sync_user_directory(path: &Path) -> std::io::Result<()> {
+pub(super) fn sync_user_directory(path: &Path) -> std::io::Result<()> {
     OpenOptions::new().read(true).open(path)?.sync_all()
 }
 

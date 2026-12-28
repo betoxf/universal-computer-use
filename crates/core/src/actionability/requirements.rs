@@ -12,24 +12,51 @@ pub(crate) struct ActionabilityRequirements {
 
 impl ActionabilityRequirements {
     pub(crate) fn for_action(action: &Action) -> Self {
+        let pointer_target = Self {
+            visible: true,
+            stable: true,
+            enabled: true,
+            editable: false,
+            receives_events: true,
+        };
+        let keyboard_only = Self {
+            visible: false,
+            stable: false,
+            enabled: false,
+            editable: false,
+            receives_events: false,
+        };
         match action {
             Action::Click | Action::DoubleClick | Action::RightClick | Action::TripleClick => {
-                Self::new(true, true, true, false, true)
+                pointer_target
             }
-            Action::Hover | Action::Drag(_) => Self::new(true, true, false, false, true),
-            Action::SetValue(_) | Action::TypeText(_) | Action::Clear => {
-                Self::new(true, false, true, true, false)
-            }
-            Action::Select(_) => Self::new(true, false, true, false, false),
+            Action::Hover | Action::Drag(_) => Self {
+                enabled: false,
+                ..pointer_target
+            },
+            Action::SetValue(_) | Action::TypeText(_) | Action::Clear => Self {
+                stable: false,
+                editable: true,
+                receives_events: false,
+                ..pointer_target
+            },
+            Action::Select(_) => Self {
+                stable: false,
+                receives_events: false,
+                ..pointer_target
+            },
             Action::Expand
             | Action::Collapse
             | Action::Toggle
             | Action::Check
             | Action::Uncheck
-            | Action::Scroll(_, _) => Self::new(true, true, true, false, false),
-            Action::ScrollTo => Self::new(false, true, false, false, false),
+            | Action::Scroll(_, _) => Self {
+                receives_events: false,
+                ..pointer_target
+            },
+            Action::ScrollTo => keyboard_only,
             Action::SetFocus | Action::PressKey(_) | Action::KeyDown(_) | Action::KeyUp(_) => {
-                Self::new(false, false, false, false, false)
+                keyboard_only
             }
         }
     }
@@ -43,7 +70,7 @@ impl ActionabilityRequirements {
         if !self.receives_events {
             return PointerDelivery::NotApplicable;
         }
-        if policy.is_headed() && action.headed_requirement().requires_cursor() {
+        if policy.is_headed() && action.headed_focus().uses_cursor() {
             PointerDelivery::Physical
         } else if crate::actions::capability::supports_direct_semantic_pointer_delivery(
             action,
@@ -67,7 +94,10 @@ impl ActionabilityRequirements {
     /// paths keep the geometry requirement, but an action typed through the
     /// keyboard never uses a pointer: a Wayland field reports no bounds, and
     /// waiting for one that can never arrive spends the whole budget on a
-    /// check the session cannot answer.
+    /// check the session cannot answer. An action the node's own capability
+    /// advertises is served without a pointer under any policy, so a caller
+    /// that passes `--headed` for consent and focus never demands screen
+    /// bounds the session cannot report.
     pub(crate) fn requires_geometry(
         &self,
         request: &crate::ActionRequest,
@@ -75,6 +105,13 @@ impl ActionabilityRequirements {
     ) -> bool {
         if request.action.delivered_by_keyboard() {
             return false;
+        }
+        let advertised = crate::actions::capability::contains_any(
+            available_actions,
+            crate::actions::capability::for_action(&request.action),
+        );
+        if !self.receives_events {
+            return !advertised;
         }
         if request.policy != crate::InteractionPolicy::headless() {
             return true;
@@ -91,20 +128,18 @@ impl ActionabilityRequirements {
         !(direct_pointer || direct_text)
     }
 
-    /// Whether a headless action reaches its target without a pointer: the
+    /// Whether an action reaches its target without a pointer: the
     /// delivery is semantic (a click through an advertised verb) or the
     /// action's own capability is advertised, and no cursor or hit test is
     /// involved. Headed, hover, drag and a click with no semantic verb are
-    /// pointer-delivered and never qualify.
+    /// pointer-delivered and never qualify, and a hit test needs the bounds
+    /// its pointer aims at.
     pub(crate) fn delivered_without_pointer(
         &self,
         request: &crate::ActionRequest,
         available_actions: &[String],
         pointer_delivery: PointerDelivery,
     ) -> bool {
-        if request.policy != crate::InteractionPolicy::headless() {
-            return false;
-        }
         match pointer_delivery {
             PointerDelivery::Physical => false,
             PointerDelivery::Semantic => true,
@@ -117,22 +152,6 @@ impl ActionabilityRequirements {
 
     pub(crate) fn requires_stability(&self, pointer_delivery: PointerDelivery) -> bool {
         self.stable && !matches!(pointer_delivery, PointerDelivery::Semantic)
-    }
-
-    const fn new(
-        visible: bool,
-        stable: bool,
-        enabled: bool,
-        editable: bool,
-        receives_events: bool,
-    ) -> Self {
-        Self {
-            visible,
-            stable,
-            enabled,
-            editable,
-            receives_events,
-        }
     }
 }
 

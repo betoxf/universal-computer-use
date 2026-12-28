@@ -8,11 +8,20 @@ use agent_desktop_core::{
 
 use crate::tree::{AXElement, element_bounds::ancestor_viewport};
 
+/// What a live observation reads a node's children for. Naming a control from
+/// its contents needs the children themselves; a state or value read takes
+/// nothing from them, so it asks the source for the count alone.
+#[derive(Clone, Copy)]
+enum ChildEvidence {
+    Count,
+    Subtree,
+}
+
 pub(crate) fn read_element_state(
     element: &AXElement,
     deadline: Deadline,
 ) -> Result<ElementState, AdapterError> {
-    let read = read_live_observation(element, deadline)?;
+    let read = read_live_observation(element, deadline, ChildEvidence::Count)?;
     let attrs = read.attrs;
     let role = known_role(&read.evidence.role)?;
     element_state_from_attrs(element, attrs, role, ancestor_viewport(element, deadline)?)
@@ -22,7 +31,7 @@ pub(crate) fn read_live_element(
     element: &AXElement,
     deadline: Deadline,
 ) -> Result<LiveElement, AdapterError> {
-    let read = read_live_observation(element, deadline)?;
+    let read = read_live_observation(element, deadline, ChildEvidence::Subtree)?;
     let role = known_role(&read.evidence.role)?;
     let identity = LiveIdentity {
         name: read.evidence.name,
@@ -44,18 +53,14 @@ pub(crate) fn read_live_element(
     })
 }
 
-pub(crate) fn read_live_actions(
-    element: &AXElement,
-    deadline: Deadline,
-) -> Result<Vec<String>, AdapterError> {
-    Ok(read_live_element(element, deadline)?.available_actions)
-}
-
 fn read_live_observation(
     element: &AXElement,
     deadline: Deadline,
+    children: ChildEvidence,
 ) -> Result<crate::tree::query::node_read::NodeRead, AdapterError> {
-    read_observation_with_recovery(deadline, || read_live_observation_once(element, deadline))
+    read_observation_with_recovery(deadline, || {
+        read_live_observation_once(element, deadline, children)
+    })
 }
 
 fn read_observation_with_recovery<T>(
@@ -98,14 +103,21 @@ fn transient_observation_failure(error: &AdapterError) -> bool {
 fn read_live_observation_once(
     element: &AXElement,
     deadline: Deadline,
+    children: ChildEvidence,
 ) -> Result<crate::tree::query::node_read::NodeRead, AdapterError> {
     let mut usage = new_usage();
     if !usage.claim_node() {
         return Err(incomplete_live_evidence());
     }
     let mut stats = agent_desktop_core::LocatorStats::default();
-    let child_plan =
-        crate::tree::query::child_read_plan::ChildReadPlan::load(usage.child_capacity());
+    let child_plan = match children {
+        ChildEvidence::Count => {
+            crate::tree::query::child_read_plan::ChildReadPlan::boundary_aware(0, 0, 0, 0)
+        }
+        ChildEvidence::Subtree => {
+            crate::tree::query::child_read_plan::ChildReadPlan::load(usage.child_capacity())
+        }
+    };
     let mut read = crate::tree::query::node_read::read_node(
         element,
         crate::tree::query::node_read_context::NodeReadContext {
@@ -113,7 +125,8 @@ fn read_live_observation_once(
             stats: &mut stats,
             usage: &mut usage,
             requirements: EvidenceRequirements::snapshot(),
-            deadline: crate::tree::locator_deadline::from_operation(deadline)?,
+            value_mode: crate::tree::properties::node_attribute_names::ValueReadMode::Explicit,
+            deadline,
             child_plan,
         },
     )?;

@@ -9,7 +9,13 @@ pub(crate) struct NodeAttrs {
     pub(crate) name_evidence: NameEvidence,
     pub(crate) states: NodeAttrStates,
     pub(crate) bounds: Option<Rect>,
-    pub(crate) has_scrollbars: bool,
+    pub(crate) bars: crate::tree::scroll_clip::ScrollBars,
+}
+
+impl NodeAttrs {
+    pub(crate) fn has_scrollbars(&self) -> bool {
+        self.bars.vertical == Some(true) || self.bars.horizontal == Some(true)
+    }
 }
 
 pub(crate) fn parse_enabled(enabled: Option<String>) -> bool {

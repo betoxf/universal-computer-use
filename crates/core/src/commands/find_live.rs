@@ -1,11 +1,11 @@
-use super::{DEFAULT_LIMIT, FindArgs};
+use super::{FindArgs, FindSelection};
 use crate::{
     AdapterError, AppError, LocatorQuery,
     adapter::PlatformAdapter,
     context::CommandContext,
     locator::live_locator::{
-        LocatorMaterialization, LocatorResolution, LocatorResolveRequest, LocatorSelection,
-        ObservationRequest, ObservationRoot, ObservedObservation, resolve_query,
+        LocatorMaterialization, LocatorResolution, LocatorResolveRequest, ObservationRequest,
+        ObservationRoot, ObservedObservation, incomplete_locator_error, resolve_query,
         selects_tokenless_entry,
     },
     refs::RefMap,
@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use std::time::Duration;
 
 const LOCATOR_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_RAW_DEPTH: u8 = 50;
+const MAX_RAW_DEPTH: u8 = crate::locator::live_locator::ObservationRequest::MAX_RAW_DEPTH;
 
 /// The traversal budget: the caller's if they set one, the shipped default
 /// otherwise. Named rather than inlined so a test exercises the same
@@ -32,12 +32,13 @@ fn traversal_deadline(args: &FindArgs) -> Result<crate::Deadline, AdapterError> 
 
 pub(super) fn execute(
     args: &FindArgs,
+    selection: &FindSelection,
     query: &LocatorQuery,
     adapter: &dyn PlatformAdapter,
     context: &CommandContext,
 ) -> Result<Value, AppError> {
     let deadline = traversal_deadline(args)?;
-    let request = resolve_request(args, deadline);
+    let request = resolve_request(*selection, args.surface, deadline);
     let mut resolution = match args.root.as_deref() {
         Some(root_ref) => rooted_resolution(adapter, query, root_ref, &request, context)?,
         None => {
@@ -59,7 +60,9 @@ pub(super) fn execute(
             .1
         }
     };
-    require_complete(&resolution)?;
+    if !resolution.meta.selection_complete {
+        return Err(incomplete_locator_error(&resolution).into());
+    }
     let ref_count = resolution.refmap.as_ref().map(RefMap::len);
     let snapshot_id = match resolution.refmap.take() {
         Some(refmap) => Some(persist_refmap(context, &refmap)?),
@@ -76,7 +79,7 @@ pub(super) fn execute(
         }
     }
     emit_resolution(context, &resolution, snapshot_id.as_deref(), ref_count)?;
-    format_response(args, query, resolution, snapshot_id.as_deref())
+    format_response(*selection, query, resolution, snapshot_id.as_deref())
 }
 
 /// A rooted find draws its matches from the root's own subtree. A root with an
@@ -95,7 +98,7 @@ fn rooted_resolution(
 ) -> Result<LocatorResolution, AppError> {
     let (_, local_root_ref) = crate::refs::ref_token::resolve_ref_target(root_ref)?;
     let entry = crate::commands::helpers::load_ref_entry(root_ref, context)?;
-    crate::locator::live_locator::resolve_query_from(adapter, query, request, |deadline| {
+    crate::locator::live_locator::resolve_query_from(adapter, query, request, |deadline, _| {
         let read = read_saved_root(
             adapter,
             &entry,
@@ -123,52 +126,22 @@ fn rooted_resolution(
     })
 }
 
-fn resolve_request(args: &FindArgs, deadline: crate::Deadline) -> LocatorResolveRequest {
-    let selection = if args.selection.count {
-        LocatorSelection::Count
-    } else if args.selection.first {
-        LocatorSelection::First
-    } else if args.selection.last {
-        LocatorSelection::Last
-    } else if let Some(index) = args.selection.nth {
-        LocatorSelection::Nth(u32::try_from(index).unwrap_or(u32::MAX))
-    } else {
-        LocatorSelection::All {
-            limit: args
-                .selection
-                .limit
-                .map_or(Some(DEFAULT_LIMIT as u32), |limit| {
-                    (limit != 0).then(|| u32::try_from(limit).unwrap_or(u32::MAX))
-                }),
-        }
-    };
+fn resolve_request(
+    selection: FindSelection,
+    surface: crate::SnapshotSurface,
+    deadline: crate::Deadline,
+) -> LocatorResolveRequest {
     LocatorResolveRequest {
-        selection,
+        selection: selection.locator_selection(),
         deadline,
         max_raw_depth: MAX_RAW_DEPTH,
-        surface: (args.surface != crate::SnapshotSurface::Window).then_some(args.surface),
-        materialization: if args.selection.count {
+        surface: (surface != crate::SnapshotSurface::Window).then_some(surface),
+        materialization: if selection.is_count() {
             LocatorMaterialization::None
         } else {
             LocatorMaterialization::SelectedMatches
         },
     }
-}
-
-fn require_complete(resolution: &LocatorResolution) -> Result<(), AppError> {
-    if resolution.meta.selection_complete {
-        return Ok(());
-    }
-    Err(
-        AdapterError::timeout("Locator traversal did not produce an authoritative result")
-            .with_details(json!({
-                "kind": "locator_incomplete",
-                "observed_matches": resolution.meta.total_matches,
-                "query_stats": resolution.stats,
-                "roles_present": resolution.meta.roles_present,
-            }))
-            .into(),
-    )
 }
 
 fn persist_refmap(context: &CommandContext, refmap: &RefMap) -> Result<String, AppError> {
@@ -197,12 +170,12 @@ fn emit_resolution(
 }
 
 fn format_response(
-    args: &FindArgs,
+    selection: FindSelection,
     query: &LocatorQuery,
     resolution: LocatorResolution,
     snapshot_id: Option<&str>,
 ) -> Result<Value, AppError> {
-    if args.selection.count {
+    if selection.is_count() {
         return Ok(json!({ "count": resolution.meta.total_matches }));
     }
     let total_matches = resolution.meta.total_matches;
@@ -213,7 +186,7 @@ fn format_response(
         .into_iter()
         .map(|found| format_match(found.data, found.screen_bounds))
         .collect::<Result<Vec<_>, _>>()?;
-    if args.selection.first || args.selection.last || args.selection.nth.is_some() {
+    if selection.answers_with_one_match() {
         let mut response = single_match_response(matches.into_iter().next(), query, roles_present);
         attach_snapshot_id(&mut response, snapshot_id);
         return Ok(response);
@@ -275,9 +248,9 @@ fn attach_roles_present(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::locator::live_locator::{LocatorResolutionMeta, LocatorStats};
+    use crate::locator::live_locator::{LocatorResolutionMeta, LocatorSelection, LocatorStats};
 
-    fn args(limit: Option<usize>) -> FindArgs {
+    fn args() -> FindArgs {
         FindArgs {
             app: None,
             window_id: None,
@@ -299,7 +272,7 @@ mod tests {
                 first: false,
                 last: false,
                 nth: None,
-                limit,
+                limit: None,
             },
         }
     }
@@ -309,12 +282,12 @@ mod tests {
     /// has no answer but to fail, while snapshot beside it takes --timeout-ms.
     #[test]
     fn an_explicit_budget_reaches_the_traversal_and_absence_keeps_the_default() {
-        let mut explicit = args(None);
+        let mut explicit = args();
         explicit.timeout_ms = Some(30_000);
         let deadline = traversal_deadline(&explicit).expect("deadline");
         assert_eq!(deadline.timeout_ms(), 30_000);
 
-        let defaulted = args(None);
+        let defaulted = args();
         let deadline = traversal_deadline(&defaulted).expect("deadline");
         assert_eq!(
             deadline.timeout_ms(),
@@ -348,7 +321,11 @@ mod tests {
 
     #[test]
     fn zero_limit_requests_all_matches() {
-        let request = resolve_request(&args(Some(0)), crate::Deadline::standard().unwrap());
+        let request = resolve_request(
+            FindSelection::Limit(0),
+            crate::SnapshotSurface::Window,
+            crate::Deadline::standard().unwrap(),
+        );
         assert_eq!(request.selection, LocatorSelection::All { limit: None });
     }
 
@@ -366,8 +343,13 @@ mod tests {
                 roles_present: vec!["button".into()],
             },
         };
-        let response =
-            format_response(&args(Some(50)), &LocatorQuery::default(), resolution, None).unwrap();
+        let response = format_response(
+            FindSelection::Limit(50),
+            &LocatorQuery::default(),
+            resolution,
+            None,
+        )
+        .unwrap();
 
         assert_eq!(response["total_matches"], 72);
         assert_eq!(response["truncated"], true);

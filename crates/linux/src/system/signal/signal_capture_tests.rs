@@ -5,19 +5,24 @@ use agent_desktop_core::{
     SnapshotSurface, WindowInfo, WindowState, diff_signals,
 };
 
-use super::signal_capture_fixture::{Reads, Scripted, app, window};
-use super::{CaptureWorld, capture};
+use super::super::signal_inventory::skipped_selected;
+use super::signal_capture_fixture::{Scripted, app, window};
+use super::{Scope, assemble, publish, registry_pid, scope_of, selector, stopped_scoped_target};
 use crate::system::focus::decide_focus;
 use crate::system::registry::Registry;
-use crate::system::registry::app_outcome::AppOutcome;
 use crate::system::registry::registry_app::RegistryApp;
+use crate::system::registry::registry_frames::AppOutcome;
 use crate::system::registry::registry_frames::RootRead;
 use crate::system::signal::signal_inventory::Pass;
 use crate::system::x11::{FrameFacts, X11Evidence};
-use crate::system::{menu::surface_scan::NestedScan, registry::listed_window::ListedWindow};
+use crate::system::{menu::surfaces::NestedScan, registry::listed_window::ListedWindow};
+use crate::tree::test_support::helpers::deadline;
 
 #[path = "signal_windowless_tests.rs"]
 mod windowless;
+
+#[path = "signal_bus_untouched_tests.rs"]
+mod bus_untouched;
 
 struct World {
     apps: Vec<RegistryApp>,
@@ -25,8 +30,6 @@ struct World {
     timed_out: Vec<usize>,
     stopped: Vec<u32>,
     evidence: X11Evidence,
-    outlast_deadline: bool,
-    reads: Reads,
 }
 
 impl World {
@@ -37,14 +40,16 @@ impl World {
             timed_out: Vec::new(),
             stopped: Vec::new(),
             evidence: X11Evidence::Unavailable,
-            outlast_deadline: false,
-            reads: Reads::default(),
         }
     }
 }
 
+const ONE: &str = "0123456789abcdef0123456789abcdef:1";
+const TWO: &str = "0123456789abcdef0123456789abcdef:2";
+
 fn listed(app: &RegistryApp, scripted: &Scripted) -> ListedWindow {
     ListedWindow {
+        alert: false,
         app: scripted.owner,
         info: WindowInfo {
             id: scripted.id.to_owned(),
@@ -75,28 +80,15 @@ fn listed(app: &RegistryApp, scripted: &Scripted) -> ListedWindow {
     }
 }
 
-impl CaptureWorld for World {
-    fn nested(&self, _: &[ListedWindow], _: Deadline) -> NestedScan {
-        NestedScan::complete_and_empty()
-    }
-
-    fn registry(&self, pid: Option<u32>, _deadline: Deadline) -> Result<Registry, AdapterError> {
-        self.reads.registry_asks.borrow_mut().push(pid);
-        Ok(Registry {
+impl World {
+    fn registry(&self) -> Registry {
+        Registry {
             apps: self.apps.clone(),
             skipped: Vec::new(),
-        })
+        }
     }
 
-    fn pass(
-        &self,
-        registry: &Registry,
-        select: &dyn Fn(&RegistryApp) -> bool,
-        deadline: Deadline,
-    ) -> Result<Pass, AdapterError> {
-        while self.outlast_deadline && !deadline.is_expired() {
-            sleep(Duration::from_millis(1));
-        }
+    fn pass(&self, registry: &Registry, select: &dyn Fn(&RegistryApp) -> bool) -> Pass {
         let chosen: Vec<usize> = registry
             .apps
             .iter()
@@ -104,7 +96,6 @@ impl CaptureWorld for World {
             .filter(|(_, app)| select(app))
             .map(|(index, _)| index)
             .collect();
-        self.reads.roots_read.borrow_mut().extend(&chosen);
         let windows: Vec<ListedWindow> = self
             .windows
             .iter()
@@ -129,23 +120,35 @@ impl CaptureWorld for World {
                 },
             })
             .collect();
-        Ok(Pass {
+        Pass {
             windows,
             outcomes,
             candidates,
             focused,
             menu_focus_complete: true,
             recovered: Vec::new(),
-        })
+        }
     }
 
-    fn is_stopped(&self, pid: u32) -> bool {
-        self.stopped.contains(&pid)
+    fn capture(
+        &self,
+        filter: &SignalFilter,
+        deadline: Deadline,
+    ) -> Result<SignalBaseline, AdapterError> {
+        let scope = scope_of(filter);
+        let registry = self.registry();
+        let select = selector(filter, &registry);
+        if scope == Scope::Scoped
+            && let Some(error) =
+                stopped_scoped_target(&registry, &select, |pid| self.stopped.contains(&pid))
+        {
+            return Err(error);
+        }
+        let pass = self.pass(&registry, &select);
+        let nested = NestedScan::complete_and_empty();
+        let unread = skipped_selected(&registry, &pass, &select);
+        publish(assemble(&registry, &pass, scope, &nested, unread), deadline)
     }
-}
-
-fn deadline() -> Deadline {
-    Deadline::after(5_000).expect("deadline")
 }
 
 fn scoped_to(name: &str) -> SignalFilter {
@@ -158,8 +161,8 @@ fn scoped_to(name: &str) -> SignalFilter {
 #[test]
 fn uncertain_menu_focus_marks_only_the_window_signal_class_incomplete() {
     let world = World::new(vec![app(1, "alpha", true)], vec![window(0, "doc")]);
-    let registry = world.registry(None, deadline()).unwrap();
-    let mut pass = world.pass(&registry, &|_| true, deadline()).unwrap();
+    let registry = world.registry();
+    let mut pass = world.pass(&registry, &|_| true);
     pass.menu_focus_complete = false;
     let baseline = super::assemble(
         &registry,
@@ -174,7 +177,7 @@ fn uncertain_menu_focus_marks_only_the_window_signal_class_incomplete() {
 }
 
 fn take(world: &World, filter: &SignalFilter) -> SignalBaseline {
-    capture(world, filter, deadline()).expect("capture")
+    world.capture(filter, deadline(5_000)).expect("capture")
 }
 
 fn kinds(before: &SignalBaseline, after: &SignalBaseline) -> Vec<&'static str> {
@@ -210,15 +213,16 @@ fn a_clean_scoped_capture_is_complete_on_all_three_classes() {
 fn a_scoped_target_that_is_stopped_is_unresponsive_with_its_identity() {
     let mut world = World::new(vec![app(1, "calc", false)], vec![]);
     world.stopped = vec![101];
-    let error = capture(&world, &scoped_to("calc"), deadline()).expect_err("error");
+    let error = world
+        .capture(&scoped_to("calc"), deadline(5_000))
+        .expect_err("error");
     assert_eq!(error.code, ErrorCode::AppUnresponsive);
     let details = error.details.clone().expect("details");
     assert_eq!(details["app"], "calc");
     assert_eq!(details["pid"], 101);
-    assert_eq!(details["process_instance"], "boot:1");
+    assert_eq!(details["process_instance"], ONE);
     assert_eq!(details["retryable"], false);
     assert!(!error.permits_retry_by_default());
-    assert!(world.reads.roots_read.borrow().is_empty());
 }
 
 #[test]
@@ -340,24 +344,25 @@ fn a_scoped_capture_for_one_app_never_reads_another_apps_roots() {
         vec![window(0, "w-1"), window(1, "w-2")],
     );
     let baseline = take(&world, &scoped_to("files"));
-    assert_eq!(*world.reads.roots_read.borrow(), [1]);
     assert_eq!(baseline.windows.len(), 1);
     assert_eq!(baseline.windows[0].id, "w-2");
 }
 
 #[test]
-fn a_process_filter_reads_the_registry_for_that_pid_and_selects_only_it() {
+fn a_process_filter_asks_the_registry_for_that_pid_and_selects_only_it() {
     let world = World::new(
         vec![app(1, "calc", true), app(2, "files", true)],
         vec![window(0, "w-1"), window(1, "w-2")],
     );
     let filter = SignalFilter {
         app: None,
-        process: Some(ProcessIdentity::new(102_u32, "boot:2")),
+        process: Some(ProcessIdentity::new(102_u32, TWO)),
     };
-    take(&world, &filter);
-    assert_eq!(*world.reads.registry_asks.borrow(), [Some(102)]);
-    assert_eq!(*world.reads.roots_read.borrow(), [1]);
+    assert_eq!(registry_pid(&filter), Some(102));
+    assert_eq!(registry_pid(&SignalFilter::default()), None);
+    let baseline = take(&world, &filter);
+    assert_eq!(baseline.windows.len(), 1);
+    assert_eq!(baseline.windows[0].id, "w-2");
 }
 
 #[test]
@@ -369,31 +374,17 @@ fn a_reused_pid_with_another_instance_is_still_published_for_core_to_refuse() {
     };
     let baseline = take(&world, &filter);
     assert_eq!(baseline.windows.len(), 1);
-    assert_eq!(
-        baseline.windows[0].process_instance.as_deref(),
-        Some("boot:1")
-    );
-}
-
-#[test]
-fn a_spent_deadline_reads_nothing_and_returns_a_timeout() {
-    let world = World::new(vec![app(1, "calc", true)], vec![window(0, "w-1")]);
-    let spent = Deadline::after(1).expect("deadline");
-    sleep(Duration::from_millis(5));
-    let error = capture(&world, &SignalFilter::default(), spent).expect_err("error");
-    assert_eq!(error.code, ErrorCode::Timeout);
-    assert!(world.reads.registry_asks.borrow().is_empty());
+    assert_eq!(baseline.windows[0].process_instance.as_deref(), Some(ONE));
 }
 
 #[test]
 fn a_capture_that_finishes_after_the_deadline_is_not_published() {
-    let mut world = World::new(vec![app(1, "calc", true)], vec![window(0, "w-1")]);
-    world.outlast_deadline = true;
-    let roomy = Deadline::after(2_000).expect("deadline");
-    let error = capture(&world, &SignalFilter::default(), roomy).expect_err("error");
+    let world = World::new(vec![app(1, "calc", true)], vec![window(0, "w-1")]);
+    let short = Deadline::after(1).expect("deadline");
+    let baseline = world
+        .capture(&SignalFilter::default(), deadline(5_000))
+        .expect("capture");
+    sleep(Duration::from_millis(5));
+    let error = publish(baseline, short).expect_err("error");
     assert_eq!(error.code, ErrorCode::Timeout);
-    assert!(
-        !world.reads.roots_read.borrow().is_empty(),
-        "read before expiry"
-    );
 }

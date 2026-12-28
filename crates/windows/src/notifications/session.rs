@@ -1,7 +1,9 @@
 use agent_desktop_core::{
-    AdapterError, Deadline, ErrorCode, InteractionPolicy, SnapshotSurface, WindowInfo,
+    AdapterError, Deadline, DeliverySemantics, ErrorCode, InteractionPolicy, SnapshotSurface,
+    WindowInfo,
 };
 
+use crate::actions::chain::foreground_route_allowed;
 use crate::system::shell::shell_surface::resolve_surface;
 use crate::system::shell::shell_surface_open::{close_surface, open_surface};
 
@@ -38,7 +40,7 @@ impl ActionCenterSession {
                 cleanup_on_drop: true,
             });
         }
-        if !policy.is_headed() {
+        if !foreground_route_allowed(policy) {
             return Err(closed_center_policy_error(policy));
         }
         Self::raise(policy, deadline)
@@ -57,13 +59,15 @@ impl ActionCenterSession {
     fn raise(policy: InteractionPolicy, deadline: Deadline) -> Result<Self, AdapterError> {
         match open_surface(SnapshotSurface::ActionCenter, policy, deadline) {
             Ok(surface) => Ok(Self {
-                hwnd: hwnd_of(&surface)?,
+                hwnd: hwnd_of(surface.window())?,
                 close_pending: true,
                 cleanup_on_drop: true,
             }),
             Err(error) => {
                 let cleanup = close_surface(SnapshotSurface::ActionCenter, cleanup_deadline()?);
-                merge_session_result(Err(error), cleanup)
+                DeliverySemantics::merge_session_cleanup(Err(error), cleanup, |_: &Self| {
+                    DeliverySemantics::unknown()
+                })
             }
         }
     }
@@ -94,23 +98,9 @@ impl Drop for ActionCenterSession {
 pub(super) fn close_session<T>(
     session: ActionCenterSession,
     result: Result<T, AdapterError>,
+    delivered_floor: impl FnOnce(&T) -> DeliverySemantics,
 ) -> Result<T, AdapterError> {
-    merge_session_result(result, session.close())
-}
-
-pub(super) fn merge_session_result<T>(
-    result: Result<T, AdapterError>,
-    cleanup: Result<(), AdapterError>,
-) -> Result<T, AdapterError> {
-    match (result, cleanup) {
-        (Ok(value), Ok(())) => Ok(value),
-        (Ok(_), Err(close_err)) => Err(close_err),
-        (Err(err), Ok(())) => Err(err),
-        (Err(err), Err(close_err)) => {
-            tracing::warn!(error = %close_err, "Action Center cleanup also failed after the operation failed");
-            Err(err)
-        }
-    }
+    DeliverySemantics::merge_session_cleanup(result, session.close(), delivered_floor)
 }
 
 fn cleanup_deadline() -> Result<Deadline, AdapterError> {
@@ -133,7 +123,10 @@ pub(super) fn closed_center_policy_error(policy: InteractionPolicy) -> AdapterEr
         "The Action Center is closed and observation cannot open it in headless mode",
         policy,
     )
-    .with_suggestion(
-        "Open the Action Center yourself or pass --headed to allow opening and restoring desktop focus.",
-    )
+    .with_suggestion(format!(
+        "You can open the Action Center yourself. {}",
+        agent_desktop_core::headed_mode_suggestion(
+            "opens the Action Center and changes desktop focus"
+        )
+    ))
 }

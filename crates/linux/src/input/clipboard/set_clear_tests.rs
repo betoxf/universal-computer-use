@@ -1,7 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 
@@ -11,8 +11,9 @@ use rustix::process::{Pid, Signal, kill_process};
 use super::*;
 use crate::input::clipboard::owner::owner_files;
 use crate::input::clipboard::owner::owner_record::start_ticks_of;
-use crate::input::clipboard::test_nonce::test_nonce;
+use crate::input::clipboard::test_support::test_nonce;
 use crate::input::clipboard::x11_read::Fault;
+use crate::system::test_support::scratch_dir::ScratchDir;
 
 const DISPLAY: &str = ":77";
 const WINDOW: u32 = 4242;
@@ -20,6 +21,7 @@ const WINDOW: u32 = 4242;
 struct FakeServer {
     owners: RefCell<VecDeque<Option<u32>>>,
     targets: Vec<String>,
+    held: RefCell<Result<Option<Vec<u8>>, Fault>>,
     released: Cell<u32>,
     release_fault: RefCell<Option<Fault>>,
 }
@@ -29,9 +31,15 @@ impl FakeServer {
         Self {
             owners: RefCell::new(owners.iter().copied().collect()),
             targets: targets.iter().map(|name| (*name).to_owned()).collect(),
+            held: RefCell::new(Ok(Some(b"hello".to_vec()))),
             released: Cell::new(0),
             release_fault: RefCell::new(None),
         }
+    }
+
+    fn holding(self, held: Result<Option<Vec<u8>>, Fault>) -> Self {
+        *self.held.borrow_mut() = held;
+        self
     }
 }
 
@@ -49,6 +57,15 @@ impl SelectionServer for FakeServer {
         Ok(self.targets.clone())
     }
 
+    fn bytes(
+        &self,
+        _display: &str,
+        _target: &str,
+        _deadline: Deadline,
+    ) -> Result<Option<Vec<u8>>, Fault> {
+        self.held.borrow().clone()
+    }
+
     fn release(&self, _display: &str, _deadline: Deadline) -> Result<(), Fault> {
         self.released.set(self.released.get() + 1);
         match self.release_fault.borrow().clone() {
@@ -59,19 +76,23 @@ impl SelectionServer for FakeServer {
 }
 
 struct World {
+    _guard: ScratchDir,
     root: PathBuf,
     records: PathBuf,
     nonce: String,
 }
 
 impl World {
-    fn new(name: &str) -> Self {
-        let root = std::env::temp_dir().join(format!("ad-setclear-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
+    fn new(_name: &str) -> Self {
+        let dir = ScratchDir::new("ad-setclear");
+        let root = dir.path().to_path_buf();
         let records = root.join("clipboard");
-        fs::create_dir_all(&records).expect("a record directory");
-        fs::set_permissions(&records, fs::Permissions::from_mode(0o700)).expect("private");
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&records)
+            .expect("a private record directory");
         Self {
+            _guard: dir,
             root,
             records,
             nonce: test_nonce(),
@@ -80,7 +101,7 @@ impl World {
 
     fn helper(&self, script: &str) -> PathBuf {
         let helper = self.root.join("helper");
-        crate::input::clipboard::test_script::write_executable(
+        crate::input::clipboard::test_support::write_executable(
             &helper,
             &format!("#!/bin/sh\n{script}\n"),
         );
@@ -91,12 +112,8 @@ impl World {
         (name == "AGENT_DESKTOP_HOME").then(|| self.root.display().to_string())
     }
 
-    fn pid_file(&self) -> PathBuf {
-        self.root.join("pid")
-    }
-
     fn pid(&self) -> Option<u32> {
-        fs::read_to_string(self.pid_file())
+        fs::read_to_string(self.root.join("pid"))
             .ok()?
             .trim()
             .parse()
@@ -284,16 +301,6 @@ fn a_failed_verification_after_the_claim_is_unresponsive_and_delivered_unverifie
 }
 
 #[test]
-fn an_owner_missing_a_served_target_is_not_verified() {
-    let world = World::new("missing-target");
-    let helper = world.helper(CLAIMS);
-    let server = FakeServer::new(&[None, Some(WINDOW)], &["UTF8_STRING"]);
-    let error = run_set(&world, &helper, &server, &text("hello"), 5_000).expect_err("unverified");
-    assert_eq!(error.code, ErrorCode::AppUnresponsive);
-    terminate(world.pid());
-}
-
-#[test]
 fn a_second_set_stops_the_earlier_owner_after_the_new_claim_and_leaves_one_record() {
     let world = World::new("replace");
     let mut earlier = sleeper();
@@ -381,3 +388,12 @@ fn record_scan_timeout_preserves_set_and_clear_delivery_states() {
 
 #[path = "set_clear_reaper_tests.rs"]
 mod reaper_tests;
+
+#[path = "set_clear_world_tests.rs"]
+mod world_tests;
+
+#[path = "set_clear_claim_tests.rs"]
+mod claim_tests;
+
+#[path = "set_clear_retire_tests.rs"]
+mod retire_tests;

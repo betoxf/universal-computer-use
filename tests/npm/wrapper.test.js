@@ -103,7 +103,6 @@ test('wrapper reports a non-zero exit status when the child dies to a signal', {
       ['version'],
     );
     assert.notEqual(code, 0, 'a signal-killed child must not be reported as success');
-    assert.match(stderr, /terminated by signal/);
   } finally {
     try { unlinkSync(fakeBinary); } catch {}
     try { unlinkSync(fakeHelper); } catch {}
@@ -190,8 +189,8 @@ test('launcher notice prints once per version and leaves stdout and exit code al
   assert.equal(first.code, 3);
   assert.equal(first.stdout, '["a","--b"]\n');
   assert.match(first.stderr, /runs through the Node launcher/);
-  assert.match(first.stderr, /--allow-scripts=agent-desktop/);
-  assert.match(first.stderr, /npm install-scripts approve agent-desktop, then npm rebuild agent-desktop/);
+  assert.match(first.stderr, /Run npm rebuild agent-desktop to link it \(add -g for a global install\)/);
+  assert.doesNotMatch(first.stderr, /--allow-scripts/);
   assert.doesNotMatch(first.stderr, /\(npm 1\d\)/);
   assert.equal(statSync(join(binDir, '.launcher-notice-9.8.7')).isFile(), true);
   const second = await runLinux(script);

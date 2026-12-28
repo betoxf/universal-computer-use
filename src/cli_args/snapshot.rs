@@ -34,4 +34,10 @@ pub(crate) struct SnapshotArgs {
     )]
     #[serde(default)]
     pub force_electron_a11y: bool,
+    #[arg(
+        long,
+        value_name = "SNAPSHOT_ID",
+        help = "Return only what changed since this snapshot of the same target"
+    )]
+    pub since: Option<String>,
 }

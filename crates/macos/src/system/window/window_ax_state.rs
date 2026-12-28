@@ -1,6 +1,5 @@
-use agent_desktop_core::{AdapterError, ErrorCode, WindowInfo};
+use agent_desktop_core::{AdapterError, Deadline, ErrorCode, WindowInfo};
 use rustc_hash::{FxHashMap, FxHashSet};
-use std::time::Instant;
 
 type AxWindowIdentity = (Option<String>, Option<i64>);
 
@@ -11,12 +10,16 @@ pub(crate) struct WindowAxState {
     pub(crate) accessible_window_ids: FxHashSet<i64>,
 }
 
-pub(crate) fn read_until(pid: i32, deadline: Instant) -> Result<WindowAxState, AdapterError> {
+pub(crate) fn read_until(
+    pid: i32,
+    hidden: &[i64],
+    deadline: Deadline,
+) -> Result<WindowAxState, AdapterError> {
     let app = crate::tree::element_for_pid(pid);
     let focused = focused_identity(&app, pid, deadline)?;
     let mut minimized_by_id = FxHashMap::default();
     let mut accessible_window_ids = FxHashSet::default();
-    for_each_window(pid, deadline, |window, window_id| {
+    for_each_window(pid, hidden, (deadline, deadline), |window, window_id| {
         accessible_window_ids.insert(window_id);
         if let Some(minimized) =
             crate::tree::surface_read::boolean(window, "AXMinimized", deadline)?
@@ -34,7 +37,7 @@ pub(crate) fn read_until(pid: i32, deadline: Instant) -> Result<WindowAxState, A
 
 pub(crate) fn read_frontmost_until(
     pid: i32,
-    deadline: Instant,
+    deadline: Deadline,
 ) -> Result<WindowAxState, AdapterError> {
     let app = crate::tree::element_for_pid(pid);
     Ok(WindowAxState {
@@ -46,36 +49,108 @@ pub(crate) fn read_frontmost_until(
 
 pub(crate) fn accessible_window_ids_until(
     pid: i32,
-    deadline: Instant,
+    hidden: &[i64],
+    deadline: Deadline,
 ) -> Result<FxHashSet<i64>, AdapterError> {
     let mut ids = FxHashSet::default();
-    for_each_window(pid, deadline, |_, id| {
+    let reads = deadline.capped(LABEL_READ_BUDGET);
+    for_each_window(pid, hidden, (reads, deadline), |_, id| {
         ids.insert(id);
         Ok(())
     })?;
     Ok(ids)
 }
 
+/// Visits the windows an app lists. A number in `hidden` that the list lacks is
+/// looked for further only when the window server puts that window on another
+/// Space, so a hidden helper window costs no more reads. Only a permission
+/// failure ends the further look: it can fail without the list being wrong.
 fn for_each_window(
     pid: i32,
-    deadline: Instant,
+    hidden: &[i64],
+    (reads, scan): (Deadline, Deadline),
     mut visit: impl FnMut(&crate::tree::AXElement, i64) -> Result<(), AdapterError>,
 ) -> Result<(), AdapterError> {
     let app = crate::tree::element_for_pid(pid);
-    for window in crate::tree::surface_read::elements(&app, "AXWindows", deadline)? {
-        match crate::system::window::window_resolve::ax_window_id_with_deadline(&window, deadline) {
-            Ok(Some(id)) => visit(&window, id)?,
-            Ok(None) => {}
-            Err(error) if crate::system::window::window_bridge::is_unavailable(&error) => break,
-            Err(error) => return Err(error),
-        }
+    let listed = crate::tree::application_windows::read(&app, reads)?;
+    let mut seen = FxHashSet::default();
+    if !visit_numbered(&listed, &mut seen, reads, &mut visit)? {
+        return Ok(());
+    }
+    let off_space =
+        crate::system::window::window_spaces::on_another_space(&unaccounted(hidden, &seen));
+    if off_space.is_empty() {
+        return Ok(());
+    }
+    let current = crate::tree::application_windows::read_current(&app, &listed, reads)
+        .and_then(|current| visit_numbered(&current, &mut seen, reads, &mut visit))
+        .map(|_| ());
+    tolerate(current)?;
+    let missing = unaccounted(&off_space, &seen);
+    for (id, window) in crate::tree::off_space_windows::recover(pid, &missing, scan) {
+        visit(&window, id)?;
     }
     Ok(())
 }
 
+fn tolerate(read: Result<(), AdapterError>) -> Result<(), AdapterError> {
+    match read {
+        Err(error) if error.code == ErrorCode::PermDenied => Err(error),
+        _ => Ok(()),
+    }
+}
+
+fn unaccounted(hidden: &[i64], seen: &FxHashSet<i64>) -> Vec<i64> {
+    hidden
+        .iter()
+        .copied()
+        .filter(|number| !seen.contains(number))
+        .collect()
+}
+
+/// Visits each window that has a window number. False when the window number
+/// bridge is unavailable, so no later read can name a window either.
+fn visit_numbered(
+    windows: &[crate::tree::AXElement],
+    seen: &mut FxHashSet<i64>,
+    deadline: Deadline,
+    visit: &mut impl FnMut(&crate::tree::AXElement, i64) -> Result<(), AdapterError>,
+) -> Result<bool, AdapterError> {
+    for window in windows {
+        match crate::system::window::window_resolve::ax_window_id_with_deadline(window, deadline) {
+            Ok(Some(id)) => {
+                seen.insert(id);
+                visit(window, id)?;
+            }
+            Ok(None) => {}
+            Err(error) if crate::system::window::window_bridge::is_unavailable(&error) => {
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(true)
+}
+
+const LABEL_READ_BUDGET: std::time::Duration = std::time::Duration::from_millis(50);
+
+pub(crate) fn label_accessibility_until(windows: &mut [WindowInfo], deadline: Deadline) {
+    label_accessibility(windows, |pid, hidden| {
+        accessible_window_ids_until(pid, hidden, deadline)
+    });
+}
+
+fn hidden_numbers(windows: &[WindowInfo], pid: agent_desktop_core::ProcessId) -> Vec<i64> {
+    windows
+        .iter()
+        .filter(|window| window.pid == pid && window.state.visible != Some(true))
+        .filter_map(|window| crate::system::window::window_resolve::parse_window_number(&window.id))
+        .collect()
+}
+
 pub(crate) fn label_accessibility(
     windows: &mut [WindowInfo],
-    mut read: impl FnMut(i32) -> Result<FxHashSet<i64>, AdapterError>,
+    mut read: impl FnMut(i32, &[i64]) -> Result<FxHashSet<i64>, AdapterError>,
 ) {
     let mut pids = windows.iter().map(|window| window.pid).collect::<Vec<_>>();
     pids.sort_unstable();
@@ -83,7 +158,7 @@ pub(crate) fn label_accessibility(
     for pid in pids {
         let Some(accessible_ids) = crate::system::process::process_identity::to_pid_t(pid)
             .ok()
-            .and_then(|pid| read(pid).ok())
+            .and_then(|owner| read(owner, &hidden_numbers(windows, pid)).ok())
         else {
             continue;
         };
@@ -99,7 +174,7 @@ pub(crate) fn label_accessibility(
 /// application answering "unknown" is not a reason to fail the command that
 /// asked. Permission and API failures still propagate, because those describe
 /// the caller's access rather than the application's state.
-fn is_frontmost(app: &crate::tree::AXElement, deadline: Instant) -> Result<bool, AdapterError> {
+fn is_frontmost(app: &crate::tree::AXElement, deadline: Deadline) -> Result<bool, AdapterError> {
     match crate::tree::surface_read::boolean(app, "AXFrontmost", deadline) {
         Ok(frontmost) => Ok(frontmost == Some(true)),
         Err(error) if error.code == ErrorCode::PermDenied => Err(error),
@@ -110,7 +185,7 @@ fn is_frontmost(app: &crate::tree::AXElement, deadline: Instant) -> Result<bool,
 fn focused_identity(
     app: &crate::tree::AXElement,
     pid: i32,
-    deadline: Instant,
+    deadline: Deadline,
 ) -> Result<Option<AxWindowIdentity>, AdapterError> {
     if !is_frontmost(app, deadline)? {
         return Ok(None);
@@ -147,7 +222,20 @@ fn focused_identity(
         Err(error) if crate::system::window::window_bridge::is_unavailable(&error) => None,
         Err(error) => return Err(error),
     };
+    if let Some(number) = number
+        && !window_is_listed(number)
+    {
+        tracing::debug!(pid, number, "focused window is not in the window inventory");
+        return Ok(None);
+    }
     Ok(Some((title, number)))
+}
+
+fn window_is_listed(number: i64) -> bool {
+    crate::system::window::cg_window_exact::window_is_listed(number)
+        .ok()
+        .flatten()
+        .unwrap_or(true)
 }
 
 fn is_transient_surface_role(role: &str) -> bool {
@@ -200,10 +288,28 @@ mod tests {
     }
 
     #[test]
+    fn only_windows_off_the_screen_are_named_to_the_accessibility_read() {
+        let mut shown = window(10, "w-1");
+        shown.state.visible = Some(true);
+        let mut hidden = window(10, "w-2");
+        hidden.state.visible = Some(false);
+        let mut unknown = window(10, "w-3");
+        unknown.state.visible = None;
+        let mut other_app = window(20, "w-4");
+        other_app.state.visible = Some(false);
+        let windows = [shown, hidden, unknown, other_app];
+
+        assert_eq!(
+            super::hidden_numbers(&windows, agent_desktop_core::ProcessId::new(10)),
+            vec![2, 3]
+        );
+    }
+
+    #[test]
     fn failed_pid_probe_keeps_unknown_window_selectable() {
         let mut windows = vec![window(10, "w-1"), window(20, "w-2")];
 
-        label_accessibility(&mut windows, |pid| {
+        label_accessibility(&mut windows, |pid, _| {
             if pid == 10 {
                 Ok(FxHashSet::default())
             } else {

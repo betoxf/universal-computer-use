@@ -29,6 +29,8 @@ pub struct SnapshotArgs {
     /// need to guess at guidance. Threaded into the request's observation
     /// mode.
     pub force_electron_a11y: bool,
+    /// Report only what changed since this snapshot of the same target.
+    pub since: Option<String>,
 }
 
 fn tree_options(args: &SnapshotArgs) -> crate::adapter::TreeOptions {
@@ -72,6 +74,14 @@ pub fn execute(
         super::surface_scope::reject_root_with_surface("snapshot", Some(root), args.surface)?;
         validate_ref_id(root)?;
     }
+    if let Some(since) = args.since.as_deref() {
+        crate::refs::validate_snapshot_id(since)?;
+        if args.root_ref.is_some() || context.wait_selector().is_some() {
+            return Err(AppError::invalid_input(
+                "--since cannot be combined with --root, --wait-for or --wait-for-gone",
+            ));
+        }
+    }
 
     adapter.check_surface_support(args.surface)?;
 
@@ -103,19 +113,32 @@ pub fn execute(
         );
     }
 
+    let baseline = args
+        .since
+        .as_deref()
+        .map(|since| {
+            let store = crate::refs::refs_store::RefStore::for_session(context.session_id())?;
+            snapshot::since::Baseline::load(&store, since)
+        })
+        .transpose()?;
     let result = snapshot::run_with_context(
         adapter,
         &opts,
         &snapshot::SnapshotTarget {
             app_name: args.app.as_deref(),
             window_id: args.window_id.as_deref(),
+            since: baseline.as_ref(),
         },
         context,
         args.timeout_ms
             .unwrap_or(snapshot::DEFAULT_SNAPSHOT_TIMEOUT_MS),
     )?;
 
-    format_result(result)
+    let mut body = snapshot_body(&result, None, None, baseline.is_none())?;
+    if let Some(baseline) = &baseline {
+        baseline.apply(&result, &mut body);
+    }
+    Ok(body)
 }
 
 fn format_result(result: snapshot::SnapshotResult) -> Result<Value, AppError> {
@@ -127,8 +150,18 @@ pub(crate) fn format_snapshot_fields(
     elapsed_ms: Option<u128>,
     matched_selector: Option<&str>,
 ) -> Result<Value, AppError> {
+    snapshot_body(result, elapsed_ms, matched_selector, true)
+}
+
+/// The snapshot envelope; `with_tree` is false when the caller replaces the
+/// tree with a delta, so the full tree is never serialized.
+fn snapshot_body(
+    result: &snapshot::SnapshotResult,
+    elapsed_ms: Option<u128>,
+    matched_selector: Option<&str>,
+    with_tree: bool,
+) -> Result<Value, AppError> {
     let ref_count = result.refmap.len();
-    let tree = serde_json::to_value(&result.tree)?;
 
     tracing::debug!(refs = ref_count, "tree: snapshot complete");
 
@@ -136,9 +169,11 @@ pub(crate) fn format_snapshot_fields(
         "app": result.owner.app_name(),
         "ref_count": ref_count,
         "snapshot_id": result.snapshot_id,
-        "complete": result.complete,
-        "tree": tree
+        "complete": result.complete && result.identity_unproven.is_none(),
     });
+    if with_tree {
+        body["tree"] = serde_json::to_value(&result.tree)?;
+    }
     if let Some(window) = result.owner.window() {
         body["window"] = json!({ "id": window.id, "title": window.title });
     }
@@ -146,8 +181,9 @@ pub(crate) fn format_snapshot_fields(
         body["truncated"] = json!(true);
         body["nodes_observed"] = json!(result.nodes_observed);
     }
-    if result.identity_unproven.is_some() {
+    if let Some(reason) = &result.identity_unproven {
         body["identity_unproven"] = json!(true);
+        body["identity_unproven_reason"] = json!(reason);
     }
     if let Some(ms) = elapsed_ms {
         body["elapsed_ms"] = json!(ms);
@@ -161,3 +197,7 @@ pub(crate) fn format_snapshot_fields(
 #[cfg(test)]
 #[path = "snapshot_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "snapshot_since_tests.rs"]
+mod since_tests;

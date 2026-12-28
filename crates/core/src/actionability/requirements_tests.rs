@@ -86,3 +86,41 @@ fn keyboard_and_focus_actions_skip_irrelevant_geometry_checks() {
         assert!(!requirements.receives_events);
     }
 }
+
+#[test]
+fn scroll_to_needs_no_stable_bounds_because_it_moves_the_element() {
+    let requirements = ActionabilityRequirements::for_action(&Action::ScrollTo);
+    assert!(!requirements.stable);
+    for delivery in [
+        PointerDelivery::Semantic,
+        PointerDelivery::Physical,
+        PointerDelivery::NotApplicable,
+    ] {
+        assert!(!requirements.requires_stability(delivery));
+    }
+}
+#[test]
+fn a_headed_non_pointer_action_needs_no_screen_bounds_once_its_capability_is_known() {
+    let toggle = ActionabilityRequirements::for_action(&Action::Toggle);
+    let advertised = [crate::actions::capability::TOGGLE.to_owned()];
+    for request in [
+        crate::ActionRequest::headless(Action::Toggle),
+        crate::ActionRequest::headed(Action::Toggle),
+    ] {
+        assert!(!toggle.requires_geometry(&request, &advertised));
+        assert!(toggle.requires_geometry(&request, &[]));
+    }
+}
+
+#[test]
+fn headed_semantic_delivery_needs_no_bounds_and_physical_delivery_does() {
+    let click = ActionabilityRequirements::for_action(&Action::Click);
+    let advertised = [crate::actions::capability::CLICK.to_owned()];
+    for request in [
+        crate::ActionRequest::headless(Action::Click),
+        crate::ActionRequest::headed(Action::Click),
+    ] {
+        assert!(click.delivered_without_pointer(&request, &advertised, PointerDelivery::Semantic));
+        assert!(!click.delivered_without_pointer(&request, &advertised, PointerDelivery::Physical));
+    }
+}

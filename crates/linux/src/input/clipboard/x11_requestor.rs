@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::thread::sleep;
 use std::time::Duration;
 
@@ -11,8 +12,8 @@ use x11rb::protocol::xproto::{
 use x11rb::rust_connection::RustConnection;
 use x11rb::{CURRENT_TIME, NONE};
 
-use super::release_gate::ReleaseGate;
-use super::x11_read::{Converted, Fault, Requestor};
+use super::x11_read::{Converted, Fault, Requestor, read_target};
+use crate::system::x11::stacking::bounded;
 use crate::system::x11::{self, fault_of_connect};
 
 const POLL_PAUSE: Duration = Duration::from_millis(1);
@@ -42,8 +43,8 @@ fn atom(connection: &RustConnection, name: &str) -> Result<u32, Fault> {
 
 impl X11Requestor {
     pub(crate) fn connect(display: &str) -> Result<Self, Fault> {
-        let (connection, screen) = x11::DisplayReader::connect(display)
-            .map_err(|error| Fault::Connect(fault_of_connect(&error)))?;
+        let (connection, screen) =
+            x11::connect(display).map_err(|error| Fault::Connect(fault_of_connect(&error)))?;
         let root = connection
             .setup()
             .roots
@@ -214,33 +215,43 @@ impl Requestor for X11Requestor {
 pub(crate) trait SelectionServer {
     fn owner(&self, display: &str, deadline: Deadline) -> Result<Option<u32>, Fault>;
     fn targets(&self, display: &str, deadline: Deadline) -> Result<Vec<String>, Fault>;
+    fn bytes(
+        &self,
+        display: &str,
+        target: &str,
+        deadline: Deadline,
+    ) -> Result<Option<Vec<u8>>, Fault>;
     fn release(&self, display: &str, deadline: Deadline) -> Result<(), Fault>;
 }
 
 pub(crate) struct X11Server;
 
-fn bounded<T: Send + 'static>(
-    deadline: Deadline,
-    work: impl FnOnce() -> Result<T, Fault> + Send + 'static,
-) -> Result<T, Fault> {
-    x11::start(work)
-        .finish(deadline)
-        .unwrap_or(Err(Fault::Timeout))
-}
-
 impl SelectionServer for X11Server {
     fn owner(&self, display: &str, deadline: Deadline) -> Result<Option<u32>, Fault> {
         let display = display.to_owned();
-        bounded(deadline, move || {
+        bounded(deadline, Err(Fault::Timeout), move || {
             Ok(X11Requestor::connect(&display)?.owner_window())
         })
     }
 
     fn targets(&self, display: &str, deadline: Deadline) -> Result<Vec<String>, Fault> {
         let display = display.to_owned();
-        bounded(deadline, move || {
+        bounded(deadline, Err(Fault::Timeout), move || {
             let mut requestor = X11Requestor::connect(&display)?;
             Ok(requestor.offered(deadline)?.unwrap_or_default())
+        })
+    }
+
+    fn bytes(
+        &self,
+        display: &str,
+        target: &str,
+        deadline: Deadline,
+    ) -> Result<Option<Vec<u8>>, Fault> {
+        let (display, target) = (display.to_owned(), target.to_owned());
+        bounded(deadline, Err(Fault::Timeout), move || {
+            let mut requestor = X11Requestor::connect(&display)?;
+            read_target(&mut requestor, &target, deadline)
         })
     }
 
@@ -248,7 +259,7 @@ impl SelectionServer for X11Server {
         let display = display.to_owned();
         let gate = Arc::new(ReleaseGate::default());
         let worker = Arc::clone(&gate);
-        let outcome = bounded(deadline, move || {
+        let outcome = bounded(deadline, Err(Fault::Timeout), move || {
             let requestor = X11Requestor::connect(&display)?;
             if !worker.commit() {
                 return Err(Fault::Timeout);
@@ -268,3 +279,42 @@ impl SelectionServer for X11Server {
         gate.settle(outcome)
     }
 }
+
+const PENDING: u8 = 0;
+const COMMITTED: u8 = 1;
+const CANCELLED: u8 = 2;
+
+/// Decides between a worker that releases the selection on its own thread and
+/// the caller that stops waiting for it. Whichever moves the gate first wins:
+/// a worker that finds the gate cancelled sends nothing, and a caller that
+/// finds it committed knows the release may already be on the wire.
+#[derive(Debug, Default)]
+pub(crate) struct ReleaseGate(AtomicU8);
+
+impl ReleaseGate {
+    pub(crate) fn commit(&self) -> bool {
+        self.0
+            .compare_exchange(PENDING, COMMITTED, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+
+    fn cancel(&self) -> bool {
+        self.0
+            .compare_exchange(PENDING, CANCELLED, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+
+    /// A failure that happened before the worker committed stays what it was.
+    /// A failure after it says only that the release may have been sent.
+    pub(crate) fn settle(&self, outcome: Result<(), Fault>) -> Result<(), Fault> {
+        match outcome {
+            Ok(()) => Ok(()),
+            Err(fault) if self.cancel() => Err(fault),
+            Err(_) => Err(Fault::MutationUnconfirmed),
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "release_gate_tests.rs"]
+mod tests;

@@ -1,5 +1,6 @@
 pub(crate) mod clipboard_content;
 pub(crate) mod clipboard_format;
+pub(crate) mod dedup_stable;
 pub(crate) mod direction;
 pub(crate) mod drag_params;
 pub(crate) mod key_combo;
@@ -9,3 +10,5 @@ pub(crate) mod mouse_click_count;
 pub(crate) mod mouse_event;
 pub(crate) mod mouse_event_kind;
 pub(crate) mod pointer_observation;
+pub(crate) mod text_chunk_progress;
+pub(crate) mod window_point;

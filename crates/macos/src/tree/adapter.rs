@@ -59,12 +59,21 @@ impl ObservationOps for MacOSAdapter {
         crate::tree::resolve::retained::tokens_available()
     }
 
+    fn validate_saved_ref_context(
+        &self,
+        entry: &RefEntry,
+        _observed_token: Option<&str>,
+    ) -> Result<(), AdapterError> {
+        crate::tree::resolve::retained::refuse_untagged_token(entry)
+    }
+
     fn resolve_locator_anchor(
         &self,
         entry: &RefEntry,
+        base: Option<&NativeHandle>,
         deadline: Deadline,
     ) -> Result<NativeHandle, AdapterError> {
-        crate::tree::resolve::resolve_locator_anchor_with_deadline(entry, deadline)
+        crate::tree::resolve::resolve_locator_anchor_with_deadline(entry, base, deadline)
     }
 
     fn list_windows(
@@ -72,38 +81,23 @@ impl ObservationOps for MacOSAdapter {
         filter: &WindowFilter,
         deadline: Deadline,
     ) -> Result<Vec<WindowInfo>, AdapterError> {
-        crate::system::app::app_inventory::list_windows_until(
-            filter,
-            crate::tree::locator_deadline::from_operation(deadline)?,
-        )
+        crate::system::app::app_inventory::list_windows_until(filter, deadline)
     }
 
-    fn list_apps(&self, deadline: Deadline) -> Result<Vec<AppInfo>, AdapterError> {
-        crate::system::app::app_inventory::list_apps_complete_until(
-            crate::tree::locator_deadline::from_operation(deadline)?,
-        )
-    }
-
-    fn list_apps_inventory(
+    fn window_by_id(
         &self,
+        id: &str,
+        deadline: Deadline,
+    ) -> Result<Option<WindowInfo>, AdapterError> {
+        crate::system::window::window_inventory::window_by_id_until(id, deadline)
+    }
+
+    fn query_app_inventory(
+        &self,
+        query: agent_desktop_core::AppInventoryQuery<'_>,
         deadline: Deadline,
     ) -> Result<agent_desktop_core::AppInventory, AdapterError> {
-        crate::system::app::app_inventory::list_apps_inventory_until(
-            crate::tree::locator_deadline::from_operation(deadline)?,
-        )
-    }
-
-    fn list_apps_scoped(
-        &self,
-        name: &str,
-        bundle_id: Option<&str>,
-        deadline: Deadline,
-    ) -> Result<Vec<AppInfo>, AdapterError> {
-        crate::system::app::app_inventory::list_apps_scoped_until(
-            name,
-            bundle_id,
-            crate::tree::locator_deadline::from_operation(deadline)?,
-        )
+        crate::system::app::app_inventory::query_until(query, deadline)
     }
 
     fn resolve_shell_surface(
@@ -111,10 +105,7 @@ impl ObservationOps for MacOSAdapter {
         surface: agent_desktop_core::SnapshotSurface,
         deadline: Deadline,
     ) -> Result<WindowInfo, AdapterError> {
-        crate::tree::shell_surface::resolve_surface(
-            surface,
-            crate::tree::locator_deadline::from_operation(deadline)?,
-        )
+        crate::tree::shell_surface::resolve_surface(surface, deadline)
     }
 
     fn list_surfaces(
@@ -123,10 +114,62 @@ impl ObservationOps for MacOSAdapter {
         deadline: Deadline,
     ) -> Result<Vec<SurfaceInfo>, AdapterError> {
         let identity = crate::system::process::process_identity::require_core(&process)?;
-        crate::tree::surface_inventory::list_surfaces_for_process(
-            identity,
-            crate::tree::locator_deadline::from_operation(deadline)?,
-        )
+        crate::tree::surface_inventory::list_surfaces_for_process(identity, deadline)
+    }
+
+    fn surface_window(
+        &self,
+        app: &AppInfo,
+        surface: agent_desktop_core::SnapshotSurface,
+        deadline: Deadline,
+    ) -> Result<Option<WindowInfo>, AdapterError> {
+        crate::tree::surface_window::surface_window_for_app(app, surface, deadline)
+    }
+
+    fn recorded_surface_window(
+        &self,
+        process: agent_desktop_core::ProcessIdentity,
+        window_id: &str,
+        surface: agent_desktop_core::SnapshotSurface,
+        deadline: Deadline,
+    ) -> Result<Option<WindowInfo>, AdapterError> {
+        crate::tree::surface_window::recorded_surface_window(process, window_id, surface, deadline)
+    }
+
+    fn surfaces_raised_by(
+        &self,
+        process: agent_desktop_core::ProcessIdentity,
+        raised_by: &NativeHandle,
+        deadline: Deadline,
+    ) -> Result<Vec<SurfaceInfo>, AdapterError> {
+        let mut anchored = Vec::new();
+        let mut window = None;
+        #[cfg(target_os = "macos")]
+        if let Ok(anchor) = ax_element(raised_by) {
+            window = crate::tree::surface_read::element(anchor, "AXWindow", deadline)
+                .ok()
+                .flatten();
+            if window.is_none() && crate::tree::shell_surface::is_status_item(anchor, deadline) {
+                return crate::tree::shell_surface::raised_surfaces_for_status_item(
+                    anchor, process, deadline,
+                );
+            }
+            crate::tree::surface_inventory::collect_anchored_surfaces(
+                anchor,
+                deadline,
+                &mut anchored,
+            );
+        }
+        let inventory = match window {
+            Some(window) => crate::system::process::process_identity::require_core(&process)
+                .and_then(|identity| {
+                    crate::tree::surface_inventory::list_surfaces_in_window(
+                        identity, &window, deadline,
+                    )
+                }),
+            None => self.list_surfaces(process, deadline),
+        };
+        crate::tree::surface_inventory::with_anchored(inventory, anchored)
     }
 
     fn hit_test(
@@ -152,6 +195,19 @@ impl ObservationOps for MacOSAdapter {
         }
         #[cfg(not(target_os = "macos"))]
         Err(AdapterError::not_supported("get_live_value"))
+    }
+
+    fn get_element_url(
+        &self,
+        handle: &NativeHandle,
+        deadline: Deadline,
+    ) -> Result<Option<String>, AdapterError> {
+        #[cfg(target_os = "macos")]
+        {
+            crate::tree::surface_url::url(ax_element(handle)?, deadline)
+        }
+        #[cfg(not(target_os = "macos"))]
+        Err(AdapterError::not_supported("get_element_url"))
     }
 
     fn get_live_state(
@@ -186,22 +242,6 @@ impl ObservationOps for MacOSAdapter {
         Ok(None)
     }
 
-    fn get_live_actions(
-        &self,
-        handle: &NativeHandle,
-        deadline: Deadline,
-    ) -> Result<Option<Vec<String>>, AdapterError> {
-        #[cfg(target_os = "macos")]
-        {
-            Ok(Some(crate::actions::post_state::read_live_actions(
-                ax_element(handle)?,
-                deadline,
-            )?))
-        }
-        #[cfg(not(target_os = "macos"))]
-        Err(AdapterError::not_supported("get_live_actions"))
-    }
-
     fn get_insertion_caret(
         &self,
         handle: &NativeHandle,
@@ -230,6 +270,14 @@ impl ObservationOps for MacOSAdapter {
         crate::tree::properties::text_insertion::focused_insertion_caret(pid, deadline)
     }
 
+    fn read_effect_witness(
+        &self,
+        handle: &NativeHandle,
+        deadline: Deadline,
+    ) -> Result<agent_desktop_core::EffectWitness, AdapterError> {
+        crate::actions::effect_witness::read(ax_element(handle)?, deadline)
+    }
+
     fn get_live_element(
         &self,
         handle: &NativeHandle,
@@ -250,15 +298,25 @@ impl ObservationOps for MacOSAdapter {
     ) -> Result<Option<Rect>, AdapterError> {
         #[cfg(target_os = "macos")]
         {
-            crate::tree::element_bounds::read_bounds_with_deadline(
-                ax_element(handle)?,
-                crate::tree::locator_deadline::from_operation(deadline)?,
-            )
+            crate::tree::element_bounds::read_bounds_with_deadline(ax_element(handle)?, deadline)
         }
         #[cfg(not(target_os = "macos"))]
         {
             let _ = handle;
             Err(AdapterError::not_supported("get_element_bounds"))
         }
+    }
+
+    fn session_availability(&self) -> Option<agent_desktop_core::SessionAvailability> {
+        Some(crate::system::permissions::session_availability())
+    }
+
+    fn explain_failure(&self, error: AdapterError) -> AdapterError {
+        crate::system::permissions::explain_failure(error)
+    }
+
+    fn app_is_frontmost(&self, pid: u32, deadline: Deadline) -> Option<bool> {
+        let pid = i32::try_from(pid).ok()?;
+        crate::system::focus::is_app_frontmost(pid, deadline).ok()
     }
 }

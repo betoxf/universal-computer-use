@@ -287,20 +287,20 @@ fn explicit_trace_appends_are_cross_process_atomic_with_one_meta() {
         "agent-desktop-cross-process-trace-{}.jsonl",
         crate::refs::new_snapshot_id()
     ));
-    let mut children = Vec::new();
-    for _ in 0..2 {
-        children.push(
+    let children: Vec<_> = (0..2)
+        .map(|_| {
             std::process::Command::new(std::env::current_exe().unwrap())
-                .arg("--exact")
-                .arg("trace::tests::cross_process_writer_helper")
-                .arg("--nocapture")
+                .args(["cross_process_writer_helper", "--nocapture"])
                 .env("AGENT_DESKTOP_TRACE_HELPER_PATH", &path)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
                 .spawn()
-                .unwrap(),
-        );
-    }
-    for child in &mut children {
-        assert!(child.wait().unwrap().success());
+                .unwrap()
+        })
+        .collect();
+    for child in children {
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{}", output.stderr.escape_ascii());
     }
 
     let body = fs::read_to_string(&path).unwrap();
@@ -364,4 +364,37 @@ fn oversized_event_is_rejected_before_line_allocation() {
     assert_eq!(error.code(), "INVALID_ARGS");
     assert!(fs::metadata(&path).unwrap().len() < MAX_TRACE_EVENT_BYTES as u64);
     fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn the_trace_writer_redacts_credential_shaped_fields_before_they_reach_the_file() {
+    let _home = HomeGuard::new();
+    let path = std::env::temp_dir().join(format!(
+        "agent-desktop-trace-redact-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let config = TraceConfig::build(Some(path.clone()), None, true).unwrap();
+
+    config
+        .emit(
+            "command.end",
+            None,
+            json!({
+                "error": { "details": {
+                    "authorization": "Bearer hunter2",
+                    "requestHeaders": { "X-Api-Key": "hunter2", "Cookie": "sid=hunter2" },
+                    "privateKey": "hunter2",
+                    "keyboard": "us"
+                } }
+            }),
+        )
+        .unwrap();
+
+    let written = fs::read_to_string(&path).unwrap();
+    let _ = fs::remove_file(&path);
+    assert!(!written.contains("hunter2"), "{written}");
+    assert!(written.contains("\"keyboard\":\"us\""), "{written}");
 }

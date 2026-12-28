@@ -1,9 +1,11 @@
 use agent_desktop_core::{AdapterError, RefEntry, SnapshotSurface};
 
 use super::resolve_read_context::ResolveReadContext;
+use crate::tree::application_windows::DuplicateWindows;
+use crate::tree::application_windows::NumberedLookup;
 use crate::tree::element_dedupe::push_unique;
 use crate::tree::properties::element::element_for_pid;
-use crate::tree::{AXElement, shell_surface::extras_menu_bar};
+use crate::tree::{AXElement, notification_center, shell_surface::extras_menu_bar};
 
 #[cfg(target_os = "macos")]
 pub(in crate::tree) fn candidate_roots(
@@ -19,30 +21,22 @@ pub(in crate::tree) fn candidate_roots(
         return source_surface_scoped_roots(&application, entry, context);
     }
     if source_window_scope_required(entry) && entry.source.source_window_id.is_some() {
-        return source_window_scoped_roots(&application, entry, context);
+        return source_window_scoped_roots(&application, entry, context, DuplicateWindows::KeepAll);
     }
     super::resolve_source_app::verify_source_application(&application, entry, context)?;
     if source_window_scope_required(entry) {
-        return source_window_scoped_roots(&application, entry, context);
+        return source_window_scoped_roots(&application, entry, context, DuplicateWindows::KeepAll);
     }
     if entry.source.is_process_rooted() {
         return Ok(vec![application]);
     }
 
     let mut roots = Vec::new();
-    let windows = read_root_array(&application, "AXWindows", context)?;
-    if windows.as_ref().is_some_and(|windows| !windows.is_empty()) {
-        add_array(&mut roots, windows);
-    } else {
-        add_optional_element(
-            &mut roots,
-            super::resolve_ax_read::read_element(&application, "AXFocusedWindow", deadline)?,
-        );
-        add_optional_element(
-            &mut roots,
-            super::resolve_ax_read::read_element(&application, "AXMainWindow", deadline)?,
-        );
+    let mut windows = read_windows(&application, context)?;
+    if windows.is_empty() {
+        windows = crate::tree::application_windows::read_current(&application, &windows, deadline)?;
     }
+    add_array(&mut roots, Some(windows));
     add_array(
         &mut roots,
         read_root_array(&application, "AXMenus", context)?,
@@ -67,7 +61,12 @@ fn source_surface_scoped_roots(
         SnapshotSurface::Sheet | SnapshotSurface::Popover | SnapshotSurface::Alert
             if entry.source.source_window_id.is_some() =>
         {
-            let scoped = match source_window_scoped_roots(application, entry, context) {
+            let scoped = match source_window_scoped_roots(
+                application,
+                entry,
+                context,
+                DuplicateWindows::Reject,
+            ) {
                 Ok(scoped) => scoped,
                 Err(error)
                     if error
@@ -110,6 +109,26 @@ fn source_surface_scoped_roots(
         SnapshotSurface::Alert => crate::tree::surfaces::alert_for_pid(pid, deadline)?,
         SnapshotSurface::Dock => Some(application.clone()),
         SnapshotSurface::MenuBarExtras => extras_menu_bar(pid, deadline)?,
+        SnapshotSurface::NotificationCenter => {
+            let window_id = entry.source.source_window_id.as_deref();
+            let Some(process) = entry.process.identity() else {
+                return Err(notification_center::panel_identity_error(window_id));
+            };
+            notification_center::verify_panel_process(&process, window_id, deadline)?;
+            let candidate = if window_id.is_some() {
+                source_window_scoped_roots(application, entry, context, DuplicateWindows::Reject)?
+                    .into_iter()
+                    .next()
+            } else {
+                notification_center::panel_window_for_pid(pid, deadline)?
+            };
+            if let Some(window) = &candidate
+                && !notification_center::is_panel_window(window, deadline)?
+            {
+                return Err(notification_center::panel_identity_error(window_id));
+            }
+            candidate
+        }
         _ => None,
     };
     let Some(root) = root else {
@@ -132,6 +151,7 @@ fn source_window_scoped_roots(
     application: &AXElement,
     entry: &RefEntry,
     context: &mut ResolveReadContext,
+    duplicates: DuplicateWindows,
 ) -> Result<Vec<AXElement>, AdapterError> {
     let deadline = context.deadline;
     if let Some(id) = entry.source.source_window_id.as_deref() {
@@ -159,74 +179,50 @@ fn source_window_scoped_roots(
             deadline,
         )?;
     }
-    let windows = read_root_array(application, "AXWindows", context)?.unwrap_or_default();
-    let window = if entry.source.source_window_id.is_some() {
-        window_by_number(&windows, entry, context)?
-    } else {
-        window_by_title(
-            &windows,
-            entry.source.source_window_title.as_deref(),
-            context,
-        )?
-    };
+    let windows = read_windows(application, context)?;
+    if entry.source.source_window_id.is_some() {
+        return windows_by_number(&windows, application, entry, duplicates, deadline);
+    }
+    let window = window_by_title(
+        &windows,
+        entry.source.source_window_title.as_deref(),
+        context,
+    )?;
     Ok(window.into_iter().collect())
 }
 
 #[cfg(target_os = "macos")]
-fn window_by_number(
-    windows: &[AXElement],
-    entry: &RefEntry,
+fn read_windows(
+    application: &AXElement,
     context: &mut ResolveReadContext,
-) -> Result<Option<AXElement>, AdapterError> {
-    let deadline = context.deadline;
-    let Some(source_window_number) = source_window_number(entry) else {
-        return Ok(None);
-    };
-    let mut bridge_unavailable = None;
-    let mut found = None;
-    let mut match_count = 0_usize;
-    for window in windows {
-        crate::tree::locator_deadline::remaining(deadline)?;
-        match crate::system::window::window_resolve::ax_window_id_with_deadline(window, deadline) {
-            Ok(Some(actual)) if actual == source_window_number => {
-                match_count += 1;
-                if found.is_none() {
-                    found = Some(window.clone());
-                }
-            }
-            Ok(_) => {}
-            Err(error) if crate::system::window::window_bridge::is_unavailable(&error) => {
-                bridge_unavailable = Some(error);
-                break;
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    if let Some(error) = bridge_unavailable {
-        return Err(error);
-    }
-    require_unique_window_number_match(match_count, source_window_number)?;
-    found
-        .map(Some)
-        .ok_or_else(|| window_bridge_miss_error(entry))
+) -> Result<Vec<AXElement>, AdapterError> {
+    Ok(read_root_array(application, "AXWindows", context)?.unwrap_or_default())
 }
 
 #[cfg(target_os = "macos")]
-pub(in crate::tree) fn require_unique_window_number_match(
-    match_count: usize,
-    window_number: i64,
-) -> Result<(), AdapterError> {
-    if match_count > 1 {
-        return Err(AdapterError::ambiguous_target(format!(
-            "Multiple AX windows matched verified CoreGraphics window w-{window_number}"
-        ))
-        .with_details(serde_json::json!({
-            "kind": "source_window_number_ambiguous",
-            "source_window_id": format!("w-{window_number}"),
-            "candidate_count": match_count,
-        })));
+fn windows_by_number(
+    windows: &[AXElement],
+    application: &AXElement,
+    entry: &RefEntry,
+    duplicates: DuplicateWindows,
+    deadline: agent_desktop_core::Deadline,
+) -> Result<Vec<AXElement>, AdapterError> {
+    let Some(number) = source_window_number(entry) else {
+        return Ok(Vec::new());
+    };
+    let pid = crate::system::process::process_identity::to_pid_t(entry.process.pid)?;
+    let matched = NumberedLookup {
+        app: application,
+        pid,
+        number,
+        duplicates,
+        deadline,
     }
-    Ok(())
+    .find(windows)?;
+    if matched.is_empty() {
+        return Err(window_bridge_miss_error(entry));
+    }
+    Ok(matched)
 }
 
 #[cfg(target_os = "macos")]
@@ -280,13 +276,6 @@ fn window_bridge_miss_error(entry: &RefEntry) -> AdapterError {
         "complete": false,
         "retryable": true,
     }))
-}
-
-#[cfg(target_os = "macos")]
-fn add_optional_element(roots: &mut Vec<AXElement>, element: Option<AXElement>) {
-    if let Some(element) = element {
-        push_unique(roots, element);
-    }
 }
 
 #[cfg(target_os = "macos")]

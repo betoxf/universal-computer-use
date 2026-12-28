@@ -7,9 +7,7 @@ use agent_desktop_core::system::process_state::ProcessState::{
 
 use super::{Observer, observe};
 use crate::system::process::liveness::Liveness::{self, Alive, Gone, Stopped};
-use crate::system::process::process_state_classify::Probe::{
-    self, Answered, TimedOut, Unavailable,
-};
+use crate::system::process::process_state::Probe::{self, Answered, TimedOut, Unavailable};
 
 struct Script {
     liveness: RefCell<VecDeque<Liveness>>,

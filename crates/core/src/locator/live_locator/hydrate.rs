@@ -1,6 +1,7 @@
+use super::incomplete_error::IncompleteLocator;
 use super::{LocatorResolution, ObservationRequest, ObservationRoot, ObservedNode, ObservedTree};
 use crate::{
-    AdapterError, AppError, ErrorCode, IdentityMatch, adapter::PlatformAdapter,
+    AdapterError, AppError, ErrorCode, IdentityMatch, RefEntryIdentity, adapter::PlatformAdapter,
     locator::LocatorQuery, refs::RefEntry, refs::RefMap,
 };
 use serde_json::json;
@@ -33,16 +34,19 @@ pub(super) fn selected_matches(
     observed: &ObservedTree,
 ) -> Result<(), AppError> {
     let deadline = request.deadline;
+    let anchor_query = query.without_subtree_predicates();
+    let query = &anchor_query;
     let proof = crate::refs::ref_capture_proof::CaptureProof::new(observed);
     let mut refmap = RefMap::new();
     for matched in &mut resolution.matches {
         ensure_remaining(deadline)?;
-        let preliminary = matched.entry.clone();
+        let mut preliminary = matched.entry.clone();
         let bounds_space = preliminary.geometry.bounds_space.unwrap_or_default();
         let has_identity = crate::refs::ref_identity::has_meaningful_identity(&preliminary);
         let has_bounds = preliminary.geometry.bounds_hash.is_some();
         let index = matched.document_order as usize;
-        let proven = proof.proves_node(&preliminary, index);
+        proof.prove_node(&mut preliminary, index);
+        let proven = preliminary.identity.proof.is_unique();
         tracing::debug!(
             role = preliminary.identity.role,
             path_len = preliminary.scope.path.len(),
@@ -54,12 +58,23 @@ pub(super) fn selected_matches(
             return Err(anchor_missing(&preliminary).into());
         }
         if matched.fully_observed {
-            let name = preliminary.identity.name.clone().unwrap_or_default();
+            let name = matched.data.name.clone();
             let value = preliminary.identity.value.clone();
             record_match(matched, preliminary, name, value, &mut refmap)?;
             continue;
         }
-        let handle = adapter.resolve_locator_anchor(&preliminary, deadline)?;
+        let handle = if preliminary.scope.chain.is_empty() {
+            adapter.resolve_locator_anchor(&preliminary, None, deadline)?
+        } else {
+            crate::refs::ref_scope_resolve::land_in_scope(
+                adapter,
+                &preliminary,
+                observed,
+                index,
+                deadline,
+                None,
+            )?
+        };
         ensure_remaining(deadline)?;
         let hydration_root = ObservationRoot::Element {
             handle: &handle,
@@ -69,15 +84,18 @@ pub(super) fn selected_matches(
         let mut hydrated = crate::tree::renderer_accessibility::observe_tree(
             adapter,
             hydration_root,
-            &ObservationRequest::selected_hydration(query, request, hydration_root, deadline)
-                .validate()?,
+            &ObservationRequest::selected_hydration(query, hydration_root, deadline).validate()?,
             None,
         )?;
         hydrated.stats.reads.counts.observation_attempts =
             hydrated.stats.reads.counts.observation_attempts.max(1);
         resolution.stats.merge_observation(&hydrated.stats);
         if hydrated.roots.len() != 1 {
-            return Err(evidence_incomplete(&hydrated, None, query, bounds_space).into());
+            return Err(
+                IncompleteLocator::SelectedEvidence(&hydrated, None, query, bounds_space)
+                    .error()
+                    .into(),
+            );
         }
         let root_index = hydrated.roots[0] as usize;
         let (entry, name, value, root_order, screen_bounds) = {
@@ -86,18 +104,32 @@ pub(super) fn selected_matches(
                 .get(root_index)
                 .ok_or_else(|| AdapterError::internal("hydrated locator root is missing"))?;
             if !evidence_complete(query, node, bounds_space) {
-                return Err(evidence_incomplete(&hydrated, Some(node), query, bounds_space).into());
+                return Err(IncompleteLocator::SelectedEvidence(
+                    &hydrated,
+                    Some(node),
+                    query,
+                    bounds_space,
+                )
+                .error()
+                .into());
             }
+            let anchor = anchor_for_hydration(&preliminary, observed.nodes.get(index));
             if node.evidence.role.known().map(String::as_str)
                 != Some(preliminary.identity.role.as_str())
-                || !anchor_matches(&preliminary, node, proven)
+                || !anchor_matches(&anchor, node, proven)
             {
                 return Err(changed_during_hydration().into());
             }
-            let entry = RefEntry {
-                identity: preliminary.identity.clone(),
-                ..super::materialize::ref_entry(node, &hydrated.source, query)
+            let landed = super::materialize::ref_entry(node, &hydrated.source, query);
+            let mut entry = RefEntry {
+                identity: RefEntryIdentity {
+                    retained_object: landed.identity.retained_object.clone(),
+                    ..preliminary.identity.clone()
+                },
+                ..landed
             };
+            entry.scope.chain = preliminary.scope.chain.clone();
+            record_text_beside_grid_position(&mut entry, node);
             let name = node.evidence.name.meaningful_string().unwrap_or_default();
             let value = node.evidence.value.meaningful_string();
             let screen_bounds = super::materialize::screen_bounds(&node.evidence);
@@ -123,13 +155,39 @@ pub(super) fn selected_matches(
             if validation.meta.complete {
                 return Err(changed_during_hydration().into());
             }
-            return Err(query_incomplete(&validation).into());
+            return Err(IncompleteLocator::SelectedQuery(&validation).error().into());
         }
         matched.screen_bounds = screen_bounds.or(matched.screen_bounds);
         record_match(matched, entry, name, value, &mut refmap)?;
     }
     resolution.refmap = Some(refmap);
     Ok(())
+}
+
+/// A grid position says where a cell sits, not which cell it is, so every
+/// hydrated grid cell records the text hydration read beside its address.
+fn record_text_beside_grid_position(entry: &mut RefEntry, node: &ObservedNode) {
+    let positioned = entry
+        .identity
+        .native_id
+        .as_ref()
+        .is_some_and(|identifier| identifier.kind == crate::IdentifierKind::GridCell);
+    if !positioned {
+        return;
+    }
+    if entry.identity.name.is_none() {
+        entry.identity.name = crate::refs::ref_identity::recorded_name(
+            node.evidence.name.meaningful_string(),
+            node.evidence.identifiers.name_is_borrowed(),
+            entry.identity.native_id.as_ref(),
+        );
+    }
+    if entry.identity.value.is_none() {
+        entry.identity.value = node.evidence.value.meaningful_string();
+    }
+    if entry.identity.description.is_none() {
+        entry.identity.description = node.evidence.description.meaningful_string();
+    }
 }
 
 fn record_match(
@@ -187,6 +245,27 @@ pub(super) fn geometry_complete(
     }
 }
 
+/// Keeps a role-only grid-cell anchor from treating unread initial text as a
+/// blank cell before hydration reads and records that cell's text.
+fn anchor_for_hydration(preliminary: &RefEntry, initial: Option<&ObservedNode>) -> RefEntry {
+    let mut anchor = preliminary.clone();
+    let grid_text_unread = crate::refs::ref_identity::element_token(preliminary).is_some()
+        && preliminary
+            .identity
+            .native_id
+            .as_ref()
+            .is_some_and(|id| id.kind == crate::IdentifierKind::GridCell)
+        && initial.is_some_and(|node| {
+            node.evidence.name.is_unknown()
+                || node.evidence.value.is_unknown()
+                || node.evidence.description.is_unknown()
+        });
+    if grid_text_unread {
+        anchor.identity.native_id = None;
+    }
+    anchor
+}
+
 /// Whether the landed element is the one the anchored entry names.
 ///
 /// An entry the whole-window read proved unique must match the full predicate
@@ -195,6 +274,29 @@ pub(super) fn geometry_complete(
 /// alone. Every other entry, and a proven one that also records identity or
 /// geometry, keeps those comparisons too.
 fn anchor_matches(preliminary: &RefEntry, node: &ObservedNode, proven: bool) -> bool {
+    let saved_token = crate::refs::ref_identity::element_token(preliminary);
+    if saved_token.is_some_and(|saved| {
+        node.evidence
+            .identifiers
+            .element_token()
+            .is_some_and(|live| {
+                crate::refs::ref_identity::tokens_match(preliminary, saved, live)
+                    == IdentityMatch::Match
+            })
+    }) {
+        return crate::refs::ref_identity::identity_match(
+            preliminary,
+            &node.evidence.name,
+            &node.evidence.value,
+            &node.evidence.description,
+            &node.evidence.identifiers,
+        ) == IdentityMatch::Match;
+    }
+    let mut untokened = preliminary.clone();
+    if saved_token.is_some() {
+        untokened.identity.retained_object = None;
+    }
+    let preliminary = &untokened;
     let geometry = &node.evidence.ref_evidence;
     let actual_bounds_hash = match preliminary.geometry.bounds_space.unwrap_or_default() {
         crate::BoundsSpace::Window => &geometry.window_bounds,
@@ -259,60 +361,6 @@ fn changed_during_hydration() -> AdapterError {
     )
     .with_suggestion("Retry the locator against the current accessibility tree")
     .with_disposition(crate::DeliverySemantics::not_delivered())
-}
-
-fn query_incomplete(validation: &LocatorResolution) -> AdapterError {
-    let deterministic = super::resolve::has_deterministic_limit(&validation.stats);
-    AdapterError::timeout("Selected locator query could not be revalidated")
-        .with_suggestion("Retry against a stable subtree or use a narrower locator")
-        .with_details(json!({
-            "kind": if deterministic {
-                "locator_selected_query_budget_limit"
-            } else {
-                "locator_selected_query_incomplete"
-            },
-            "retryable": !deterministic,
-            "selection_complete": validation.meta.selection_complete,
-            "observed_matches": validation.meta.total_matches,
-            "query_stats": &validation.stats,
-        }))
-        .with_disposition(crate::DeliverySemantics::not_delivered())
-}
-
-fn evidence_incomplete(
-    tree: &ObservedTree,
-    node: Option<&ObservedNode>,
-    query: &LocatorQuery,
-    space: crate::BoundsSpace,
-) -> AdapterError {
-    AdapterError::timeout("Selected locator evidence was incomplete")
-        .with_details(json!({
-            "kind": "locator_selected_evidence_incomplete",
-            "retryable": true,
-            "structurally_complete": tree.structurally_complete,
-            "root_count": tree.roots.len(),
-            "required": {
-                "name": query.identity.name.is_some(),
-                "description": query.identity.description.is_some(),
-                "value": query.identity.value.is_some(),
-                "identifiers": query.identity.native_id.is_some(),
-                "states": true,
-                "bounds": true,
-                "actions": true,
-            },
-            "unknown": node.map(|node| json!({
-                "role": node.evidence.role.is_unknown(),
-                "name": node.evidence.name.is_unknown(),
-                "description": node.evidence.description.is_unknown(),
-                "value": node.evidence.value.is_unknown(),
-                "identifiers": !node.evidence.identifiers.is_complete(),
-                "states": node.evidence.states.is_unknown(),
-                "bounds": !geometry_complete(&node.evidence.ref_evidence, space),
-                "actions": node.evidence.ref_evidence.available_actions.is_unknown(),
-            })),
-            "query_stats": &tree.stats,
-        }))
-        .with_disposition(crate::DeliverySemantics::not_delivered())
 }
 
 #[cfg(test)]

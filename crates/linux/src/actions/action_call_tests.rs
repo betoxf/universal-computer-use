@@ -1,7 +1,7 @@
 use agent_desktop_core::{Deadline, NativeHandle};
 
 use super::*;
-use crate::actions::context::Target;
+use crate::actions::call::Target;
 use crate::system::SharedBus;
 use crate::tree::AtspiElement;
 
@@ -30,6 +30,7 @@ fn an_empty_name_list_is_absent_and_sends_nothing() {
     let handle = NativeHandle::new(element.clone());
     let target = Target {
         bus: &bus,
+        caps: crate::actions::call::test_caps(),
         handle: &handle,
         element: &element,
         deadline: Deadline::after(1_000).expect("a deadline builds"),

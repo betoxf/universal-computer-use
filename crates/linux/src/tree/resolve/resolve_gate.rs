@@ -1,13 +1,15 @@
+use crate::system::process::process_instance::{contradicts_run, same_run};
 use agent_desktop_core::refs::resolve_errors::identity_unknown_error;
 use agent_desktop_core::{AdapterError, RefEntry};
 
-use super::resolve_errors::{app_exited, owner_unreachable, window_replaced, window_unverifiable};
+use super::resolve_errors::{
+    app_exited, owner_unreachable, process_identity_unproven, window_replaced, window_unverifiable,
+};
+use crate::system::bus::window_id;
 use crate::system::process::process_lookup::Lookup;
-use crate::system::window::window_id;
 use crate::tree::AtspiElement;
-use crate::tree::element::ancestry;
+use crate::tree::properties::absence::Failure;
 use crate::tree::properties::absence::failure;
-use crate::tree::properties::failure::Failure;
 
 /// The window a ref was taken in, as its stored evidence names it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,6 +36,7 @@ pub(crate) fn stored_window(entry: &RefEntry) -> Result<StoredWindow, AdapterErr
         .as_deref()
         .filter(|instance| !instance.is_empty())
         .ok_or_else(window_unverifiable)?;
+    crate::system::process::foreign::adopt(entry.process.pid.get(), Some(instance));
     Ok(StoredWindow {
         bus,
         path,
@@ -53,9 +56,11 @@ impl StoredWindow {
 
     /// The window root, its own frame, at the address the id was made from.
     pub(crate) fn frame(&self) -> AtspiElement {
-        let mut frame = AtspiElement::new(self.bus.as_str(), self.path.as_str(), self.pid);
-        frame.set_ancestry(ancestry::of_root(&frame));
-        frame
+        crate::tree::menu::observe_menu::rooted(&AtspiElement::new(
+            self.bus.as_str(),
+            self.path.as_str(),
+            self.pid,
+        ))
     }
 
     /// Checks the process the window id points at is the one the ref was taken
@@ -71,8 +76,11 @@ impl StoredWindow {
         match live {
             Lookup::Gone => Err(app_exited()),
             Lookup::Unreadable => Err(identity_unknown_error(entry)),
-            Lookup::Found(facts) if facts.instance == self.instance => Ok(()),
-            Lookup::Found(_) => Err(window_replaced()),
+            Lookup::Found(facts) if same_run(&facts.instance, &self.instance) => Ok(()),
+            Lookup::Found(facts) if contradicts_run(&facts.instance, &self.instance) => {
+                Err(window_replaced())
+            }
+            Lookup::Found(_) => Err(process_identity_unproven()),
         }
     }
 

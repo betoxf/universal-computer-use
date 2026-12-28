@@ -2,10 +2,26 @@ use super::{ReadOptions, read_merged};
 use std::fs;
 use std::io::Write;
 
-fn directory() -> std::path::PathBuf {
+struct ScratchDirectory(std::path::PathBuf);
+
+impl std::ops::Deref for ScratchDirectory {
+    type Target = std::path::Path;
+
+    fn deref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for ScratchDirectory {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn directory() -> ScratchDirectory {
     let path = std::env::temp_dir().join(format!("trace-input-{}", crate::refs::new_snapshot_id()));
     crate::storage::private_file_parent::ensure_private(&path).unwrap();
-    path
+    ScratchDirectory(path)
 }
 
 #[test]
@@ -52,14 +68,19 @@ fn fifo_segment_is_rejected_instead_of_read_as_a_trace() {
             ])
             .env(CHILD, "1")
             .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
             .spawn()
             .unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
-            if let Some(status) = child.try_wait().unwrap() {
+            if child.try_wait().unwrap().is_some() {
                 let output = child.wait_with_output().unwrap();
                 let stdout = String::from_utf8(output.stdout).unwrap();
-                assert!(status.success(), "{stdout}");
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(
+                    output.status.success(),
+                    "stdout: {stdout}\nstderr: {stderr}"
+                );
                 assert!(stdout.contains("test result: ok. 1 passed;"), "{stdout}");
                 return;
             }
@@ -101,7 +122,7 @@ fn session_writer_preserves_readability_at_aggregate_byte_limit() {
     }
     file.write_all(&vec![b'\n'; target - written]).unwrap();
     drop(file);
-    let writer = crate::trace::TraceConfig::build(None, Some(dir.clone()), true).unwrap();
+    let writer = crate::trace::TraceConfig::build(None, Some(dir.to_path_buf()), true).unwrap();
     let error = {
         let _clock = crate::wait::deadline::VirtualClock::freeze();
         writer
@@ -128,7 +149,7 @@ fn session_writer_preserves_readability_at_aggregate_event_limit() {
         writeln!(file, r#"{{"event":"a","ts_ms":1}}"#).unwrap();
     }
     drop(file);
-    let writer = crate::trace::TraceConfig::build(None, Some(dir.clone()), true).unwrap();
+    let writer = crate::trace::TraceConfig::build(None, Some(dir.to_path_buf()), true).unwrap();
     let error = {
         let _clock = crate::wait::deadline::VirtualClock::freeze();
         writer
@@ -153,7 +174,7 @@ fn session_writer_stops_before_creating_an_excess_segment() {
     for id in 1..=4094 {
         fs::File::create(dir.join(format!("{id}-1.jsonl"))).unwrap();
     }
-    let writer = crate::trace::TraceConfig::build(None, Some(dir.clone()), true).unwrap();
+    let writer = crate::trace::TraceConfig::build(None, Some(dir.to_path_buf()), true).unwrap();
     let error = writer
         .emit("last", None, serde_json::json!({}))
         .unwrap_err();
@@ -189,18 +210,31 @@ fn concurrent_session_writers_share_the_remaining_event_budget() {
         writeln!(file, r#"{{"event":"a","ts_ms":1}}"#).unwrap();
     }
     drop(file);
-    let writer = crate::trace::TraceConfig::build(None, Some(dir.clone()), true).unwrap();
+    let writer = crate::trace::TraceConfig::build(None, Some(dir.to_path_buf()), true).unwrap();
     writer.emit("parent", None, serde_json::json!({})).unwrap();
     let mut children = Vec::new();
     for _ in 0..2 {
-        children.push(std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "trace::trace_read::input_tests::concurrent_session_writers_share_the_remaining_event_budget"])
-            .env(CHILD, &dir).stdout(std::process::Stdio::piped()).spawn().unwrap());
+        children.push(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "trace::trace_read::input_tests::concurrent_session_writers_share_the_remaining_event_budget",
+                ])
+                .env(CHILD, &*dir)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
     }
     for child in children {
         let output = child.wait_with_output().unwrap();
         let stdout = String::from_utf8(output.stdout).unwrap();
-        assert!(output.status.success(), "{stdout}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "stdout: {stdout}\nstderr: {stderr}"
+        );
         assert!(stdout.contains("test result: ok. 1 passed;"), "{stdout}");
     }
     let trace = read_merged(&dir, &ReadOptions::default()).unwrap();
@@ -218,7 +252,7 @@ fn concurrent_session_writers_share_the_remaining_event_budget() {
 #[test]
 fn interrupted_recording_ledger_stops_writes_without_losing_recorded_events() {
     let dir = directory();
-    let writer = crate::trace::TraceConfig::build(None, Some(dir.clone()), true).unwrap();
+    let writer = crate::trace::TraceConfig::build(None, Some(dir.to_path_buf()), true).unwrap();
     writer.emit("before", None, serde_json::json!({})).unwrap();
     fs::write(dir.join(".trace-usage.json"), b"[").unwrap();
     assert!(writer.emit("after", None, serde_json::json!({})).is_err());

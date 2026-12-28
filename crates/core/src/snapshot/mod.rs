@@ -1,11 +1,10 @@
 use crate::{
-    AccessibilityNode, AppError, SnapshotOwner, WindowInfo,
+    AccessibilityNode, AppError, SnapshotOwner,
     adapter::{PlatformAdapter, TreeOptions},
     context::CommandContext,
     refs::RefMap,
     refs::ref_alloc::{self, RefAllocConfig},
-    refs::ref_alloc_options::RefAllocOptions,
-    refs::ref_alloc_scope::RefAllocScope,
+    refs::ref_alloc_config::{RefAllocOptions, RefAllocScope},
     refs::refs_store::RefStore,
     trace::trace_artifacts,
 };
@@ -25,12 +24,12 @@ pub struct SnapshotResult {
 }
 
 impl SnapshotResult {
-    pub(crate) fn save_refmap(&self, store: &RefStore) -> Result<String, AppError> {
-        if self.complete {
-            store.save_new_snapshot(&self.refmap)
-        } else {
-            store.save_new_snapshot_detached(&self.refmap)
-        }
+    pub(crate) fn save_refmap(
+        &self,
+        store: &RefStore,
+        baseline: Option<&[u8]>,
+    ) -> Result<String, AppError> {
+        store.save_new_snapshot_with_baseline(&self.refmap, baseline, !self.complete)
     }
 
     pub(crate) fn bind_snapshot_id(&mut self, snapshot_id: String) {
@@ -48,7 +47,64 @@ pub fn build(
 ) -> Result<SnapshotResult, AppError> {
     let owners =
         surface_target::resolve_owners(adapter, app_name, window_id, opts.surface, deadline)?;
-    build_for_owners(adapter, opts, owners, deadline)
+    let target = SnapshotTarget {
+        app_name,
+        window_id,
+        since: None,
+    };
+    build_with_menu_owner(adapter, opts, &target, owners, deadline, false)
+}
+
+/// Builds for `owners`. A menu belongs to the application and not to the
+/// window picked by focus, so when an unpinned capture finds no open menu in
+/// that window, the adapter is asked which window holds one and the capture
+/// is built there.
+fn build_with_menu_owner(
+    adapter: &dyn PlatformAdapter,
+    opts: &TreeOptions,
+    target: &SnapshotTarget,
+    owners: Vec<SnapshotOwner>,
+    deadline: crate::Deadline,
+    visible_rows: bool,
+) -> Result<SnapshotResult, AppError> {
+    let surface = opts.surface;
+    use crate::SnapshotSurface;
+    let pinned_app = owners.first().map(|owner| match owner {
+        SnapshotOwner::Application(app) => app.clone(),
+        SnapshotOwner::Window(window) => crate::AppInfo {
+            name: window.app.clone(),
+            pid: window.pid,
+            bundle_id: None,
+            process_instance: window.process_instance.clone(),
+            presentation: None,
+            aliases: Vec::new(),
+        },
+    });
+    match build_for_owners(adapter, opts, owners, deadline, visible_rows) {
+        Err(error)
+            if surface == SnapshotSurface::Menu
+                && target.window_id.is_none()
+                && surface_target::is_confirmed_surface_absence(&error, surface) =>
+        {
+            let owner = pinned_app.and_then(|app| {
+                adapter
+                    .surface_window(&app, surface, deadline)
+                    .ok()
+                    .flatten()
+            });
+            match owner {
+                Some(window) => build_for_owners(
+                    adapter,
+                    opts,
+                    vec![SnapshotOwner::Window(window)],
+                    deadline,
+                    visible_rows,
+                ),
+                None => Err(error),
+            }
+        }
+        built => built,
+    }
 }
 
 pub(crate) fn build_for_owners(
@@ -56,17 +112,21 @@ pub(crate) fn build_for_owners(
     opts: &TreeOptions,
     owners: Vec<SnapshotOwner>,
     deadline: crate::Deadline,
+    visible_rows: bool,
 ) -> Result<SnapshotResult, AppError> {
     let (owner, capture) = window_capture::first_surface_owner(owners, |owner| match owner {
         SnapshotOwner::Application(app) => {
-            window_capture::capture_application(adapter, opts, app, opts.surface, deadline)
+            window_capture::capture_application(adapter, opts, app, deadline, visible_rows)
         }
         SnapshotOwner::Window(window) => {
-            window_capture::capture_window(adapter, opts, window, deadline)
+            window_capture::capture_window(adapter, opts, window, deadline, visible_rows)
         }
     })?;
     let identity_unproven = capture.identity_unproven.clone();
-    let (raw_tree, complete, nodes_observed, observed) = capture.into_parts()?;
+    let (mut raw_tree, complete, nodes_observed, observed) = capture.into_parts()?;
+    if opts.skeleton {
+        grid_collapse::collapse_grids(&mut raw_tree);
+    }
     let capture_proof = crate::refs::ref_capture_proof::CaptureProof::new(&observed);
 
     let mut refmap = RefMap::new();
@@ -99,35 +159,6 @@ pub(crate) fn build_for_owners(
     })
 }
 
-pub(crate) fn resolve_window_for_surface(
-    adapter: &dyn PlatformAdapter,
-    app_name: Option<&str>,
-    window_id: Option<&str>,
-    surface: crate::SnapshotSurface,
-    deadline: crate::Deadline,
-) -> Result<WindowInfo, AppError> {
-    surface_target::resolve_window_for_surface(adapter, app_name, window_id, surface, deadline)
-}
-
-pub(crate) fn surface_windows(
-    adapter: &dyn PlatformAdapter,
-    app_name: Option<&str>,
-    window_id: Option<&str>,
-    surface: crate::SnapshotSurface,
-    deadline: crate::Deadline,
-) -> Result<Vec<WindowInfo>, AppError> {
-    surface_target::surface_windows(adapter, app_name, window_id, surface, deadline)
-}
-
-pub(crate) fn resolve_window(
-    adapter: &dyn PlatformAdapter,
-    app_name: Option<&str>,
-    window_id: Option<&str>,
-    deadline: crate::Deadline,
-) -> Result<WindowInfo, AppError> {
-    surface_target::resolve_window(adapter, app_name, window_id, deadline)
-}
-
 #[cfg(test)]
 pub fn run(
     adapter: &dyn PlatformAdapter,
@@ -141,6 +172,7 @@ pub fn run(
         &SnapshotTarget {
             app_name,
             window_id,
+            since: None,
         },
         &CommandContext::default(),
         DEFAULT_SNAPSHOT_TIMEOUT_MS,
@@ -152,6 +184,9 @@ pub fn run(
 pub struct SnapshotTarget<'a> {
     pub app_name: Option<&'a str>,
     pub window_id: Option<&'a str>,
+    /// A `--since` baseline the new snapshot must share a scope with. A
+    /// mismatch fails before anything is saved.
+    pub(crate) since: Option<&'a since::Baseline>,
 }
 
 /// The default snapshot observation deadline.
@@ -171,15 +206,38 @@ pub fn run_with_context(
     context: &CommandContext,
     timeout_ms: u64,
 ) -> Result<SnapshotResult, AppError> {
-    let mut result = build(
+    run_within(
         adapter,
         opts,
+        target,
+        context,
+        crate::Deadline::after(timeout_ms)?,
+    )
+}
+
+/// [`run_with_context`] spending from a deadline the caller already holds, so a
+/// command that goes on to probe elements keeps one budget for the whole run.
+pub fn run_within(
+    adapter: &dyn PlatformAdapter,
+    opts: &TreeOptions,
+    target: &SnapshotTarget,
+    context: &CommandContext,
+    deadline: crate::Deadline,
+) -> Result<SnapshotResult, AppError> {
+    let owners = surface_target::resolve_owners(
+        adapter,
         target.app_name,
         target.window_id,
-        crate::Deadline::after(timeout_ms)?,
+        opts.surface,
+        deadline,
     )?;
+    let mut result = build_with_menu_owner(adapter, opts, target, owners, deadline, true)?;
+    if let Some(baseline) = target.since {
+        baseline.check_scope(&result, opts)?;
+    }
     let store = RefStore::for_session(context.session_id())?;
-    let snapshot_id = result.save_refmap(&store)?;
+    let baseline = since::Baseline::capture(&result, opts);
+    let snapshot_id = result.save_refmap(&store, baseline.as_deref())?;
     trace_artifacts::copy_refmap_if_full(context, &store, &snapshot_id, &result.refmap)?;
     result.bind_snapshot_id(snapshot_id);
     emit_snapshot_saved(context, &result)?;
@@ -205,12 +263,16 @@ pub(crate) fn emit_snapshot_saved(
     })
 }
 
+pub(crate) mod drill_retry;
+pub(crate) mod grid_collapse;
 pub mod hints;
 pub(crate) mod ref_owner_observation;
+pub(crate) mod since;
 pub(crate) mod snapshot_owner;
 pub(crate) mod snapshot_ref;
 pub mod snapshot_surface;
 pub(crate) mod surface_target;
+pub(crate) use surface_target::{resolve_window, resolve_window_for_surface};
 #[cfg(test)]
 #[path = "snapshot_tests.rs"]
 mod tests;
@@ -239,3 +301,7 @@ mod window_tests;
 #[cfg(test)]
 #[path = "snapshot_surface_window_tests.rs"]
 mod surface_window_tests;
+
+#[cfg(test)]
+#[path = "snapshot_menu_owner_tests.rs"]
+mod menu_owner_tests;

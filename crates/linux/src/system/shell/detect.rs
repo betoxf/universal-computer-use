@@ -1,7 +1,7 @@
-use crate::system::shell::call_failure::CallFailure;
+use crate::system::shell::kinds::CallFailure;
 use std::future::Future;
 
-use agent_desktop_core::{AdapterError, Deadline, ErrorCode};
+use agent_desktop_core::{AdapterError, Deadline, DeliverySemantics, ErrorCode};
 use serde_json::json;
 use zbus::Connection;
 
@@ -108,7 +108,7 @@ pub(crate) fn detect(bus: &SharedBus, deadline: Deadline) -> Fact {
         let accessibility = bus
             .get(deadline)
             .map_err(|error| CallFailure::Transport(error.message))?;
-        within(deadline, super::registry::read(accessibility.inner()))
+        within(deadline, super::identity::read(accessibility.inner()))
             .map(|apps| pick_shell_app(&apps, *pid).is_some())
             .map_err(|error| CallFailure::Transport(error.message))
     });
@@ -123,13 +123,15 @@ fn daemon_fact_error(daemon: &Fact, server: Option<&str>) -> Result<(), AdapterE
             "The notification service is not the detected shell's own service",
         )
         .with_suggestion("Run the session with the shell's own notification service; another daemon cannot be proven to belong to it")
-        .with_details(json!({ "daemon": "unsupported", "detail": why, "server": server }))),
+        .with_details(json!({ "daemon": "unsupported", "detail": why, "server": server }))
+        .with_disposition(DeliverySemantics::not_delivered())),
         Fact::Absent(why) => Err(AdapterError::new(
             ErrorCode::PlatformNotSupported,
             "No notification service is running in this session",
         )
         .with_suggestion("Start a notification service implementing org.freedesktop.Notifications")
-        .with_details(json!({ "daemon": "absent", "detail": why }))),
+        .with_details(json!({ "daemon": "absent", "detail": why }))
+        .with_disposition(DeliverySemantics::not_delivered())),
         Fact::Unreadable(why) => Err(unreadable("notification service", why, "daemon")),
     }
 }

@@ -26,22 +26,23 @@ const ENABLE_BUDGET: Duration =
 const TEARDOWN_BUDGET: Duration = Duration::from_secs(4);
 
 /// The stale-generation sweep runs here — before the reach on the current
-/// name — rather than on the spawn path below. A sweep further down would miss
-/// the case that motivates it: both generations alive at once, the current one
-/// answering, so the reach returns `Delivered` and the spawn path is never
-/// taken while the earlier generation's window is still drawn.
+/// name — for `Enable` and `Disable`, and again just before spawning a new
+/// renderer on `Present` (which multi-agent sessions use without `Enable`).
+/// Running before the reach on `Enable` catches both generations alive at once;
+/// running before spawn on `Present` clears a retired per-agent renderer once
+/// without sweeping on every live command.
 ///
-/// It runs on `Disable` as well as `Enable`, because `broadcast` reaches the
-/// endpoints `discover` can name and a retired generation's pipe is not one of
-/// them. An operator ending a session means all of it; leaving the earlier
-/// generation's window drawn is the one outcome teardown must not produce.
+/// It names the control's agent so an upgrade clears that agent's own renderer
+/// of every retired generation. Ending a session means all of it: `broadcast`
+/// stops whatever discovery can name, and the sweep ends a retired renderer
+/// that refuses the control rather than only reporting it.
 pub(crate) fn update(control: &CursorOverlayControl) -> Result<(), AdapterError> {
     control.validate()?;
     let root = state_root()?;
     let budget = budget_for(control);
 
     if sweeps_retired_generations(control) {
-        retire::sweep(&root, control.session_id());
+        retire::sweep(&root, control.session_id(), control.agent_id());
     }
 
     if control.is_disable() {
@@ -58,6 +59,10 @@ pub(crate) fn update(control: &CursorOverlayControl) -> Result<(), AdapterError>
 
     if !framing::may_spawn(control) {
         return Ok(());
+    }
+
+    if !sweeps_retired_generations(control) {
+        retire::sweep(&root, control.session_id(), control.agent_id());
     }
 
     start_renderer(&name, control, budget)
@@ -215,10 +220,10 @@ mod imp {
         })?;
         if !image_identity::is_agent_desktop_image(&path) {
             let stem = image_identity::image_stem(&path).unwrap_or_default();
-            let wanted = image_identity::IMAGE_STEM;
+            let wanted = agent_desktop_core::RENDERER_IMAGE_STEM;
             return Err(
                 AdapterError::not_supported("update_cursor_overlay").with_platform_detail(format!(
-                    "the overlay renderer is only started from the {wanted} image, not '{stem}'"
+                    "the overlay renderer is only started from the {wanted} image or its npm platform name, not '{stem}'"
                 )),
             );
         }

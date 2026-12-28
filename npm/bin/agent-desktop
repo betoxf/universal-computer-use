@@ -3,7 +3,7 @@
 const { spawn } = require('child_process');
 const { existsSync, accessSync, chmodSync, lstatSync, writeFileSync, constants } = require('fs');
 const { isAbsolute, join } = require('path');
-const { platform, arch } = require('os');
+const { constants: osConstants, platform, arch } = require('os');
 const { LINUX_HELPER_NAME, MACOS_HELPER_NAME, releasedKeys, resolve } = require('../lib/platform');
 
 const binDir = __dirname;
@@ -16,8 +16,8 @@ function getBinaryName() {
 }
 
 const LAUNCHER_NOTICE = [
-  'agent-desktop: this command runs through the Node launcher because npm did not run the install script, which adds about 125 ms per call.',
-  'Allow it and reinstall to link the native binary: npm install -g agent-desktop --allow-scripts=agent-desktop. In a project, run npm install-scripts approve agent-desktop, then npm rebuild agent-desktop.',
+  'agent-desktop: this command runs through the Node launcher because the install script did not link the native binary, which adds about 125 ms per call.',
+  'Run npm rebuild agent-desktop to link it (add -g for a global install). If your package manager blocks install scripts, allow the script for agent-desktop first.',
 ].join('\n');
 
 // Reaching this launcher means postinstall never linked the native binary.
@@ -29,6 +29,94 @@ function noteLauncherOnce() {
     writeFileSync(join(binDir, `.launcher-notice-${version}`), '', { flag: 'wx' });
     process.stderr.write(`${LAUNCHER_NOTICE}\n`);
   } catch {}
+}
+
+/**
+ * Lifecycle of the native child, from the launcher's side.
+ *
+ *   starting          spawn called, no spawn event, no signal yet
+ *   starting_signaled a signal arrived before the spawn event
+ *   running           the child exists
+ *   stopping          a signal was forwarded, waiting for the child to exit
+ *   done              terminal: the launcher has decided how it ends
+ *
+ * Safety: the launcher finishes only after the child exits or fails to spawn,
+ * so it never leaves an orphan; it finishes at most once; it mirrors the
+ * child's exit code or signal; it forwards every signal it gets while the
+ * child may be alive and none after done. `FORWARDED_SIGNALS` is every
+ * terminating signal Node can catch on POSIX; the launcher registers none of
+ * them on Windows, where Node has no such signal events and the platform
+ * terminates the child through job objects instead.
+ */
+const STATE = {
+  STARTING: 'starting',
+  STARTING_SIGNALED: 'starting_signaled',
+  RUNNING: 'running',
+  STOPPING: 'stopping',
+  DONE: 'done',
+};
+const FORWARDED_SIGNALS = ['SIGHUP', 'SIGINT', 'SIGQUIT', 'SIGTERM'];
+const SPAWNED_STATE = {
+  [STATE.STARTING]: STATE.RUNNING,
+  [STATE.STARTING_SIGNALED]: STATE.STOPPING,
+};
+
+function transition(state, event) {
+  if (state === STATE.DONE) return { state, action: null };
+  const settled = state === STATE.STARTING || state === STATE.STARTING_SIGNALED;
+  switch (event.type) {
+    case 'spawn':
+      return { state: SPAWNED_STATE[state] ?? state, action: null };
+    case 'signal': {
+      const next = settled ? STATE.STARTING_SIGNALED : STATE.STOPPING;
+      return { state: next, action: { type: 'forward', signal: event.signal } };
+    }
+    case 'exit':
+      return { state: STATE.DONE, action: { type: 'finish', code: event.code, signal: event.signal } };
+    case 'error':
+      return settled
+        ? { state: STATE.DONE, action: { type: 'fail', message: event.message } }
+        : { state, action: { type: 'report', message: event.message } };
+    default:
+      return { state, action: null };
+  }
+}
+
+function supervise(child, proc, sink) {
+  let state = STATE.STARTING;
+  const step = (event) => {
+    const next = transition(state, event);
+    state = next.state;
+    const action = next.action;
+    if (!action) return;
+    if (action.type === 'forward') sink.forward(child, action.signal);
+    else if (action.type === 'finish') sink.finish(action.code, action.signal);
+    else if (action.type === 'fail') sink.fail(action.message);
+    else sink.report(action.message);
+  };
+  if (proc.platform !== 'win32') {
+    for (const signal of FORWARDED_SIGNALS) proc.on(signal, () => step({ type: 'signal', signal }));
+  }
+  child.on('spawn', () => step({ type: 'spawn' }));
+  child.on('error', (error) => step({ type: 'error', message: error.message }));
+  child.on('exit', (code, signal) => step({ type: 'exit', code, signal }));
+}
+
+function nodeSink(proc) {
+  return {
+    forward: (child, signal) => { child.kill(signal); },
+    fail: (message) => {
+      console.error(`Error executing binary: ${message}`);
+      proc.exit(1);
+    },
+    report: (message) => console.error(`Error: agent-desktop child: ${message}`),
+    finish: (code, signal) => {
+      if (!signal) proc.exit(code ?? 0);
+      for (const name of FORWARDED_SIGNALS) proc.removeAllListeners(name);
+      try { proc.kill(proc.pid, signal); } catch {}
+      setTimeout(() => proc.exit(128 + (osConstants.signals[signal] || 1)), 200);
+    },
+  };
 }
 
 function main() {
@@ -120,19 +208,11 @@ function main() {
     env: helperPath ? { ...process.env, [MACOS_HELPER_PATH_ENV]: helperPath } : process.env,
     windowsHide: false,
   });
-
-  child.on('error', (err) => {
-    console.error(`Error executing binary: ${err.message}`);
-    process.exit(1);
-  });
-
-  child.on('close', (code, signal) => {
-    if (signal) {
-      console.error(`Error: agent-desktop child was terminated by signal: ${signal}`);
-      process.exit(1);
-    }
-    process.exit(code ?? 0);
-  });
+  supervise(child, process, nodeSink(process));
 }
 
-main();
+if (require.main === module) {
+  main();
+} else {
+  module.exports = { STATE, FORWARDED_SIGNALS, transition, supervise };
+}

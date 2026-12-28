@@ -2,11 +2,11 @@ use agent_desktop_core::{AppPresentation, WindowInfo, WindowState};
 
 use super::apps_of;
 use crate::system::process::process_facts::ProcessFacts;
-use crate::system::process::toolkit_id::ToolkitId;
 use crate::system::registry::listed_window::ListedWindow;
 use crate::system::registry::registry_app::{RegistryApp, assemble};
 use crate::system::x11::FrameFacts;
 use crate::tree::AtspiElement;
+use crate::tree::properties::toolkit_id::ToolkitId;
 
 fn app(bus: &str, pid: u32, instance: &str, name: &str) -> RegistryApp {
     assemble(
@@ -24,6 +24,7 @@ fn app(bus: &str, pid: u32, instance: &str, name: &str) -> RegistryApp {
 
 fn window(owner: usize, id: &str, visible: bool) -> ListedWindow {
     ListedWindow {
+        alert: false,
         app: owner,
         info: WindowInfo {
             id: id.to_owned(),
@@ -57,8 +58,13 @@ fn window(owner: usize, id: &str, visible: bool) -> ListedWindow {
 #[test]
 fn an_app_with_no_window_is_absent() {
     let apps = [
-        app(":1.1", 10, "boot:1", "calc"),
-        app(":1.2", 20, "boot:2", "gsd-media-keys"),
+        app(":1.1", 10, "0123456789abcdef0123456789abcdef:1", "calc"),
+        app(
+            ":1.2",
+            20,
+            "0123456789abcdef0123456789abcdef:2",
+            "gsd-media-keys",
+        ),
     ];
     let population = apps_of(&[window(0, "w-1", true)], &apps);
     let names: Vec<&str> = population.iter().map(|app| app.name.as_str()).collect();
@@ -67,21 +73,29 @@ fn an_app_with_no_window_is_absent() {
 
 #[test]
 fn an_app_whose_only_window_is_hidden_is_present() {
-    let apps = [app(":1.1", 10, "boot:1", "calc")];
+    let apps = [app(
+        ":1.1",
+        10,
+        "0123456789abcdef0123456789abcdef:1",
+        "calc",
+    )];
     let population = apps_of(&[window(0, "w-1", false)], &apps);
     assert_eq!(population.len(), 1);
     assert_eq!(
         population[0].presentation,
         Some(AppPresentation::Foreground)
     );
-    assert_eq!(population[0].process_instance.as_deref(), Some("boot:1"));
+    assert_eq!(
+        population[0].process_instance.as_deref(),
+        Some("0123456789abcdef0123456789abcdef:1")
+    );
 }
 
 #[test]
 fn a_qt_process_with_two_registry_entries_is_one_app() {
     let apps = [
-        app(":1.7", 30, "boot:3", "qtapp"),
-        app(":1.8", 30, "boot:3", "qtapp"),
+        app(":1.7", 30, "0123456789abcdef0123456789abcdef:3", "qtapp"),
+        app(":1.8", 30, "0123456789abcdef0123456789abcdef:3", "qtapp"),
     ];
     let one_owner = apps_of(&[window(1, "w-1", true)], &apps);
     assert_eq!(one_owner.len(), 1);
@@ -92,8 +106,8 @@ fn a_qt_process_with_two_registry_entries_is_one_app() {
 #[test]
 fn a_restarted_process_is_a_different_app() {
     let apps = [
-        app(":1.1", 10, "boot:1", "calc"),
-        app(":1.9", 10, "boot:9", "calc"),
+        app(":1.1", 10, "0123456789abcdef0123456789abcdef:1", "calc"),
+        app(":1.9", 10, "0123456789abcdef0123456789abcdef:9", "calc"),
     ];
     let population = apps_of(&[window(0, "w-1", true), window(1, "w-2", true)], &apps);
     assert_eq!(population.len(), 2);

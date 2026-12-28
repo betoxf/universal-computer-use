@@ -5,13 +5,13 @@ use agent_desktop_core::AdapterError;
 
 use super::{chosen_apps, gather, pass_over, pass_over_with_menu};
 use crate::system::process::process_facts::ProcessFacts;
-use crate::system::process::toolkit_id::ToolkitId;
 use crate::system::registry::Registry;
-use crate::system::registry::frame_read::FrameRead;
 use crate::system::registry::listed_window::ListedWindow;
 use crate::system::registry::registry_app::{RegistryApp, assemble};
-use crate::system::x11::X11State;
-use crate::tree::live::test_support::{read_of, words};
+use crate::system::registry::registry_frames::FrameRead;
+use crate::system::x11::{ClientList, X11Read};
+use crate::tree::properties::toolkit_id::ToolkitId;
+use crate::tree::test_support::helpers::{read_of, words};
 use crate::tree::{AtspiElement, Field, RawNode};
 
 fn app(bus: &str, pid: u32, exe: &str, answered: bool) -> RegistryApp {
@@ -21,7 +21,7 @@ fn app(bus: &str, pid: u32, exe: &str, answered: bool) -> RegistryApp {
             executable: None,
             comm: exe.to_owned(),
             exe_basename: Some(exe.to_owned()),
-            instance: "boot:1".to_owned(),
+            instance: "0123456789abcdef0123456789abcdef:1".to_owned(),
         },
         answered.then(|| Some(exe.to_owned())),
         ToolkitId::default(),
@@ -121,7 +121,11 @@ fn outcome_indices_follow_the_registry_not_the_chosen_list() {
     assert_eq!(outcomes[0].app, 1);
 }
 
-fn menu_desktop() -> (Vec<ListedWindow>, Vec<super::AppOutcome>, X11State) {
+fn menu_desktop() -> (
+    Vec<ListedWindow>,
+    Vec<super::AppOutcome>,
+    X11Read<ClientList>,
+) {
     use crate::system::x11::X11Client;
     use crate::tree::Extents;
     let registry = registry(vec![app(":1.1", 1, "alpha", true)]);
@@ -139,7 +143,7 @@ fn menu_desktop() -> (Vec<ListedWindow>, Vec<super::AppOutcome>, X11State) {
     let clients = vec![X11Client {
         id: 0x40_0003,
         pid: Some(1),
-        title,
+        title: title.into(),
         extents: None,
         bounds: Some(Extents {
             x: 0,
@@ -150,10 +154,10 @@ fn menu_desktop() -> (Vec<ListedWindow>, Vec<super::AppOutcome>, X11State) {
         hidden: false,
         shadow: (0, 0, 0, 0),
     }];
-    let state = X11State::Ready {
+    let state = X11Read::Ready(ClientList {
         active: Some(0x40_0003),
         clients,
-    };
+    });
     (windows, outcomes, state)
 }
 

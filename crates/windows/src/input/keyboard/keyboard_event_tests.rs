@@ -41,6 +41,43 @@ fn a_chord_presses_and_releases_every_modifier_around_the_key() {
 }
 
 #[test]
+fn navigation_keys_post_the_extended_flag_on_press_and_release() {
+    reset();
+    let combo = KeyCombo {
+        key: "left".into(),
+        modifiers: vec![Modifier::Shift],
+    };
+    synthesize_key(&combo, Deadline::after(5_000).expect("bounded deadline"))
+        .expect("an ample deadline must succeed");
+
+    let recorded = sink::recorded();
+    assert_eq!(recorded[0].flags, 0, "shift is not an extended key");
+    assert_eq!(recorded[1].vk, keyboard_map::VK_LEFT);
+    assert_eq!(recorded[1].flags, KEYEVENTF_EXTENDEDKEY);
+    assert_eq!(recorded[2].vk, keyboard_map::VK_LEFT);
+    assert_eq!(recorded[2].flags, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP);
+}
+
+#[test]
+fn every_navigation_key_and_delete_is_extended_and_letters_are_not() {
+    for vk in [
+        keyboard_map::VK_PRIOR,
+        keyboard_map::VK_NEXT,
+        keyboard_map::VK_END,
+        keyboard_map::VK_HOME,
+        keyboard_map::VK_LEFT,
+        keyboard_map::VK_UP,
+        keyboard_map::VK_RIGHT,
+        keyboard_map::VK_DOWN,
+        keyboard_map::VK_DELETE,
+    ] {
+        assert!(is_extended_key(vk), "vk {vk:#x}");
+    }
+    assert!(!is_extended_key(keyboard_map::VK_BACK));
+    assert!(!is_extended_key(0x41));
+}
+
+#[test]
 fn an_unknown_key_name_is_rejected_before_any_injection() {
     reset();
     let combo = KeyCombo {
@@ -197,4 +234,96 @@ fn a_key_the_layout_produces_unshifted_carries_only_the_callers_modifiers() {
     let resolved = keyboard_map::resolved_from_scan(0x0041);
 
     assert_eq!(chord_modifiers(&combo, resolved), vec![VK_CONTROL]);
+}
+
+#[test]
+fn a_side_specific_modifier_satisfies_the_layout_requirement_in_its_family() {
+    let combo = KeyCombo {
+        key: "5".into(),
+        modifiers: vec![Modifier::LeftShift],
+    };
+    let resolved = keyboard_map::resolved_from_scan(0x0135);
+
+    assert_eq!(chord_modifiers(&combo, resolved), vec![VK_LSHIFT]);
+}
+
+#[test]
+fn each_side_specific_modifier_maps_to_its_own_virtual_key() {
+    let cases = [
+        (Modifier::Meta, VK_LWIN),
+        (Modifier::LeftMeta, VK_LWIN),
+        (Modifier::RightMeta, VK_RWIN),
+        (Modifier::Ctrl, VK_CONTROL),
+        (Modifier::LeftCtrl, VK_LCONTROL),
+        (Modifier::RightCtrl, VK_RCONTROL),
+        (Modifier::Alt, VK_MENU),
+        (Modifier::LeftAlt, VK_LMENU),
+        (Modifier::RightAlt, VK_RMENU),
+        (Modifier::Shift, VK_SHIFT),
+        (Modifier::LeftShift, VK_LSHIFT),
+        (Modifier::RightShift, VK_RSHIFT),
+    ];
+    for (modifier, vk) in cases {
+        assert_eq!(modifier_vk(&modifier), vk, "{modifier:?}");
+    }
+}
+
+#[test]
+fn right_ctrl_alt_and_both_win_keys_are_extended() {
+    for vk in [VK_RCONTROL, VK_RMENU, VK_LWIN, VK_RWIN] {
+        assert!(is_extended_key(vk), "vk {vk:#x}");
+    }
+    for vk in [VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_RSHIFT] {
+        assert!(!is_extended_key(vk), "vk {vk:#x}");
+    }
+}
+
+#[test]
+fn a_side_modifier_used_as_the_key_presses_as_a_modifier_only_chord() {
+    reset();
+    let combo = KeyCombo {
+        key: "rctrl".into(),
+        modifiers: vec![Modifier::LeftCtrl],
+    };
+    synthesize_key(&combo, Deadline::after(5_000).expect("bounded deadline"))
+        .expect("a side modifier key must press without a character lookup");
+
+    let recorded = sink::recorded();
+    assert_eq!(
+        recorded.len(),
+        4,
+        "lctrl-down, rctrl-down, rctrl-up, lctrl-up"
+    );
+    assert_eq!((recorded[0].vk, recorded[0].flags), (VK_LCONTROL, 0));
+    assert_eq!(
+        (recorded[1].vk, recorded[1].flags),
+        (VK_RCONTROL, KEYEVENTF_EXTENDEDKEY)
+    );
+    assert_eq!(
+        (recorded[2].vk, recorded[2].flags),
+        (VK_RCONTROL, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP)
+    );
+    assert_eq!(
+        (recorded[3].vk, recorded[3].flags),
+        (VK_LCONTROL, KEYEVENTF_KEYUP)
+    );
+}
+
+#[test]
+fn a_lone_side_modifier_press_is_a_down_and_an_up() {
+    reset();
+    let combo = KeyCombo {
+        key: "lshift".into(),
+        modifiers: Vec::new(),
+    };
+    synthesize_key(&combo, Deadline::after(5_000).expect("bounded deadline"))
+        .expect("a lone side modifier must press");
+
+    let recorded = sink::recorded();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!((recorded[0].vk, recorded[0].flags), (VK_LSHIFT, 0));
+    assert_eq!(
+        (recorded[1].vk, recorded[1].flags),
+        (VK_LSHIFT, KEYEVENTF_KEYUP)
+    );
 }

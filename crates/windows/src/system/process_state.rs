@@ -179,7 +179,7 @@ fn top_level_windows_for(pid: agent_desktop_core::ProcessId) -> Result<Vec<isize
         if handles.len() >= MAX_PROBED_WINDOWS {
             return false;
         }
-        if super::window::window_identity::live_window_owner(window.handle) == Some(pid) {
+        if super::window::frame_identity::application_pid(window.handle) == Some(pid) {
             handles.push(window.handle as isize);
         }
         true

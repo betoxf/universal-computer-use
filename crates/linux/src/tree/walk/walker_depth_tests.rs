@@ -4,8 +4,9 @@ use agent_desktop_core::{AdapterError, Deadline};
 
 use super::walker::walk_levels;
 use super::wrapper::classify;
-use crate::tree::live::test_support::read_of;
+use crate::tree::test_support::helpers::read_of;
 use crate::tree::vocabulary::role_numbers::{PANEL, PUSH_BUTTON};
+use crate::tree::walk::WalkBudget;
 use crate::tree::{Expansion, ObservedRead, Walk, WalkLimits, WalkedNode};
 
 type Edges = HashMap<u32, Vec<u32>>;
@@ -182,7 +183,10 @@ fn a_child_list_over_the_cap_keeps_the_first_four_thousand_ninety_six() {
 fn an_exhausted_node_budget_marks_the_cut_parent_and_counts_a_hit() {
     let edges: Edges = HashMap::from([(0, vec![1, 2, 3, 4])]);
     let limits = WalkLimits {
-        max_nodes: 3,
+        budget: WalkBudget {
+            max_nodes: 3,
+            ..WalkBudget::default()
+        },
         ..WalkLimits::default()
     };
     let result = walk(&edges, |_| read_of(PUSH_BUTTON, "b", &["click"]), &limits);
@@ -196,7 +200,10 @@ fn an_exhausted_node_budget_marks_the_cut_parent_and_counts_a_hit() {
 fn an_exhausted_edge_budget_counts_a_hit() {
     let edges: Edges = HashMap::from([(0, vec![1, 2, 3, 4])]);
     let limits = WalkLimits {
-        max_edges: 2,
+        budget: WalkBudget {
+            max_edges: 2,
+            ..WalkBudget::default()
+        },
         ..WalkLimits::default()
     };
     let result = walk(&edges, |_| read_of(PUSH_BUTTON, "b", &["click"]), &limits);
@@ -265,6 +272,7 @@ fn a_parent_whose_child_read_failed_is_incomplete_and_carries_no_count() {
                     children: if *key == 0 { vec![1] } else { Vec::new() },
                     children_unread: *key == 1,
                     gone: false,
+                    slots: None,
                 })
                 .collect())
         },
@@ -285,7 +293,6 @@ fn a_web_document_marks_every_node_below_it() {
         _ => read_of(PUSH_BUTTON, "b", &["click"]),
     };
     let result = walk(&edges, nodes, &WalkLimits::default());
-    assert!(result.counts.met_web_document);
     let flags: Vec<bool> = std::iter::successors(Some(&result.root), |n| n.children.first())
         .map(|n| n.in_web_document)
         .collect();
@@ -297,7 +304,10 @@ fn a_walk_rooted_below_a_web_document_marks_every_node_from_its_root() {
     let edges: Edges = HashMap::from([(0, vec![1])]);
     let nodes = |_: u32| read_of(PUSH_BUTTON, "b", &["click"]);
     let limits = WalkLimits {
-        root_in_web: true,
+        root: crate::tree::walk::root_facts::RootFacts {
+            in_web: true,
+            view_ids: false,
+        },
         ..WalkLimits::default()
     };
     let result = walk(&edges, nodes, &limits);

@@ -62,6 +62,8 @@ fn gc_retains_idle_cross_process_owner_and_reaps_after_crash() {
         .env("HOME", guard.path())
         .env("AGENT_DESKTOP_SESSION_LEASE_READY", &ready)
         .env("AGENT_DESKTOP_SESSION_LEASE_ID", &manifest.id)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .spawn()
         .unwrap();
     let ready_deadline = std::time::Instant::now() + Duration::from_secs(2);

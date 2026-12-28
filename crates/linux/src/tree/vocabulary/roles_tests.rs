@@ -1,8 +1,8 @@
 use agent_desktop_core::{LocatorField, Role};
 
 use super::{resolve_role, role_of};
-use crate::tree::live::test_support::{attributes, words};
-use crate::tree::vocabulary::state_bits::{EDITABLE, FOCUSABLE, HAS_POPUP, READ_ONLY, SENSITIVE};
+use crate::tree::test_support::helpers::{attributes, words};
+use crate::tree::vocabulary::states::{EDITABLE, FOCUSABLE, HAS_POPUP, READ_ONLY, SENSITIVE};
 use crate::tree::{Field, NodeTraits};
 
 fn states(bits: &[u32]) -> Field<Vec<u32>> {
@@ -24,7 +24,7 @@ fn plain(number: u32) -> Role {
 
 #[test]
 fn unknown_role_numbers_remain_unknown() {
-    for number in [130, 131, 1000, u32::MAX] {
+    for number in [131, 1000, u32::MAX] {
         assert_eq!(plain(number), Role::Unknown, "number {number}");
     }
 }
@@ -165,41 +165,17 @@ fn a_gtk_switch_resolves_switch_and_every_other_check_box_stays_checkbox() {
 }
 
 #[test]
-fn a_number_refuted_by_may_resolve_to_never_resolves_to_that_role() {
-    let state_sets = [
-        states(&[]),
-        states(&[EDITABLE]),
-        states(&[FOCUSABLE]),
-        states(&[HAS_POPUP]),
-        states(&[READ_ONLY]),
-    ];
-    let interface_sets = [
-        interfaces(&[]),
-        interfaces(&["org.a11y.atspi.Selection"]),
-        Field::Failed("gone".to_owned()),
-    ];
-    let attribute_sets = [attributes(&[]), attributes(&[("xml-roles", "banner")])];
-    for number in 0..140 {
-        for state in &state_sets {
-            for interface in &interface_sets {
-                for attribute in &attribute_sets {
-                    let role = role_of(number, state, interface, attribute);
-                    assert!(
-                        super::may_resolve_to(number, role.as_str()),
-                        "number {number} resolved to {}",
-                        role.as_str()
-                    );
-                }
-            }
-        }
+fn the_switch_role_number_is_a_switch_on_every_toolkit_and_role_name() {
+    let switch = LocatorField::Known("switch".to_owned());
+    for (role_name, pairs) in [
+        ("switch", &[("toolkit", "GTK")][..]),
+        ("switch", &[("toolkit", "Qt")][..]),
+        ("toggle switch", &[][..]),
+    ] {
+        assert_eq!(
+            role_token(&traits_of(130, role_name), pairs),
+            switch,
+            "role name {role_name:?}"
+        );
     }
-}
-
-#[test]
-fn a_push_button_number_refutes_a_checkbox_and_a_checkbox_number_admits_a_switch() {
-    assert!(!super::may_resolve_to(43, "checkbox"));
-    assert!(super::may_resolve_to(43, "button"));
-    assert!(super::may_resolve_to(43, "menubutton"));
-    assert!(super::may_resolve_to(7, "switch"));
-    assert!(!super::may_resolve_to(7, "button"));
 }

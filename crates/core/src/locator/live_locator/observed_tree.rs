@@ -40,7 +40,25 @@ impl ObservedTree {
             .roots
             .iter()
             .all(|root| tree.nodes[*root as usize].completeness.subtree_complete);
+        tree.mark_positional_native_ids();
         Ok(tree)
+    }
+
+    /// The surface this observation read, which a ref anchored from it records
+    /// so a later resolution reads the same surface.
+    pub fn surface(&self) -> crate::SnapshotSurface {
+        match &self.source {
+            ObservationSource::Application { surface, .. }
+            | ObservationSource::Window { surface, .. } => *surface,
+            ObservationSource::Element { entry, .. } => entry.source.source_surface,
+        }
+    }
+
+    /// Whether some observed node reads `role` and has at least one child.
+    pub fn has_populated_node(&self, role: &str) -> bool {
+        self.nodes.iter().any(|node| {
+            !node.children.is_empty() && node.evidence.role.known().is_some_and(|r| r == role)
+        })
     }
 
     pub fn is_complete(&self) -> bool {
@@ -166,6 +184,7 @@ impl ObservedTree {
             completeness,
             children_count,
             ref_id: None,
+            native_id_is_positional: false,
         });
         self.logical_depths.push(logical_depth);
         let child_logical_depth = logical_depth.saturating_add(u8::from(!wrapper));
@@ -269,6 +288,8 @@ impl ObservedTree {
                 value: node.evidence.value.meaningful_string(),
                 description: node.evidence.description.meaningful_string(),
                 native_id: node.evidence.identifiers.preferred_identifier().cloned(),
+                name_is_borrowed: node.evidence.identifiers.name_is_borrowed(),
+                native_id_is_positional: node.native_id_is_positional,
             },
             presentation: crate::NodePresentation {
                 hint: None,

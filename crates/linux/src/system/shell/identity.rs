@@ -1,14 +1,15 @@
-use std::sync::{Mutex, PoisonError};
-use std::time::{Duration, Instant};
-
-use agent_desktop_core::{AdapterError, Deadline, DeliverySemantics, ErrorCode};
-use serde_json::json;
-use zbus::Connection;
-
 use super::light::{LiveNodes, Nodes};
 use crate::system::bus::session_bus::SessionBus;
-use crate::system::{SharedBus, owner_process_id, within};
-use crate::tree::AtspiElement;
+use crate::system::{
+    NAME_HAS_NO_OWNER, REGISTRY_ROOT_PATH, REGISTRY_SERVICE, SharedBus, owner_process_id, within,
+};
+use crate::tree::{AtspiElement, list_children};
+use agent_desktop_core::{AdapterError, Deadline, DeliverySemantics, ErrorCode};
+use futures_util::stream::{self, StreamExt, TryStreamExt};
+use serde_json::json;
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
+use zbus::Connection;
 
 pub(crate) const SHELL_BUS_NAME: &str = "org.gnome.Shell";
 const WINDOW_RETRIES: usize = 10;
@@ -181,7 +182,7 @@ pub(crate) fn find_root(bus: &SharedBus, deadline: Deadline) -> Result<ShellRoot
     let accessibility = bus.get(deadline)?.inner().clone();
     let pid = within(deadline, shell_pid(&session))?
         .ok_or_else(|| tree_absent("org.gnome.Shell has no owner on the session bus"))?;
-    let apps = within(deadline, super::registry::read(&accessibility))?;
+    let apps = within(deadline, read(&accessibility))?;
     let app = pick_shell_app(&apps, pid).ok_or_else(|| {
         tree_absent("no unique registry application identifies the shell process")
     })?;
@@ -208,6 +209,29 @@ pub(crate) fn find_root(bus: &SharedBus, deadline: Deadline) -> Result<ShellRoot
     Ok(root)
 }
 
+pub(super) async fn read(
+    accessibility: &Connection,
+) -> Result<Vec<(AtspiElement, u32)>, AdapterError> {
+    let registry = AtspiElement::new(REGISTRY_SERVICE, REGISTRY_ROOT_PATH, 0);
+    let children = list_children(accessibility, &registry).await?;
+    let apps: Vec<_> = stream::iter(children.into_iter().map(|(bus, path)| async move {
+        match owner_process_id(accessibility, &bus).await {
+            Ok(pid) => Ok(Some((AtspiElement::new(bus, path, pid), pid))),
+            Err(zbus::Error::MethodError(name, _, _)) if name.as_str() == NAME_HAS_NO_OWNER => {
+                Ok(None)
+            }
+            Err(error) => Err(crate::system::classify(&error)),
+        }
+    }))
+    .buffered(32)
+    .try_collect()
+    .await?;
+    Ok(apps.into_iter().flatten().collect())
+}
+
+#[cfg(test)]
+#[path = "registry_tests.rs"]
+mod registry_tests;
 #[cfg(test)]
 #[path = "identity_tests.rs"]
 mod tests;

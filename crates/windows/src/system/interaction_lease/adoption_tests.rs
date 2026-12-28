@@ -1,15 +1,17 @@
 use std::path::{Path, PathBuf};
 
+use windows_sys::Win32::Foundation::HANDLE;
+
 use agent_desktop_core::SystemOps;
 
 use super::*;
 use super::{directory, identity};
 use crate::adapter::WindowsAdapter;
-use crate::system::fixture::test_support::with_interaction_lease_test_lock;
 use crate::system::interaction_lease::tests::scratch_root;
+use crate::system::test_support::helpers::with_interaction_lease_test_lock;
 
 fn raw_open(path: &Path, share_mode: u32) -> HANDLE {
-    let wide = identity::to_wide(path);
+    let wide = crate::system::private_directory::wide_null(path).unwrap();
     unsafe {
         windows_sys::Win32::Storage::FileSystem::CreateFileW(
             wide.as_ptr(),
@@ -29,7 +31,7 @@ fn adoption_of_share_zero_handle_succeeds_and_still_blocks_a_fresh_acquire() {
     with_interaction_lease_test_lock(|| {
         let root = scratch_root("adopt-success");
         let path = canonical_lock_path_at(&root).unwrap();
-        directory::ensure_private(lock_directory(&path).unwrap()).unwrap();
+        directory::ensure_private(&root).unwrap();
         let raw = raw_open(&path, 0);
         assert_ne!(raw, windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE);
 
@@ -38,6 +40,19 @@ fn adoption_of_share_zero_handle_succeeds_and_still_blocks_a_fresh_acquire() {
         unsafe {
             windows_sys::Win32::Foundation::CloseHandle(raw);
         }
+
+        let probe = raw_open(&path, 0);
+        let probe_error = std::io::Error::last_os_error();
+        assert_eq!(
+            probe,
+            windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE,
+            "the adopted handle must hold the OS lock itself, not only this process's guard"
+        );
+        assert_eq!(
+            probe_error.raw_os_error(),
+            Some(windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION as i32),
+            "the OS must refuse the probe with a sharing violation, not an access error"
+        );
 
         let error = match acquire_at(&root, Deadline::after(50).unwrap()) {
             Ok(_) => panic!("the adopted duplicate must still hold the lease exclusively"),
@@ -56,8 +71,8 @@ fn adoption_of_an_unrelated_file_fails_policy_denied() {
     with_interaction_lease_test_lock(|| {
         let root = scratch_root("adopt-mismatch");
         let path = canonical_lock_path_at(&root).unwrap();
-        directory::ensure_private(lock_directory(&path).unwrap()).unwrap();
-        let unrelated_path = lock_directory(&path).unwrap().join("unrelated.lock");
+        directory::ensure_private(&root).unwrap();
+        let unrelated_path = path.with_file_name("unrelated.lock");
         let raw = raw_open(&unrelated_path, 0);
         assert_ne!(raw, windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE);
 
@@ -83,7 +98,7 @@ fn adoption_of_a_shared_handle_fails_lease_not_exclusive() {
     with_interaction_lease_test_lock(|| {
         let root = scratch_root("adopt-shared");
         let path = canonical_lock_path_at(&root).unwrap();
-        directory::ensure_private(lock_directory(&path).unwrap()).unwrap();
+        directory::ensure_private(&root).unwrap();
         let raw = raw_open(
             &path,
             windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ
@@ -126,6 +141,38 @@ fn adoption_of_a_non_disk_handle_fails() {
     });
 }
 
+/// **Invert-verified**: a writable holder that shares writes but denies reads
+/// made the read-side probe report a sharing violation, so it used to be
+/// adopted as exclusive. It never was: another writer can open the lock.
+#[test]
+fn adoption_of_a_writable_handle_that_shares_writes_fails_lease_not_exclusive() {
+    with_interaction_lease_test_lock(|| {
+        let root = scratch_root("adopt-share-write");
+        let path = canonical_lock_path_at(&root).unwrap();
+        directory::ensure_private(&root).unwrap();
+        let raw = raw_open(
+            &path,
+            windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE,
+        );
+        assert_ne!(raw, windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE);
+
+        let error = match adopt_inherited_at(&root, raw as isize, Deadline::after(100).unwrap()) {
+            Ok(_) => panic!("a handle that lets another writer in must not be adopted"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code, ErrorCode::PolicyDenied);
+        assert_eq!(
+            error.details.as_ref().unwrap()["kind"],
+            "lease_not_exclusive"
+        );
+
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(raw);
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    });
+}
+
 fn console_handle_for_test() -> HANDLE {
     let name: Vec<u16> = "CONOUT$\0".encode_utf16().collect();
     let handle = unsafe {
@@ -153,7 +200,7 @@ fn console_handle_for_test() -> HANDLE {
 fn handle_is_not_inheritable_by_default_and_toggles_via_set_inheritable() {
     let root = scratch_root("inheritable");
     let path = canonical_lock_path_at(&root).unwrap();
-    directory::ensure_private(lock_directory(&path).unwrap()).unwrap();
+    directory::ensure_private(&root).unwrap();
     let handle = raw_open(&path, 0);
     assert_ne!(handle, windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE);
 
@@ -181,7 +228,7 @@ fn report_canonical_lock_path_for_env_independence_check() {
     println!("{}", path.display());
 }
 
-/// Isolates the five environment variables in a **child process** rather
+/// Isolates the six environment variables in a **child process** rather
 /// than mutating `std::env` in this test binary: `cargo test` runs many
 /// tests on parallel OS threads inside one process, and the environment is
 /// process-global, so a `std::env::set_var` here raced an unrelated test
@@ -189,7 +236,7 @@ fn report_canonical_lock_path_for_env_independence_check() {
 /// failed it - observed on this box before this test was rewritten to spawn
 /// a child instead. **Invert-verified**: pointing the resolver at
 /// `std::env::var("LOCALAPPDATA")` (or any of the other four) instead of
-/// `GetSystemWindowsDirectoryW` makes this exact test fail, because the
+/// `GetUserProfileDirectoryW` makes this exact test fail, because the
 /// child's reported path would then move with the scratch value its
 /// environment carries.
 #[test]
@@ -211,6 +258,7 @@ fn canonical_lock_path_is_unchanged_by_the_harnesss_isolated_environment() {
             .env("HOME", &scratch_text)
             .env("LOCALAPPDATA", &scratch_text)
             .env("APPDATA", &scratch_text)
+            .env("USERPROFILE", &scratch_text)
             .output()
             .unwrap();
         assert!(output.status.success());

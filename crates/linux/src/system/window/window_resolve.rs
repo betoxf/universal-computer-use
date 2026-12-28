@@ -1,7 +1,10 @@
+use std::sync::Arc;
+
 use agent_desktop_core::{AdapterError, Deadline, ErrorCode, WindowInfo};
 
-use super::window_id;
 use super::window_ops::{require_complete_frames, windows_of_process};
+use crate::system::bus::window_id;
+use crate::system::display::session_capabilities::SessionCapabilities;
 use crate::system::process::liveness::{Liveness, liveness};
 use crate::system::registry::registry_frames::RootRead;
 use crate::system::{SharedBus, shell};
@@ -49,16 +52,17 @@ pub(crate) fn verify(
 
 pub(crate) fn resolve_window_strict(
     bus: &SharedBus,
+    caps: &Arc<SessionCapabilities>,
     expected: &WindowInfo,
     deadline: Deadline,
 ) -> Result<WindowInfo, AdapterError> {
     window_id::decode(&expected.id)?;
     if shell::is_shell_window(expected) {
-        shell::window_gate::verify(bus, &expected.id, deadline)?;
+        shell::hit::verify(bus, &expected.id, deadline)?;
         return Ok(expected.clone());
     }
     let pid = expected.pid.get();
-    let live = windows_of_process(bus, pid, deadline)?;
+    let live = windows_of_process(bus, caps, pid, deadline)?;
     let process = expected
         .process_instance
         .as_deref()

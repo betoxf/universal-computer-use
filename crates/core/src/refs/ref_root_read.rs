@@ -2,7 +2,7 @@ use crate::{
     AppError, Deadline, PlatformAdapter, RefEntry, WindowInfo,
     adapter::NativeHandle,
     refs::ref_identity::element_token,
-    refs::resolve_saved_ref::{SavedRefMatch, observe_saved_ref, recorded_window},
+    refs::resolve_saved_ref::{SavedRefMatch, observe_saved_ref, recorded_window::recorded_window},
 };
 
 /// How a drill-down or a rooted find read its root: the root's subtree alone,
@@ -27,6 +27,7 @@ pub(crate) fn read_saved_root<T>(
     if element_token(entry).is_some() {
         let window = recorded_window(adapter, entry, deadline)?;
         let handle = adapter.resolve_element_strict(entry, deadline)?;
+        crate::actionability::live::verify_grid_cell_handle(adapter, entry, &handle, deadline)?;
         let subtree = read_subtree(&window, &handle)?;
         if stands_alone(&subtree) {
             return Ok(RootRead::Subtree(subtree));

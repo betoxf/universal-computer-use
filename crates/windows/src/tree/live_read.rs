@@ -8,7 +8,10 @@
 //! `properties::read_live`, and projects it through the walk's own vocabulary
 //! composition (`read_label` + `walk_vocabulary` + `locator_evidence`).
 //! The five readers are projections over that one read: value, state, actions,
-//! element, bounds.
+//! element, bounds. Only the readers that return the value settle a
+//! `TextPattern` control's document text; the value-free element read and the
+//! three projections that never return the value read without it, so a
+//! document that cannot be read neither costs them a call nor fails them.
 //!
 //! The process corroboration runs twice, not once: a first, cheap check
 //! before the read rejects an already-dead handle without paying for a
@@ -23,13 +26,13 @@
 //! than surfacing as a retryable, indefinitely-repeated `AppUnresponsive`.
 
 use agent_desktop_core::adapter::live_element::{
-    essential_live_evidence_complete, incomplete_live_evidence, known_actions,
+    essential_live_evidence_complete_with, incomplete_live_evidence, known_actions,
 };
 use agent_desktop_core::{
     AdapterError, ElementState, ErrorCode, LiveElement, LiveIdentity, LocatorEvidence, Rect,
-    tree::roles,
 };
 
+use super::live_read_states_complete::states_are_complete;
 use super::properties::element_properties::ElementProperties;
 
 /// One element's live read: the properties set kept alongside the projected
@@ -39,21 +42,40 @@ use super::properties::element_properties::ElementProperties;
 pub(crate) struct LiveRead {
     pub(crate) properties: ElementProperties,
     pub(crate) evidence: LocatorEvidence,
+    pub(crate) value_oversize: Option<usize>,
+}
+
+/// The completeness gate of a live read. A value the app answered but the
+/// evidence bound refused is not missing evidence: the read passes and reports
+/// the length, so commands that never read the value keep working and `get`
+/// can say why it cannot return it.
+pub(crate) fn gate_live_evidence(
+    properties: &ElementProperties,
+    evidence: &LocatorEvidence,
+) -> Result<Option<usize>, AdapterError> {
+    let oversize = super::properties::element_properties::oversize_value_length(
+        properties,
+        properties.is_rich_edit(),
+    );
+    if essential_live_evidence_complete_with(evidence, oversize.is_none()) {
+        Ok(oversize)
+    } else {
+        Err(incomplete_live_evidence())
+    }
 }
 
 #[cfg(target_os = "windows")]
 mod imp {
-    use super::{
-        LiveRead, essential_live_evidence_complete, incomplete_live_evidence, stale_reader_error,
-        target_read_reports_vanished,
-    };
+    use super::{LiveRead, stale_reader_error, target_read_reports_vanished};
+    use crate::tree::document_text::read_live_with_document_text;
     use crate::tree::element::{UIAElement, uia_element};
     use crate::tree::name_evidence::{LabelOutcome, read_label};
-    use crate::tree::properties::{ElementProperties, read_live_bounded};
+    use crate::tree::properties::ElementProperties;
     use crate::tree::walk::walker::walk_vocabulary;
     use agent_desktop_core::{AdapterError, Deadline, NativeHandle, ProcessId};
 
-    /// The shared single-element live read.
+    /// The shared single-element live read for the projections that return the
+    /// element's value (`get_live_value`, `get_live_element`).
     ///
     /// Fails `STALE_REF`-class when the verified process token has moved on
     /// either before or after the read (the dead-provider shape, driven
@@ -63,7 +85,7 @@ mod imp {
     /// answers with a partial bundle claiming completeness.
     ///
     /// Wires `properties::read_live_bounded` rather than the unbounded
-    /// `read_live`: the property set is 43 properties wide, one cross-process
+    /// `read_live`: the property set is the whole walk set, dozens of properties wide, one cross-process
     /// call apiece, and nothing checked the operation deadline between them -
     /// a poll-style caller (`resolve.rs`'s retry loop, core's ref-action poll)
     /// could overshoot its own user-visible timeout on every single iteration.
@@ -76,18 +98,58 @@ mod imp {
         handle: &NativeHandle,
         deadline: Deadline,
     ) -> Result<LiveRead, AdapterError> {
+        read_element(handle, deadline, |element| {
+            read_live_with_document_text(element, deadline)
+        })
+    }
+
+    /// The same read for the projections that never return the value:
+    /// `get_live_element_without_value`, `get_element_bounds` and
+    /// `get_live_state`.
+    ///
+    /// Bounds, state and actions do not carry a `TextPattern` control's
+    /// document text, and neither does the live element read that only gates
+    /// an action, so this read neither spends the document's cross-process
+    /// calls nor settles an unreadable document as an unread value, which the
+    /// completeness gate refuses even though the caller never asked for it.
+    pub fn read_live_element_without_value(
+        handle: &NativeHandle,
+        deadline: Deadline,
+    ) -> Result<LiveRead, AdapterError> {
+        read_element(handle, deadline, |element| {
+            crate::tree::properties::read_live_bounded(element, deadline)
+        })
+    }
+
+    fn read_element(
+        handle: &NativeHandle,
+        deadline: Deadline,
+        read: impl Fn(&UIAElement) -> (ElementProperties, Vec<AdapterError>),
+    ) -> Result<LiveRead, AdapterError> {
         let element = uia_element(handle)?;
         let outside_visible_area =
             crate::tree::minimized::owning_window_minimized(element, deadline).unwrap_or(false)
                 || crate::tree::minimized::outside_scroll_viewports(element, deadline)?;
-        read_live_element_core(
+        let mut live = read_live_element_core(
             element,
             deadline,
             outside_visible_area,
             corroborate_verified_process,
-            |element| read_live_bounded(element, deadline),
+            read,
             |element| read_label(element, false),
-        )
+        )?;
+        let actions = std::mem::replace(
+            &mut live.evidence.ref_evidence.available_actions,
+            agent_desktop_core::LocatorField::Unknown,
+        );
+        live.evidence.ref_evidence.available_actions =
+            crate::actions::click_container::advertise_container_click(
+                element,
+                &live.properties,
+                &live.evidence.role,
+                actions,
+            );
+        Ok(live)
     }
 
     /// The read's body, generic over how process-instance corroboration and
@@ -141,13 +203,12 @@ mod imp {
         };
         let vocabulary = walk_vocabulary(&properties, &label);
         let evidence = properties.locator_evidence(vocabulary);
-        if !essential_live_evidence_complete(&evidence) {
-            return Err(incomplete_live_evidence());
-        }
+        let value_oversize = super::gate_live_evidence(&properties, &evidence)?;
         corroborate(element)?;
         Ok(LiveRead {
             properties,
             evidence,
+            value_oversize,
         })
     }
 
@@ -181,13 +242,22 @@ mod imp {
     ) -> Result<LiveRead, AdapterError> {
         Err(AdapterError::not_supported("get_live_*"))
     }
+
+    pub fn read_live_element_without_value(
+        handle: &NativeHandle,
+        deadline: Deadline,
+    ) -> Result<LiveRead, AdapterError> {
+        read_live_element(handle, deadline)
+    }
 }
 
 #[cfg(target_os = "windows")]
-pub(crate) use imp::{corroborate_verified_process, read_live_element};
+pub(crate) use imp::{
+    corroborate_verified_process, read_live_element, read_live_element_without_value,
+};
 
 #[cfg(not(target_os = "windows"))]
-pub(crate) use imp::read_live_element;
+pub(crate) use imp::{read_live_element, read_live_element_without_value};
 
 /// The value projection: a secure field's stored value is `Absent` here by
 /// the shared read's own withholding, so nothing secure escapes.
@@ -252,38 +322,6 @@ pub(crate) fn live_element(read: &LiveRead) -> Result<LiveElement, AdapterError>
     })
 }
 
-/// Whether the control-state evidence the post-action verifier reads was
-/// actually observed: a toggleable role needs a readable `ToggleState`, and
-/// the expand half needs a readable `ExpandCollapseState` wherever it applies.
-/// It applies to any element that advertises the pattern, and to an
-/// expandable role unless the provider answered that it has no
-/// `ExpandCollapse` pattern (a WinForms drop-down list on build 17763 has
-/// none, and demanding its state refused every action on it). A failed
-/// availability read on a non-expandable role leaves the half unapplied:
-/// counting it as unobserved would hold the visibility gate at unknown for an
-/// ordinary button whenever one optional read fails. A gate that never opened
-/// yields no value, and a defaulted value is not an observation.
-fn states_are_complete(read: &LiveRead, role: &str) -> bool {
-    use super::properties::property_outcome::PropertyOutcome;
-    let toggle_observed = !roles::is_toggleable_role(role)
-        || read
-            .properties
-            .gated_number(super::properties::property_ids::TreeProperty::ToggleState)
-            .is_some();
-    let available = super::properties::property_ids::TreeProperty::ExpandCollapseAvailable;
-    let advertised = read.properties.is_true(available);
-    let expand_applies = match read.properties.get(available) {
-        PropertyOutcome::Known(_) => advertised,
-        PropertyOutcome::Unknown | PropertyOutcome::Absent => roles::is_expandable_role(role),
-    };
-    let expand_observed = !expand_applies
-        || read
-            .properties
-            .gated_number(super::properties::property_ids::TreeProperty::ExpandCollapseState)
-            .is_some();
-    toggle_observed && expand_observed
-}
-
 /// The bounds projection, with the same essential-completeness discipline as
 /// the other readers: an unknown bounds read fails the shared read first.
 pub(crate) fn live_bounds(read: &LiveRead) -> Option<Rect> {
@@ -337,37 +375,12 @@ fn stale_reader_error() -> AdapterError {
     )
 }
 
-#[cfg(all(test, target_os = "windows"))]
-#[path = "live_read_tests.rs"]
-mod tests;
-
-/// Split from `live_read_tests.rs` to keep both files under the crate's
-/// per-file line cap: this module owns the one test that mutates the
-/// fixture's content control cross-process, plus the Win32 lookup helpers
-/// that only that test needs.
-#[cfg(all(test, target_os = "windows"))]
-#[path = "live_read_edit_tests.rs"]
-mod edit_tests;
-
-/// Split from `live_read_tests.rs` for the same reason: this module owns the
-/// tests that drive the shared read through the closures it is generic over,
-/// standing in for failures a real fixture cannot be made to produce on
-/// demand.
-#[cfg(all(test, target_os = "windows"))]
-#[path = "live_read_seam_tests.rs"]
-mod seam_tests;
-
-/// Split out because the completeness gate is a pure predicate over evidence:
-/// its tests need no UI Automation client and run on every target, which the
-/// fixture-driven modules above cannot.
+/// The completeness gate is a pure predicate over evidence: its tests need no
+/// UI Automation client and run on every target.
 #[cfg(test)]
 #[path = "live_read_gate_tests.rs"]
 mod gate_tests;
 
-/// Split from `live_read_tests.rs` for the per-file line cap: the
-/// states-completeness predicate's truth table is likewise a pure function of
-/// the read set and the resolved role, so it needs no UI Automation client and
-/// runs on every target.
-#[cfg(test)]
-#[path = "live_read_states_complete_tests.rs"]
-mod states_complete_tests;
+#[cfg(all(test, target_os = "windows"))]
+#[path = "live_read_seam_tests.rs"]
+mod seam_tests;

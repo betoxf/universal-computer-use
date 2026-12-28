@@ -57,7 +57,7 @@ class CliReceiptTests(unittest.TestCase):
                         self.assertEqual(result.returncode == 0, accepted, result.stdout + result.stderr)
 
     def test_capture_receipts_enforce_success_and_refusal_status(self):
-        spec = importlib.util.spec_from_file_location("capture_cli", REPO / "scripts/check-linux-capture-cli.py")
+        spec = importlib.util.spec_from_file_location("capture_cli", REPO / "tests/e2e-linux/capture_cli_live.py")
         capture = importlib.util.module_from_spec(spec)
         with tempfile.TemporaryDirectory() as directory:
             binary = Path(directory) / "ad"

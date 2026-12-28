@@ -1,32 +1,108 @@
+use agent_desktop_core::actions::TypingMode;
+use agent_desktop_core::typing::{TypingDetails, TypingEvidence, TypingReport, execute};
 use agent_desktop_core::{
-    ActionStep, AdapterError, Deadline, DeliverySemantics, ErrorCode, InteractionPolicy,
+    ActionRequest, ActionResult, ActionStep, AdapterError, Deadline, DeliverySemantics, ErrorCode,
     StepMechanism,
 };
 
+use crate::input::keyboard;
 use crate::tree::AXElement;
 
 pub(crate) fn execute_type(
     element: &AXElement,
     text: &str,
-    policy: InteractionPolicy,
+    request: &ActionRequest,
     deadline: Deadline,
-) -> Result<ActionStep, AdapterError> {
+) -> Result<ActionResult, AdapterError> {
     if !is_text_target(element, deadline)? {
         return Err(AdapterError::new(
             ErrorCode::ActionNotSupported,
             "Type requires a text field, secure text field, or combo box",
         ));
     }
-    if policy.is_headed() {
-        crate::actions::physical_keyboard::type_text(element, text, policy, deadline)?;
-        return Ok(ActionStep::succeeded("PIDTargetedUnicodeText")
-            .with_mechanism(StepMechanism::PhysicalSynthetic)
-            .with_verified(false));
+    let headed = request.policy.is_headed();
+    let focused = !headed && crate::actions::cell_editor::holds_focus(element, deadline)?;
+    if crate::actions::echo_typing::should_echo(request.typing_mode, headed || focused) {
+        return echo_type(element, text, request, deadline);
     }
-    insert_selected_text(element, text, deadline)?;
-    Ok(ActionStep::succeeded("AXSelectedText")
+    let step = if headed {
+        crate::actions::physical_keyboard::type_text(element, text, request.policy, deadline)?;
+        keyboard_step()
+    } else if focused {
+        crate::actions::background_keyboard::type_text(element, text, deadline)?;
+        keyboard_step()
+    } else {
+        insert_selected_text(element, text, deadline)?;
+        semantic_step()
+    };
+    let result = ActionResult::from_execution(&request.action, vec![step]);
+    if request.typing_mode == TypingMode::EchoPaced {
+        let report = unavailable(usize::from(!text.is_empty()));
+        return Ok(result.with_details(serde_json::json!({
+            "typing": TypingDetails::from_report(&report),
+        })));
+    }
+    Ok(result)
+}
+
+fn echo_type(
+    element: &AXElement,
+    text: &str,
+    request: &ActionRequest,
+    deadline: Deadline,
+) -> Result<ActionResult, AdapterError> {
+    keyboard::preflight_text(text, deadline)?;
+    let result = ActionResult::from_execution(&request.action, vec![keyboard_step()]);
+    let Some(mut target) = crate::actions::echo_typing::prepare(element, request.policy, deadline)?
+    else {
+        send_without_echo(element, text, request, deadline)?;
+        return unavailable(sent_chunks(text)).apply(result);
+    };
+    let report = execute(text, deadline, &mut target).map_err(|error| target.annotate(error))?;
+    if crate::actions::echo_typing::needs_blind_send(&report) {
+        send_without_echo(element, text, request, deadline)
+            .map_err(|error| target.annotate(error))?;
+        return unavailable(sent_chunks(text)).apply(result);
+    }
+    report.apply(result)
+}
+
+fn send_without_echo(
+    element: &AXElement,
+    text: &str,
+    request: &ActionRequest,
+    deadline: Deadline,
+) -> Result<(), AdapterError> {
+    if request.policy.is_headed() {
+        crate::actions::physical_keyboard::type_text(element, text, request.policy, deadline)
+    } else {
+        crate::actions::background_keyboard::type_text(element, text, deadline)
+    }
+}
+
+fn sent_chunks(text: &str) -> usize {
+    keyboard::text_chunks(text).map_or(1, |chunks| chunks.len())
+}
+
+fn unavailable(chunks: usize) -> TypingReport {
+    TypingReport {
+        chunks,
+        confirmed_units: 0,
+        p50_echo_ms: None,
+        evidence: TypingEvidence::Unavailable,
+    }
+}
+
+fn keyboard_step() -> ActionStep {
+    ActionStep::succeeded(crate::actions::cell_editor::TYPE_LABEL)
+        .with_mechanism(StepMechanism::PhysicalSynthetic)
+        .with_verified(false)
+}
+
+fn semantic_step() -> ActionStep {
+    ActionStep::succeeded("AXSelectedText")
         .with_mechanism(StepMechanism::SemanticApi)
-        .with_verified(false))
+        .with_verified(false)
 }
 
 fn insert_selected_text(
@@ -68,24 +144,19 @@ fn is_text_target(element: &AXElement, deadline: Deadline) -> Result<bool, Adapt
         )
         .with_details(serde_json::json!({ "ax_error": error }))
     })?;
-    Ok(matches!(
-        role.as_deref(),
+    Ok(takes_typed_text(role.as_deref()))
+}
+
+/// The roles whose element takes typed text when it holds the keyboard focus.
+pub(crate) fn takes_typed_text(role: Option<&str>) -> bool {
+    matches!(
+        role,
         Some("AXTextField" | "AXTextArea" | "AXSecureTextField" | "AXComboBox")
-    ))
+    )
 }
 
 fn prepare(element: &AXElement, deadline: Deadline) -> Result<(), AdapterError> {
     crate::tree::properties::attributes::set_messaging_timeout(element, deadline)
-}
-
-#[cfg(not(target_os = "macos"))]
-pub(crate) fn execute_type(
-    _element: &crate::tree::AXElement,
-    _text: &str,
-    _policy: agent_desktop_core::InteractionPolicy,
-    _deadline: Deadline,
-) -> Result<agent_desktop_core::ActionStep, AdapterError> {
-    Err(AdapterError::not_supported("type_text"))
 }
 
 #[cfg(test)]

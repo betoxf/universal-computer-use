@@ -160,7 +160,7 @@ fn a_lookup_in_the_same_outage_probes_once_and_a_fresh_one_retries() {
 }
 
 #[test]
-#[ignore = "closes only an owned client connection; run in scripts/private-session.sh"]
+#[ignore = "closes only an owned client connection; run in tests/e2e-linux/session/private-session.sh"]
 fn shell_pid_transport_loss_reopens_the_cached_session_connection() {
     assert!(std::env::var_os("AGENT_DESKTOP_PRIVATE_SESSION").is_some());
     for _ in 0..2 {

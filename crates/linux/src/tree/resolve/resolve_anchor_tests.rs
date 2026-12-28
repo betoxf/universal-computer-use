@@ -1,9 +1,9 @@
 use agent_desktop_core::{AdapterError, ErrorCode};
 
 use super::*;
-use crate::tree::live::test_support::attributes;
 use crate::tree::resolve::resolve_errors::{app_exited, is_incomplete, window_replaced};
 use crate::tree::resolve::resolve_fake::{BUS, FRAME_PATH, Fake, WINDOW_PID, deadline, node};
+use crate::tree::test_support::helpers::attributes;
 use crate::tree::vocabulary::role_numbers::{DOCUMENT_WEB, PANEL, PUSH_BUTTON};
 
 fn files() -> Fake {
@@ -25,11 +25,11 @@ fn kind(error: &AdapterError) -> &str {
 }
 
 fn landed(fake: &mut Fake, entry: &agent_desktop_core::RefEntry) -> AtspiElement {
-    resolve_anchor(fake, entry, deadline()).expect("the anchor lands")
+    resolve_anchor_from(fake, entry, None, deadline()).expect("the anchor lands")
 }
 
 fn refused(fake: &mut Fake, entry: &agent_desktop_core::RefEntry) -> AdapterError {
-    resolve_anchor(fake, entry, deadline()).expect_err("the anchor is refused")
+    resolve_anchor_from(fake, entry, None, deadline()).expect_err("the anchor is refused")
 }
 
 #[test]
@@ -66,7 +66,6 @@ fn a_path_that_now_leads_to_another_role_is_stale_even_though_the_role_exists_el
     assert_eq!(error.code, ErrorCode::StaleRef);
     assert_eq!(kind(&error), "resolve_no_candidate");
     assert!(error.is_explicitly_retryable());
-    assert_eq!(fake.reads.searches, 0);
 }
 
 #[test]
@@ -77,7 +76,6 @@ fn a_path_that_leads_nowhere_is_stale_at_once() {
     let error = refused(&mut fake, &entry);
     assert_eq!(kind(&error), "resolve_no_candidate");
     assert!(error.is_explicitly_retryable());
-    assert_eq!(fake.reads.searches, 0);
     assert_eq!(fake.reads.evidence, 0);
 }
 
@@ -159,24 +157,23 @@ fn the_window_gate_refusals_apply_and_nothing_is_read_after_them() {
 }
 
 #[test]
-fn an_unnamed_zero_area_container_is_landed_by_its_path_for_the_caller_to_verify() {
-    let mut fake = Fake::new();
-    fake.add(FRAME_PATH, "/group", node(PANEL, "", 710, 0));
-    let entry = fake.entry_of("/group", true);
-    assert!(crate::tree::resolve::resolve_identity::entry_is_unverifiable(&entry));
-    assert_eq!(landed(&mut fake, &entry).path(), "/group");
-}
-
-#[test]
 fn an_expired_deadline_is_a_timeout_and_a_stopped_process_makes_it_unresponsive() {
     let mut fake = files();
     let entry = fake.entry_of("/opts2", true);
     let spent = agent_desktop_core::Deadline::after(0).expect("a zero deadline builds");
-    let error = resolve_anchor(&mut fake, &entry, spent).expect_err("spent");
+    let error = resolve_anchor_from(&mut fake, &entry, None, spent).expect_err("spent");
     assert_eq!(error.code, ErrorCode::Timeout);
     assert_eq!(fake.reads.gate, 0);
 
     fake.stopped = Some("Files".to_owned());
-    let error = resolve_anchor(&mut fake, &entry, spent).expect_err("spent");
+    let error = resolve_anchor_from(&mut fake, &entry, None, spent).expect_err("spent");
     assert_eq!(error.code, ErrorCode::AppUnresponsive);
+}
+
+#[test]
+fn an_unnamed_zero_area_container_is_landed_by_its_path_for_the_caller_to_verify() {
+    let mut fake = Fake::new();
+    fake.add(FRAME_PATH, "/group", node(PANEL, "", 710, 0));
+    let entry = fake.entry_of("/group", true);
+    assert_eq!(landed(&mut fake, &entry).path(), "/group");
 }

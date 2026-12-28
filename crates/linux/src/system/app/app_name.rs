@@ -1,4 +1,6 @@
 use super::app_alias::{AliasIndex, current_index};
+use crate::system::process::executable_identity::ExecutableIdentity;
+use crate::system::process::foreign;
 use crate::system::process::process_facts::ProcessFacts;
 
 fn non_blank(text: Option<&str>) -> Option<&str> {
@@ -15,11 +17,16 @@ fn live_basename(basename: &str) -> &str {
 }
 
 /// The name an application is listed under: the executable's basename,
-/// then `comm`, which the kernel cuts at 15 characters. It comes from `/proc`
-/// alone, never from the accessibility root, so an application keeps one name
-/// whether it answers or is stopped: core upgrades a stale reference to an
-/// unresponsive application only when the listed name is unchanged.
+/// then `comm`, which the kernel cuts at 15 characters. A foreign peer is
+/// named by its verified bus instance instead, never by its root's `Name`.
+/// The name comes from `/proc` or the bus, never from the accessibility root,
+/// so an application keeps one name whether it answers or is stopped: core
+/// upgrades a stale reference to an unresponsive application only when the
+/// listed name is unchanged.
 pub(crate) fn app_name(facts: &ProcessFacts) -> String {
+    if foreign::is_foreign_instance(&facts.instance) {
+        return facts.instance.clone();
+    }
     non_blank(facts.exe_basename.as_deref())
         .map(live_basename)
         .filter(|name| !name.trim().is_empty())
@@ -33,8 +40,13 @@ pub(crate) fn aliases_of(facts: &ProcessFacts) -> Vec<String> {
     aliases_in(&current_index(), facts)
 }
 
+/// The desktop id of the process when exactly one shown entry names it.
 pub(crate) fn desktop_id_in(index: &AliasIndex, facts: &ProcessFacts) -> Option<String> {
-    index.ids_for(facts.executable.as_ref()?).into_iter().next()
+    let mut ids = index.ids_for(facts.executable.as_ref()?).into_iter();
+    match (ids.next(), ids.next()) {
+        (Some(id), None) => Some(id),
+        _ => None,
+    }
 }
 
 pub(crate) fn desktop_id(facts: &ProcessFacts) -> Option<String> {
@@ -44,19 +56,23 @@ pub(crate) fn desktop_id(facts: &ProcessFacts) -> Option<String> {
 /// As [`aliases_of`] over an index the caller already holds, for a caller that
 /// asks about many processes.
 pub(crate) fn aliases_in(index: &AliasIndex, facts: &ProcessFacts) -> Vec<String> {
-    let Some(actual) = facts.executable.as_ref() else {
+    aliases_of_identity(index, facts.executable.as_ref())
+}
+
+/// The desktop entry names and ids that name this executable identity, read
+/// the way [`aliases_of`] reads them for a running process. A launch request
+/// carries the same evidence, so its resolved aliases compare like a
+/// resident's.
+pub(crate) fn aliases_of_identity(
+    index: &AliasIndex,
+    identity: Option<&ExecutableIdentity>,
+) -> Vec<String> {
+    let Some(actual) = identity else {
         return Vec::new();
     };
     let mut aliases = index.names_for(actual);
     aliases.extend(index.ids_for(actual));
     aliases
-}
-
-/// Exact listed executable name or an alias backed by executable evidence.
-pub(crate) fn name_matches(query: &str, name: &str, aliases: &[String]) -> bool {
-    std::iter::once(name)
-        .chain(aliases.iter().map(String::as_str))
-        .any(|candidate| candidate.eq_ignore_ascii_case(query))
 }
 
 #[cfg(test)]

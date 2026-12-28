@@ -4,10 +4,11 @@
 The window has a display and two buttons. Each step changes the display, so a look after it finds a change, except
 `focus`, which changes nothing. Pressing cmd+k fails as in a hidden app, which has no focused field. No element expands,
 and none takes a double click except where it is on screen. An app called "Slow" takes a while, "Many" has two windows,
-"Twins" two buttons called Add, "Long" 400 more buttons, and "Broken" answers with a snapshot ucu can't read. "Rebuilt"
-has a button called Fresh that is a new element at every read, and the one from the first read is gone. "Stale" has a
-button called Old at its first read only. "Ghost" has an image called Shown that is in every read and that the
-engine never finds. "Closing" loses its second window at the first step. After two clicks every
+"Twins" two buttons called Add, "Long" 400 more buttons, "Processes" a list with one of its 900 rows, and "Broken"
+answers with a snapshot ucu can't read. "Rebuilt" has a button called Fresh that is a new element at every read, and
+the one from the first read is gone. "Stale" has a button called Old at its first read only. "Ghost" has an image
+called Shown that is in every read and that the engine never finds. "Closing" loses its second window at the first
+step. After two clicks every
 window has a button called Later. Google Chrome has two windows with the same title: the user's, and one where ucu puts
 the agent's on the fake desktop. For an app whose name starts with "Dated" it is an engine from before a click
 could name its window, and "Dated Twin" has two windows at one place. While $HOME/list-gone exists, a click in a
@@ -21,6 +22,7 @@ from pathlib import Path
 
 LOG = Path(os.environ["FAKE_ENGINE_LOG"])
 COUNT = LOG.with_name("clicks")
+NOT_SENT = {"delivery": "not_delivered", "retry": "safe"}
 
 
 def log(entry):
@@ -43,6 +45,9 @@ def snapshot(app):
         extra = [{"role": "button", "name": "Add", "ref_id": "@s1:e3", "available_actions": ["Click"]}]
     if app == "Long":
         extra = [{"role": "button", "name": f"Item {at}", "ref_id": f"@s1:e{at}"} for at in range(10, 410)]
+    if app == "Processes":
+        extra = [{"role": "outline", "ref_id": "@s1:e50", "children_count": 900, "children": [
+            {"role": "treeitem", "name": "launchd", "ref_id": "@s1:e51"}]}]
     if app == "Rebuilt":  # its window is new at every read, and what the first read saw is gone
         reads = LOG.with_name("rebuilt")
         reads.write_text(str(int(reads.read_text()) + 1 if reads.exists() else 1))
@@ -76,12 +81,19 @@ def full_left(app):
 
 def main():
     arguments = sys.argv[1:]
-    stdin_text = sys.stdin.read() if "--stdin" in arguments else None
+    stdin_text = sys.stdin.read() if "--stdin" in arguments or arguments[:2] == ["batch", "-"] else None
     entry = {"args": arguments, "session": os.environ.get("AGENT_DESKTOP_SESSION")}
     if stdin_text is not None:
         entry["stdin"] = stdin_text
     log(entry)
     command = arguments[0]
+    response = LOG.with_name("next-batch")
+    if command == "batch" and response.exists():
+        reply(json.loads(response.read_text()))
+        response.unlink()
+        return
+    if command == "batch":
+        entries = json.loads(stdin_text)  # fail the test if a batch went through argv
     if command == "session":
         reply({"activation": {"environment": "AGENT_DESKTOP_SESSION", "value": "run-1"}})
     elif command in ("set-value", "type") and "--stdin" in arguments:
@@ -120,36 +132,47 @@ def main():
         reply([{"id": "w-7", "title": app}] if full_left(app) else [])
     elif command == "list-windows":  # the real engine's data is the list itself
         reply([{"id": "w-1", "title": "One"}, {"id": "w-2", "title": "Two"}])
+    elif command == "wait":
+        kind = arguments[arguments.index("--surface") + 1]
+        if kind in ("popover", "alert"):
+            reply(error={"code": "TIMEOUT", "disposition": NOT_SENT,
+                         "details": {"predicate": "surface", "surface": kind,
+                                     "last_observed": [], "unread": kind == "alert"}})
+        else:
+            reply({"found": True, "surface": {"type": "sheet" if kind == "any" or "Other surface" in arguments else kind}})
     elif command == "batch" and any(str(entry["args"].get("app", "")).startswith("Dated")
-                                    and "window_id" in entry["args"] for entry in json.loads(arguments[1])):
-        reply(error={"code": "INVALID_ARGS", "suggestion": "Use the same argument names as the matching CLI command",
+                                    and "window_id" in entry["args"] for entry in entries):
+        reply(error={"code": "INVALID_ARGS", "disposition": NOT_SENT,
+                     "suggestion": "Use the same argument names as the matching CLI command",
                      "message": "Batch entry 0 ('mouse-click') failed validation: Invalid batch args for "
                                 "'mouse-click': unknown field `window_id`, expected one of `xy`, `button`, `count`, "
                                 "`modifiers`, `app`"})
     elif command == "batch":
         results = []
         gone = Path(os.environ["HOME"]) / "list-gone"  # a list of saved accounts the browser took down just now
-        for entry in json.loads(arguments[1]):
+        for entry in entries:
             if gone.exists() and str(entry["args"].get("window_id", "")).startswith("w-95"):
                 gone.unlink()
                 results.append({"ok": False, "command": entry["command"],
-                                "error": {"code": "ELEMENT_NOT_FOUND", "message": "No window with that id"}})
+                                "error": {"code": "ELEMENT_NOT_FOUND", "message": "No window with that id",
+                                          "disposition": NOT_SENT}})
                 break
             if str(entry["args"].get("ref_id", "")).endswith(("e99", "e88")):
                 results.append({"ok": False, "command": entry["command"],
-                                "error": {"code": "STALE_REF", "message": "That ref is stale"}})
+                                "error": {"code": "STALE_REF", "message": "That ref is stale", "disposition": NOT_SENT}})
                 break
             if entry["args"].get("ref_id") == "@s1:e71":  # as the real engine says it of an element that is gone
                 results.append({"ok": False, "command": entry["command"], "error": {
                     "code": "APP_UNRESPONSIVE", "message": "Accessibility surface read failed for AXRole",
                     "suggestion": "Retry after the application finishes updating its accessibility surfaces",
-                    "details": {"ax_error": -25202}}})
+                    "details": {"ax_error": -25202}, "disposition": NOT_SENT}})
                 break
             if entry["command"] in ("expand", "double-click"):
                 reason = {"expand": "Expand is not available",
                           "double-click": "semantic gesture is unavailable and physical fallback is denied"}
                 results.append({"ok": False, "command": entry["command"], "error": {
                     "code": "ACTION_NOT_SUPPORTED", "message": "Target is not actionable: supported_action",
+                    "disposition": NOT_SENT,
                     "suggestion": "Target an element that advertises the action (check available_actions in a "
                                   "fresh snapshot).",
                     "details": {"checks": [{"check": "enabled", "status": "pass"}, {

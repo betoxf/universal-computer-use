@@ -1,8 +1,17 @@
 use super::*;
-use crate::actions::physical_target::tests::fake::{deadline, expired};
 use std::time::Duration;
 
 const BUDGET: Duration = Duration::from_millis(40);
+
+fn deadline() -> Deadline {
+    Deadline::detached_after(30_000).expect("a thirty second deadline must build")
+}
+
+fn expired() -> Deadline {
+    let deadline = Deadline::detached_after(1).expect("a one millisecond deadline must build");
+    std::thread::sleep(Duration::from_millis(5));
+    deadline
+}
 
 #[test]
 fn an_unbounded_gesture_and_a_first_press_keep_the_command_deadline() {

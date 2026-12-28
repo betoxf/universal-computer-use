@@ -1,9 +1,16 @@
+use agent_desktop_core::PrivateFileOps;
 use std::hash::{BuildHasher, RandomState};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[path = "locality_tests.rs"]
 mod locality_tests;
+#[path = "owner_group_tests.rs"]
+mod owner_group_tests;
+
+#[path = "created_acl_tests.rs"]
+mod created_acl_tests;
+
 #[path = "owner_tests.rs"]
 mod owner_tests;
 
@@ -13,6 +20,8 @@ mod owner_token_tests;
 mod path_tests;
 #[path = "replace_tests.rs"]
 mod replace_tests;
+#[path = "state_root_owner_tests.rs"]
+mod state_root_owner_tests;
 
 static SCRATCH_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -29,7 +38,9 @@ impl Scratch {
     }
 
     pub(super) fn adopt(root: PathBuf) -> Self {
-        std::fs::create_dir_all(&root).expect("scratch root must be creatable");
+        super::WindowsPrivateFile::new()
+            .ensure_private(&root)
+            .expect("the scratch root must be creatable as a private directory");
         Self { root }
     }
 

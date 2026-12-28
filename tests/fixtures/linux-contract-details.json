@@ -1,0 +1,288 @@
+{
+  "character_outside_layout": {
+    "code": "ACTION_NOT_SUPPORTED",
+    "details": {
+      "cause": "character_outside_layout",
+      "physical_delivery_started": false
+    },
+    "disposition": {
+      "delivery": "not_delivered",
+      "retry": "safe"
+    },
+    "message": "A character in the text is outside the layout of the Wayland session keyboard",
+    "suggestion": "Use the semantic set-value on the element instead of typing the text"
+  },
+  "delivered_events": {
+    "code": "ACTION_FAILED",
+    "details": {
+      "delivered_events": 3,
+      "physical_delivery_started": true
+    },
+    "disposition": {
+      "delivery": "delivery_uncertain",
+      "retry": "unsafe"
+    },
+    "message": "At least 3 keyboard events were confirmed before Wayland delivery stopped (including any bootstrap keys); further delivery is uncertain",
+    "suggestion": "Read the target's state before retrying; keyboard input may already have been sent"
+  },
+  "display_mapping": {
+    "code": "PLATFORM_NOT_SUPPORTED",
+    "details": {
+      "reason": "display_mapping"
+    },
+    "disposition": {
+      "delivery": "unknown",
+      "retry": "unknown"
+    },
+    "message": "The display's place in the Wayland screenshot could not be proven",
+    "suggestion": "Read the app with 'snapshot' instead, or give every display the same scale"
+  },
+  "display_unavailable": {
+    "code": "PLATFORM_NOT_SUPPORTED",
+    "details": {
+      "detail": "",
+      "display_unavailable": "not_configured",
+      "retryable": false
+    },
+    "disposition": {
+      "delivery": "unknown",
+      "retry": "unknown"
+    },
+    "message": "No display server is configured in this session",
+    "suggestion": "Run inside a desktop session with DISPLAY or WAYLAND_DISPLAY set"
+  },
+  "emergency_release_acknowledged": {
+    "code": "ACTION_FAILED",
+    "details": {
+      "delivered_events": 2,
+      "emergency_release_acknowledged": false,
+      "emergency_release_posted": true,
+      "physical_delivery_started": true
+    },
+    "disposition": {
+      "delivery": "delivered_unverified",
+      "retry": "unsafe"
+    },
+    "message": "delivery stopped",
+    "suggestion": "Release the keys"
+  },
+  "emergency_release_posted": {
+    "code": "ACTION_FAILED",
+    "details": {
+      "delivered_events": 2,
+      "emergency_release_acknowledged": false,
+      "emergency_release_posted": true,
+      "physical_delivery_started": true
+    },
+    "disposition": {
+      "delivery": "delivered_unverified",
+      "retry": "unsafe"
+    },
+    "message": "delivery stopped",
+    "suggestion": "Release the keys"
+  },
+  "focus_outcome": {
+    "code": "ACTION_FAILED",
+    "details": {
+      "check": "target_focus",
+      "focus_outcome": "uncertain",
+      "physical_delivery_started": false
+    },
+    "disposition": {
+      "delivery": "delivered_unverified",
+      "retry": "unsafe"
+    },
+    "message": "Keyboard focus on the target could not be proven; keyboard delivery was refused"
+  },
+  "held_input_unrecorded": {
+    "code": "ACTION_FAILED",
+    "details": {
+      "cause": "held_input_unrecorded",
+      "physical_delivery_started": false
+    },
+    "disposition": {
+      "delivery": "not_delivered",
+      "retry": "safe"
+    },
+    "message": "Input cannot be sent because held input cannot be recorded: the session has no private runtime directory: XDG_RUNTIME_DIR must name a directory, not a symlink, that this user owns with mode 0700",
+    "suggestion": "Run the command in a session whose XDG_RUNTIME_DIR is private to this user (owned by it, mode 0700) and that has a local display, then retry"
+  },
+  "monitor_transform": {
+    "code": "PLATFORM_NOT_SUPPORTED",
+    "details": {
+      "reason": "monitor_transform",
+      "transform": 9
+    },
+    "disposition": {
+      "delivery": "unknown",
+      "retry": "unknown"
+    },
+    "message": "The compositor reports monitor transform 9, which this tool cannot turn",
+    "suggestion": "Set the monitor to one of the eight transforms Wayland defines, or read the layout with the compositor's own settings"
+  },
+  "physical_delivery_started": {
+    "code": "PLATFORM_NOT_SUPPORTED",
+    "details": {
+      "detail": "",
+      "display_unavailable": "not_configured",
+      "physical_delivery_started": false,
+      "retryable": false
+    },
+    "disposition": {
+      "delivery": "not_delivered",
+      "retry": "safe"
+    },
+    "message": "No display server is configured in this session",
+    "suggestion": "Run inside a desktop session with DISPLAY or WAYLAND_DISPLAY set"
+  },
+  "pointer_display_mapping": {
+    "code": "ACTION_NOT_SUPPORTED",
+    "details": {
+      "cause": "ratio_unmatched",
+      "physical_delivery_started": false,
+      "reason": "display_mapping"
+    },
+    "disposition": {
+      "delivery": "not_delivered",
+      "retry": "safe"
+    },
+    "message": "The window's scale and place on the display could not be proven, so no pointer position can be proven for it",
+    "suggestion": "Use the semantic action on the element instead of physical input"
+  },
+  "popup_not_observed": {
+    "code": "ACTION_FAILED",
+    "details": {
+      "action": "expand",
+      "kind": "popup_not_observed",
+      "popup_present": false,
+      "steps": []
+    },
+    "disposition": {
+      "delivery": "not_delivered",
+      "retry": "safe"
+    },
+    "message": "The requested popup was not observed after the opener action",
+    "suggestion": "Inspect a fresh snapshot before taking another action; no automatic retry is safe."
+  },
+  "raw_input_emitted": {
+    "code": "ACTION_NOT_SUPPORTED",
+    "details": {
+      "raw_input_emitted": false,
+      "requires_daemon_owned_transaction": true
+    },
+    "disposition": {
+      "delivery": "not_delivered",
+      "retry": "safe"
+    },
+    "message": "Standalone key-down is unavailable in stateless mode",
+    "suggestion": "Use the atomic 'press', 'mouse-click' or 'drag'; spanning holds require a daemon-owned session that can release input after disconnect"
+  },
+  "requires_daemon_owned_transaction": {
+    "code": "ACTION_NOT_SUPPORTED",
+    "details": {
+      "raw_input_emitted": false,
+      "requires_daemon_owned_transaction": true
+    },
+    "disposition": {
+      "delivery": "not_delivered",
+      "retry": "safe"
+    },
+    "message": "Standalone mouse-down is unavailable in stateless mode",
+    "suggestion": "Use the atomic 'press', 'mouse-click' or 'drag'; spanning holds require a daemon-owned session that can release input after disconnect"
+  },
+  "resolve_no_candidate": {
+    "code": "STALE_REF",
+    "details": {
+      "complete": true,
+      "kind": "resolve_no_candidate",
+      "retryable": true
+    },
+    "disposition": {
+      "delivery": "not_delivered",
+      "retry": "safe"
+    },
+    "message": "Stored ref does not match any live element",
+    "recovery": {
+      "requires_fresh_snapshot": true,
+      "retryable": true,
+      "strategy": "refresh_snapshot_then_retry_original"
+    },
+    "suggestion": "Run 'snapshot' to refresh, then retry with the updated ref."
+  },
+  "search_incomplete": {
+    "code": "AMBIGUOUS_TARGET",
+    "details": {
+      "search_incomplete": true
+    },
+    "disposition": {
+      "delivery": "not_delivered",
+      "retry": "safe"
+    },
+    "message": "The search for the item ended at its limit before it covered the container",
+    "suggestion": "Refresh the snapshot and inspect the element before deciding whether to retry."
+  },
+  "selection_index_unproven": {
+    "code": "ACTION_NOT_SUPPORTED",
+    "details": {
+      "kind": "selection_index_unproven",
+      "retryable": false
+    },
+    "disposition": {
+      "delivery": "not_delivered",
+      "retry": "safe"
+    },
+    "message": "The container's selection indices cannot be mapped to accessible rows safely",
+    "suggestion": "A headless select cannot establish a safe index mapping, so refreshing or retrying it does not help. This operation needs headed mode, which moves the pointer to click the row on X11. Use --headed only if the user explicitly asked for that; otherwise report this limitation to the user. The result is checked against the row's selected state."
+  },
+  "toolkit_ignores_editable_text": {
+    "code": "ACTION_NOT_SUPPORTED",
+    "details": {
+      "cause": "toolkit_ignores_editable_text"
+    },
+    "disposition": {
+      "delivery": "not_delivered",
+      "retry": "safe"
+    },
+    "message": "This toolkit accepts EditableText writes and applies none of them",
+    "suggestion": "The headed physical route and semantic text writes are unavailable; choose another input-capable target"
+  },
+  "wayland_session": {
+    "code": "ACTION_NOT_SUPPORTED",
+    "details": {
+      "cause": "wayland_session",
+      "physical_delivery_started": false
+    },
+    "disposition": {
+      "delivery": "not_delivered",
+      "retry": "safe"
+    },
+    "message": "A click is not available through the compositor on Wayland",
+    "suggestion": "Use the semantic action on the element instead of physical input"
+  },
+  "window_active": {
+    "code": "ACTION_FAILED",
+    "details": {
+      "cause": "not_active",
+      "check": "window_active",
+      "physical_delivery_started": false
+    },
+    "disposition": {
+      "delivery": "not_delivered",
+      "retry": "safe"
+    },
+    "message": "The target window could not be confirmed active, so no key was sent",
+    "suggestion": "A pending system dialog can hold the keyboard; dismiss it, or focus the window, then retry"
+  },
+  "write_ignored": {
+    "code": "ACTION_FAILED",
+    "details": {
+      "cause": "write_ignored"
+    },
+    "disposition": {
+      "delivery": "delivered_unverified",
+      "retry": "unsafe"
+    },
+    "message": "The field still holds its old text, so the write was not applied",
+    "suggestion": "Use physical typing for this field"
+  }
+}

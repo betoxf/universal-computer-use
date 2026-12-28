@@ -48,32 +48,23 @@ pub(crate) fn display_cause_error(cause: &DisplayCause) -> AdapterError {
             "display_unavailable": cause.as_str(),
             "detail": address,
         })),
-        DisplayCause::Refused { detail } => AdapterError::new(
-            ErrorCode::PlatformNotSupported,
-            format!("The session's display server refused the connection: {detail}"),
-        )
-        .with_suggestion(
-            "Check that the display server accepts this user, or correct DISPLAY and WAYLAND_DISPLAY",
-        )
-        .with_details(serde_json::json!({
-            "display_unavailable": cause.as_str(),
-            "detail": detail,
-        })),
+        DisplayCause::Refused { detail: reason } | DisplayCause::AuthRefused { reason } => {
+            AdapterError::new(
+                ErrorCode::PlatformNotSupported,
+                format!("The session's display server refused the connection: {reason}"),
+            )
+            .with_suggestion(
+                "Check that the display server accepts this user, or correct DISPLAY and WAYLAND_DISPLAY",
+            )
+            .with_details(serde_json::json!({
+                "display_unavailable": cause.as_str(),
+                "detail": reason,
+            }))
+        }
         DisplayCause::Silent => {
             AdapterError::timeout("The display server did not answer in time")
                 .with_suggestion("Retry, or check that DISPLAY names a server that is running")
         }
-        DisplayCause::AuthRefused { reason } => AdapterError::new(
-            ErrorCode::PlatformNotSupported,
-            format!("The session's display server refused the connection: {reason}"),
-        )
-        .with_suggestion(
-            "Check that the display server accepts this user, or correct DISPLAY and WAYLAND_DISPLAY",
-        )
-        .with_details(serde_json::json!({
-            "display_unavailable": cause.as_str(),
-            "detail": reason,
-        })),
     };
     let mut details = error
         .details

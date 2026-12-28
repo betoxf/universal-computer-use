@@ -6,25 +6,26 @@ use std::time::Duration;
 
 use agent_desktop_core::{AdapterError, Deadline, ErrorCode, InteractionLease};
 
-use super::held_journal::HeldJournal;
 use super::progress::Progress;
 use super::signal_release;
-use super::sink::X11Sink;
 use super::sink_error::SinkError;
-use super::worker::{self, ABORT_SUGGESTION, Link, Report};
+use super::stream::X11Stream;
+use super::worker::{self, ABORT_SUGGESTION, Link, Report, StreamLink, StreamReply};
 use super::worker_slot::{self, WorkerSlot};
 use super::xtest_sink::XtestSink;
-use crate::input::delivery::{Delivery, Gate};
+use crate::input::deliver::{Delivery, Gate};
+use crate::input::held_journal::HeldJournal;
+use crate::input::held_scope::runtime_root;
 use crate::input::keyboard::keymap::Keymap;
 use crate::input::plan::Plan;
 use crate::input::release_state::ReleaseState;
 
-const WORKER_GRACE: Duration = Duration::from_millis(250);
+pub(crate) const WORKER_GRACE: Duration = Duration::from_millis(250);
 const RELEASE_ALLOWANCE: Duration = Duration::from_secs(2);
 
 pub(crate) struct CallEnv<'a> {
     pub(crate) deadline: Deadline,
-    pub(crate) journal: Option<HeldJournal>,
+    pub(crate) journal_root: Option<std::path::PathBuf>,
     pub(crate) slot: Arc<WorkerSlot>,
     pub(crate) release_on_signal: bool,
     pub(crate) lease: Option<&'a InteractionLease>,
@@ -38,7 +39,6 @@ pub(crate) fn run(
 ) -> Result<Delivery, AdapterError> {
     let deadline = lease.deadline();
     let display = display.to_owned();
-    let journal = HeldJournal::in_runtime_dir(&display);
     let cutoff = deadline.remaining() + RELEASE_ALLOWANCE;
     run_journaled(
         move || XtestSink::connect(&display, deadline, cutoff),
@@ -46,7 +46,7 @@ pub(crate) fn run(
         gate,
         CallEnv {
             deadline,
-            journal,
+            journal_root: runtime_root(),
             slot: worker_slot::shared(),
             release_on_signal: true,
             lease: Some(lease),
@@ -54,23 +54,97 @@ pub(crate) fn run(
     )
 }
 
+/// Starts one typing worker that keeps its connection, release journal, and
+/// signal release for a whole echo-paced payload.
+pub(crate) fn start_streaming(
+    display: &str,
+    lease: &InteractionLease,
+) -> Result<X11Stream, AdapterError> {
+    let deadline = lease.deadline();
+    let display = display.to_owned();
+    let cutoff = deadline.remaining() + RELEASE_ALLOWANCE;
+    start_streaming_with(
+        move || XtestSink::connect(&display, deadline, cutoff),
+        CallEnv {
+            deadline,
+            journal_root: runtime_root(),
+            slot: worker_slot::shared(),
+            release_on_signal: true,
+            lease: Some(lease),
+        },
+    )
+}
+
+pub(crate) fn start_streaming_with(
+    open: impl FnOnce() -> Result<XtestSink, AdapterError> + Send + 'static,
+    env: CallEnv<'_>,
+) -> Result<X11Stream, AdapterError> {
+    let CallEnv {
+        deadline,
+        journal_root,
+        slot,
+        release_on_signal,
+        lease,
+    } = env;
+    let claim = slot.claim(deadline)?;
+    let lease = lease.map(retain_lease).transpose()?;
+    let progress = Arc::new(Progress::default());
+    let armed =
+        release_on_signal.then(|| signal_release::arm(Arc::clone(&progress), Arc::clone(&slot)));
+    let (requests_tx, requests) = channel();
+    let (replies, replies_rx) = channel();
+    let (proceed_tx, proceed) = channel();
+    let link = StreamLink {
+        requests,
+        replies,
+        proceed,
+        journal_root,
+    };
+    let worker_progress = Arc::clone(&progress);
+    let spawned = thread::Builder::new()
+        .name("x11-input-stream".to_owned())
+        .spawn(move || {
+            let _claim = claim;
+            let _lease = lease;
+            match open() {
+                Ok(sink) => worker::work_streaming(sink, link, deadline, &worker_progress),
+                Err(error) => {
+                    let _ = link.replies.send(StreamReply::Done(Err(error)));
+                }
+            }
+        });
+    if spawned.is_err() {
+        return Err(AdapterError::internal("The input worker could not start")
+            .with_disposition(agent_desktop_core::DeliverySemantics::not_delivered()));
+    }
+    let mut stream = X11Stream::new(
+        requests_tx,
+        replies_rx,
+        proceed_tx,
+        progress,
+        armed,
+        deadline,
+    );
+    stream.open()?;
+    Ok(stream)
+}
+
 pub(crate) fn live_keymap(display: &str, lease: &InteractionLease) -> Result<Keymap, AdapterError> {
     let deadline = lease.deadline();
     let display = display.to_owned();
-    let journal = HeldJournal::in_runtime_dir(&display);
     let cutoff = deadline.remaining() + RELEASE_ALLOWANCE;
     read_keymap(
         move || XtestSink::connect(&display, deadline, cutoff),
-        journal,
+        runtime_root(),
         worker_slot::shared(),
         deadline,
         Some(lease),
     )
 }
 
-fn read_keymap<S: X11Sink + 'static>(
-    open: impl FnOnce() -> Result<S, AdapterError> + Send + 'static,
-    journal: Option<HeldJournal>,
+fn read_keymap(
+    open: impl FnOnce() -> Result<XtestSink, AdapterError> + Send + 'static,
+    journal_root: Option<std::path::PathBuf>,
     slot: Arc<WorkerSlot>,
     deadline: Deadline,
     lease: Option<&InteractionLease>,
@@ -81,24 +155,27 @@ fn read_keymap<S: X11Sink + 'static>(
         let _claim = claim;
         let _lease = lease;
         let mut sink = open()?;
-        if let Some(journal) = journal {
-            journal.release_stale(&mut sink)?;
+        if let (Some(root), Ok(scope)) = (journal_root, sink.scope()) {
+            HeldJournal::at(root, scope, std::process::id()).release_stale(&mut sink)?;
         }
         sink.keymap().map_err(SinkError::into_adapter)
     });
-    read.finish(deadline)
-        .unwrap_or_else(|| Err(worker::mark_started(deadline.timeout_error(), false)))
+    read.finish(deadline).unwrap_or_else(|| {
+        Err(deadline
+            .timeout_error()
+            .with_details(serde_json::json!({ "physical_delivery_started": false })))
+    })
 }
 
-pub(crate) fn run_journaled<S: X11Sink + 'static>(
-    open: impl FnOnce() -> Result<S, AdapterError> + Send + 'static,
+pub(crate) fn run_journaled(
+    open: impl FnOnce() -> Result<XtestSink, AdapterError> + Send + 'static,
     plans: Vec<Plan>,
     gate: Gate<'_>,
     env: CallEnv<'_>,
 ) -> Result<Delivery, AdapterError> {
     let CallEnv {
         deadline,
-        journal,
+        journal_root,
         slot,
         release_on_signal,
         lease,
@@ -113,7 +190,7 @@ pub(crate) fn run_journaled<S: X11Sink + 'static>(
     let link = Link {
         reports,
         proceed,
-        journal,
+        journal_root,
     };
     let worker_progress = Arc::clone(&progress);
     let spawned = thread::Builder::new()
@@ -200,3 +277,7 @@ mod planning_tests;
 #[cfg(test)]
 #[path = "session_cancel_tests.rs"]
 mod cancel_tests;
+
+#[cfg(test)]
+#[path = "session_severed_tests.rs"]
+mod severed_tests;

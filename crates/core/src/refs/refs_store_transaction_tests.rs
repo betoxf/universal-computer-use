@@ -14,7 +14,7 @@ fn entry(name: &str, root_ref: Option<&str>) -> crate::RefEntry {
             value: None,
             description: None,
             native_id: None,
-            unique_at_capture: true,
+            proof: crate::IdentityProof::Unique,
         },
         geometry: RefGeometry {
             bounds_space: None,
@@ -37,6 +37,7 @@ fn entry(name: &str, root_ref: Option<&str>) -> crate::RefEntry {
             root_ref: root_ref.map(str::to_string),
             path_is_absolute: root_ref.is_some(),
             path: smallvec::SmallVec::new(),
+            chain: Default::default(),
         },
     }
 }
@@ -100,6 +101,8 @@ fn two_process_transactions_preserve_disjoint_drill_updates() {
             .env("AGENT_DESKTOP_TX_LABEL", label)
             .env("AGENT_DESKTOP_TX_READY", &ready)
             .env("AGENT_DESKTOP_TX_GO", &go)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
             .spawn()
             .unwrap();
         children.push((child, ready));
@@ -110,8 +113,14 @@ fn two_process_transactions_preserve_disjoint_drill_updates() {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     std::fs::write(&go, b"go").unwrap();
-    for (child, _) in &mut children {
-        assert!(child.wait().unwrap().success());
+    for (child, _) in children {
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "transaction writer failed\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
     let updated = store.load_snapshot(&snapshot_id).unwrap();
     assert_eq!(updated.len(), 4);
@@ -162,17 +171,22 @@ fn crash_before_rename_preserves_the_previous_snapshot() {
     map.try_allocate(entry("Original", None)).unwrap();
     let snapshot_id = store.save_new_snapshot(&map).unwrap();
     let snapshot_path = store.snapshot_path(&snapshot_id);
-    let status = std::process::Command::new(std::env::current_exe().unwrap())
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
         .arg("--exact")
         .arg("refs::refs_store::transaction_tests::subprocess_crash_before_snapshot_rename")
         .arg("--nocapture")
         .env("HOME", &home)
         .env("AGENT_DESKTOP_CRASH_SNAPSHOT", &snapshot_id)
         .env("AGENT_DESKTOP_TEST_CRASH_BEFORE_RENAME", &snapshot_path)
-        .status()
+        .output()
         .unwrap();
 
-    assert!(!status.success());
+    assert!(
+        !output.status.success(),
+        "crash child must abort\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
     let persisted = store.load_snapshot(&snapshot_id).unwrap();
     assert_eq!(persisted.len(), 1);
     assert_eq!(

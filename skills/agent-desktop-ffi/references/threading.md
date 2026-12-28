@@ -19,7 +19,7 @@ finite deadline and do not take the interaction lease.
 |------------------|----------|
 | read + read | Both may run concurrently; neither waits for the interaction lease |
 | read + mutation | The read does not wait for the lease and may overlap the mutation; its result is a point-in-time observation, not a transaction |
-| mutation + mutation | Application-scoped leases for different applications run together. The same application, and every machine-wide lease (no target, shared pointer or keyboard, focus steal, or `press` into the session keyboard on Linux and Windows), runs one holder at a time. A waiter consumes its command deadline and returns a structured timeout if it cannot acquire the lease |
+| mutation + mutation | Application-scoped leases for different applications run together. The same application, and every machine-wide lease (no target, shared pointer or keyboard, focus steal, an action that can open a window such as a click or a select, or `press` into the session keyboard on Linux and Windows), runs one holder at a time. A waiter consumes its command deadline and returns a structured timeout if it cannot acquire the lease |
 | native-handle call on another thread | Rejected with `AD_RESULT_ERR_INVALID_ARGS`; use a qualified ref instead |
 
 Snapshots, finds, gets, display/window/app listings, screenshots, clipboard
@@ -31,16 +31,20 @@ threads, but the snapshot can overlap the action; callers that require
 observe-then-act ordering must wait for the snapshot result before dispatching
 the action.
 
-Desktop mutations take process-independent locks. On macOS and Linux the
-machine-wide lock is an advisory lock at
-`/tmp/agent-desktop-<uid>/interaction.lock`. An application lease holds that
-file in shared mode and then exclusive locks under `apps/` keyed by bundle id
-and process id. On Windows the same split uses a token-derived lock file:
-exclusive for the machine-wide lease, shared for an application lease, plus
-per-application lock files. A machine-wide lease is exclusive and waits until
-application leases release. CLI and FFI builds therefore let different
-applications run together, and serialize everything else, across threads,
-processes and different HOME values for the same user. The lock is
+Desktop mutations take a process-independent lock: an advisory
+`agent-desktop-<uid>/interaction.lock` in Darwin's per-user cache directory
+on macOS, in `/run/user/<uid>` on Linux while it exists and is private to the
+user (`/tmp` when neither logind's marker nor the runtime directory is visible;
+mutations refuse on a logind host before the runtime directory exists), and a
+token-derived lock file on Windows. CLI and FFI builds therefore share it
+across threads, processes and different HOME values for the same
+user. The lock coordinates processes that share the selected directory; a
+process that hides it in a private mount namespace is outside it. An
+application lease holds that file shared and then the application's own lock
+files beside it, keyed by bundle id and process id, so mutations of different
+applications run together and a machine-wide lease waits for all of them. Every
+lease waits for that file behind `interaction.gate`, so application leases that
+come after a waiting machine-wide lease don't go ahead of it. The lock is
 command-scoped, not transaction-scoped: another actor may change the UI between
 an observation and a later action, or between two separate actions.
 

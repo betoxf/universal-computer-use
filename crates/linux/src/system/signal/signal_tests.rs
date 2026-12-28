@@ -3,6 +3,7 @@ use std::cell::{Cell, RefCell};
 use agent_desktop_core::{DeliverySemantics, ErrorCode};
 
 use super::{Kernel, Sent, Signal, send_through};
+use crate::system::process::foreign;
 use crate::system::process::identity::Identity;
 
 struct Fake {
@@ -11,6 +12,7 @@ struct Fake {
     deliver: Result<(), i32>,
     delivered: Cell<u32>,
     opened: Cell<u32>,
+    looked_up: Cell<u32>,
 }
 
 impl Fake {
@@ -23,6 +25,7 @@ impl Fake {
             deliver: Ok(()),
             delivered: Cell::new(0),
             opened: Cell::new(0),
+            looked_up: Cell::new(0),
         }
     }
 }
@@ -31,6 +34,7 @@ impl Kernel for Fake {
     type Handle = ();
 
     fn identity(&self, _pid: u32, _instance: &str) -> Identity {
+        self.looked_up.set(self.looked_up.get() + 1);
         self.identities
             .borrow_mut()
             .pop()
@@ -178,4 +182,69 @@ mod live {
             Sent::AlreadyGone
         );
     }
+}
+
+struct Unproven;
+
+impl Kernel for Unproven {
+    type Handle = ();
+
+    fn identity(&self, _pid: u32, _instance: &str) -> Identity {
+        use crate::system::process::liveness::identity_against;
+        use crate::system::process::proc_stat::ProcStat;
+        use crate::system::process::proc_state::ProcState;
+        let stat = ProcStat {
+            state: ProcState::Sleeping,
+            parent: 1,
+            start_time: 9,
+        };
+        identity_against(Ok(Some(stat)), "unknown:9", "unknown:9")
+    }
+
+    fn open(&self, _pid: u32) -> Result<(), i32> {
+        panic!("no descriptor may be opened for an unproven identity")
+    }
+
+    fn deliver(&self, _handle: &(), _signal: Signal) -> Result<(), i32> {
+        panic!("no signal may be sent to an unproven identity")
+    }
+}
+
+#[test]
+fn a_process_with_an_unproven_identity_is_refused_unsent_and_never_signalled() {
+    let error = send_through(&Unproven, 7, "unknown:9", Signal::Kill).expect_err("refused");
+
+    assert_eq!(error.code, ErrorCode::ActionFailed);
+    assert_eq!(error.disposition, DeliverySemantics::not_delivered());
+}
+
+#[test]
+fn a_foreign_pid_is_never_opened_or_signalled() {
+    let fake = Fake::new(&[Identity::Same, Identity::Same]);
+    let error = send_through(&fake, 4242, "bus:guid::1.5", Signal::Term)
+        .expect_err("a foreign pid is refused");
+    assert_eq!(error.code, ErrorCode::ActionFailed);
+    assert_eq!(fake.opened.get(), 0);
+    assert_eq!(fake.delivered.get(), 0);
+}
+
+#[test]
+fn local_instance_is_checked_despite_foreign_pid_collision() {
+    let pid = foreign::tests::ForeignPid::new();
+    foreign::record(pid.get(), foreign::instance_of("guid", ":1.5"));
+    let local = Fake::new(&[Identity::Same, Identity::Same]);
+    let instance = "10e75f567acd43a7bd9022951064ee2f:9";
+    assert_eq!(
+        send_through(&local, pid.get(), instance, Signal::Term).expect("local identity is checked"),
+        Sent::Delivered
+    );
+    assert_eq!(local.looked_up.get(), 2);
+    let foreign = Fake::new(&[]);
+    for instance in ["bus:guid::1.5", "invalid"] {
+        let error = send_through(&foreign, pid.get(), instance, Signal::Kill).expect_err("refused");
+        assert_eq!(error.code, ErrorCode::ActionFailed);
+    }
+    assert_eq!(foreign.looked_up.get(), 0);
+    assert_eq!(foreign.opened.get(), 0);
+    assert_eq!(foreign.delivered.get(), 0);
 }

@@ -3,16 +3,17 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import Callable
 
-TIER_NAMES = ("x11-openbox", "x11-mutter", "wayland")
+TIER_NAMES = ("x11-openbox", "x11-mutter", "wayland", "wayland-wlr")
 MODE_NAMES = ("headless", "headed")
-ORACLE_NAMES = ("atspi", "gsettings", "x11", "proc", "pixels", "clipboard", "dbus", "applog")
+ORACLE_NAMES = ("atspi", "gsettings", "x11", "proc", "pixels", "clipboard", "dbus", "applog", "wlroots")
 DISPOSITIONS = ("pass", "asserted-refusal", "owner-decision", "outstanding")
 
 X11 = ("x11-openbox", "x11-mutter")
 OPENBOX_ONLY = ("x11-openbox",)
 MUTTER_ONLY = ("x11-mutter",)
 WAYLAND_ONLY = ("wayland",)
-ALL_TIERS = TIER_NAMES
+WLROOTS_ONLY = ("wayland-wlr",)
+ALL_TIERS = tuple(tier for tier in TIER_NAMES if tier not in WLROOTS_ONLY)
 HEADLESS = ("headless",)
 HEADED = ("headed",)
 BOTH_MODES = MODE_NAMES
@@ -45,8 +46,8 @@ class Leg:
 
 
 REGISTRY: tuple[Leg, ...] = (
-    Leg('ref_actions.expand', 'A ref expands the Calculator menu and reveals its children, then restores', 'Calculator', ('x11-openbox',), ('headless', 'headed'), ('atspi', 'x11'), 'pass', ''),
-    Leg('ref_actions.collapse', 'A ref collapses the Calculator menu and hides its children, then restores', 'Calculator', ('x11-openbox',), ('headless', 'headed'), ('atspi', 'x11'), 'pass', ''),
+    Leg('ref_actions.expand', 'A ref expands the Calculator menu and reveals its children, then restores', 'Calculator', ('x11-openbox',), ('headed',), ('atspi', 'x11'), 'pass', ''),
+    Leg('ref_actions.collapse', 'A ref collapses the Calculator menu and hides its children, then restores', 'Calculator', ('x11-openbox',), ('headed',), ('atspi', 'x11'), 'pass', ''),
     Leg('ref_actions.scroll', 'Ref scroll changes visible Settings rows, then restores', 'Settings', ('x11-openbox', 'x11-mutter'), ('headed',), ('atspi', 'x11'), 'pass', ''),
     Leg('ref_actions.scroll_headless_refusal', 'Headless ref scroll is refused without changing visible rows', 'Settings', ('x11-openbox',), ('headless',), ('atspi', 'x11'), 'asserted-refusal', "the leg asserts the product's refusal as its expected outcome"),
     Leg('ref_actions.scroll_to', 'Ref scroll-to reveals an offscreen control and restores the viewport', 'Settings', ('x11-openbox',), ('headless', 'headed'), ('atspi', 'x11'), 'pass', ''),
@@ -56,7 +57,7 @@ REGISTRY: tuple[Leg, ...] = (
     Leg('ref_actions.double_click_headless_refusal', 'Headless double-click is refused without selecting text', 'Text Editor', ('x11-openbox',), ('headless',), ('atspi', 'x11'), 'asserted-refusal', "the leg asserts the product's refusal as its expected outcome"),
     Leg('ref_actions.triple_click', 'Ref triple-click selects a document line and restores selection', 'Text Editor', ('x11-openbox', 'x11-mutter'), ('headed',), ('atspi', 'x11'), 'pass', ''),
     Leg('ref_actions.triple_click_headless_refusal', 'Headless triple-click is refused without selecting text', 'Text Editor', ('x11-openbox',), ('headless',), ('atspi', 'x11'), 'asserted-refusal', "the leg asserts the product's refusal as its expected outcome"),
-    Leg('ref_actions.right_click', 'Ref right-click opens the raw context menu and restores it', 'Text Editor', ('x11-openbox', 'x11-mutter'), ('headless', 'headed'), ('atspi', 'x11'), 'pass', ''),
+    Leg('ref_actions.right_click', 'Ref right-click opens the raw context menu and restores it', 'Text Editor', ('x11-openbox', 'x11-mutter'), ('headed',), ('atspi', 'x11'), 'pass', ''),
     Leg('ref_actions.hover', 'Ref hover exposes native status text and restores it', 'Qt window', ('x11-openbox', 'x11-mutter'), ('headed',), ('atspi', 'x11'), 'pass', ''),
     Leg('ref_actions.hover_headless_refusal', 'Headless ref hover is refused without exposing status text', 'Qt window', ('x11-openbox',), ('headless',), ('atspi', 'x11'), 'asserted-refusal', "the leg asserts the product's refusal as its expected outcome"),
     Leg('ref_actions.drag', 'Ref drag selects document text and restores selection', 'Text Editor', ('x11-openbox',), ('headed',), ('atspi', 'x11'), 'pass', ''),
@@ -86,9 +87,9 @@ REGISTRY: tuple[Leg, ...] = (
     Leg('gaps.event_app-terminated_scoped_quiet', 'app-terminated scoped quiet with independent restoration', 'Calculator and Text Editor', ('x11-openbox', 'x11-mutter'), ('headless',), ('atspi', 'x11', 'proc'), 'pass', ''),
     Leg('gaps.event_app-terminated_unscoped_success', 'app-terminated unscoped success with independent restoration', 'Calculator and Text Editor', ('x11-openbox', 'x11-mutter'), ('headless',), ('atspi', 'x11', 'proc'), 'pass', ''),
     Leg('gaps.event_app-terminated_unscoped_quiet', 'app-terminated unscoped quiet with independent restoration', 'Calculator and Text Editor', ('x11-openbox', 'x11-mutter'), ('headless',), ('atspi', 'x11', 'proc'), 'pass', ''),
-    Leg('gaps.event_focus-changed_scoped_success', 'focus-changed scoped success with independent restoration', 'Calculator and Text Editor', ('x11-openbox', 'x11-mutter'), ('headless',), ('atspi', 'x11', 'proc'), 'pass', ''),
+    Leg('gaps.event_focus-changed_scoped_success', 'focus-changed scoped success with independent restoration', 'Calculator and Text Editor', ('x11-openbox', 'x11-mutter'), ('headed',), ('atspi', 'x11', 'proc'), 'pass', ''),
     Leg('gaps.event_focus-changed_scoped_quiet', 'focus-changed scoped quiet with independent restoration', 'Calculator and Text Editor', ('x11-openbox', 'x11-mutter'), ('headless',), ('atspi', 'x11', 'proc'), 'pass', ''),
-    Leg('gaps.event_focus-changed_unscoped_success', 'focus-changed unscoped success with independent restoration', 'Calculator and Text Editor', ('x11-openbox', 'x11-mutter'), ('headless',), ('atspi', 'x11', 'proc'), 'pass', ''),
+    Leg('gaps.event_focus-changed_unscoped_success', 'focus-changed unscoped success with independent restoration', 'Calculator and Text Editor', ('x11-openbox', 'x11-mutter'), ('headed',), ('atspi', 'x11', 'proc'), 'pass', ''),
     Leg('gaps.event_focus-changed_unscoped_quiet', 'focus-changed unscoped quiet with independent restoration', 'Calculator and Text Editor', ('x11-openbox', 'x11-mutter'), ('headless',), ('atspi', 'x11', 'proc'), 'pass', ''),
     Leg('gaps.timeout_explicit', 'disabled action uses explicit timeout without an effect', 'Calculator Undo', ('x11-openbox', 'x11-mutter'), ('headless', 'headed'), ('atspi',), 'asserted-refusal', 'permanently disabled Undo must refuse without changing text/state; zero timeout is one immediate ACTION_FAILED check'),
     Leg('gaps.timeout_short', 'disabled action uses short timeout without an effect', 'Calculator Undo', ('x11-openbox', 'x11-mutter'), ('headless', 'headed'), ('atspi',), 'asserted-refusal', 'permanently disabled Undo must refuse without changing text/state; zero timeout is one immediate ACTION_FAILED check'),
@@ -122,7 +123,7 @@ REGISTRY: tuple[Leg, ...] = (
     Leg('zero_bounds.files_container_raw_only', 'A zero-axis Files container gets no ref and is covered as raw geometry', 'Files', ('x11-openbox', 'x11-mutter'), ('headless',), ('atspi',), 'pass', ''),
     Leg('zero_bounds.settings_container_raw_only', 'A zero-axis Settings container gets no ref and is covered as raw geometry', 'Settings', ('x11-openbox', 'x11-mutter'), ('headless',), ('atspi',), 'pass', ''),
     Leg('zero_bounds.hidden_menu_items_not_visible', 'Hidden menu bar items read as not visible', 'Terminal', ('x11-openbox', 'x11-mutter'), ('headless',), ('atspi',), 'pass', ''),
-    Leg('duplicates.two_processes_distinct_window_ids', 'Two Calculator processes have distinct window ids that each snapshot', 'Calculator', ('x11-openbox', 'x11-mutter'), ('headless',), ('atspi',), 'pass', ''),
+    Leg('duplicates.two_processes_distinct_window_ids', 'Two Calculator processes have distinct window ids that each snapshot', 'Calculator', ('x11-openbox', 'x11-mutter'), ('headed',), ('atspi',), 'pass', ''),
     Leg('duplicates.main_menu_nodes_separate', 'Main Menu resolves its menubutton and switch as separate nodes', 'Calculator', ('x11-openbox', 'x11-mutter'), ('headless',), ('atspi',), 'pass', ''),
     Leg('toolkit_qt.refs_and_completeness', 'The first snapshot of the Qt window is complete with refs', 'Qt window', ('x11-openbox', 'x11-mutter'), ('headless',), ('applog',), 'pass', ''),
     Leg('toolkit_qt.headless_click_logged_once', 'A headless click logs exactly one activation', 'Qt window', ('x11-openbox',), ('headless',), ('applog',), 'pass', ''),
@@ -131,6 +132,7 @@ REGISTRY: tuple[Leg, ...] = (
     Leg('toolkit_qt.wait_menu_closes', 'wait --menu-closed succeeds after the menu closes', 'Qt window', ('x11-openbox',), ('headless',), ('applog',), 'pass', ''),
     Leg('toolkit_qt.menu_already_open', 'A menu predicate reads the already-open state at once', 'Qt window', ('x11-openbox',), ('headless',), ('applog',), 'pass', ''),
     Leg('toolkit_qt.headed_click_logged_once', 'A headed click logs exactly one activation', 'Qt window', ('x11-openbox', 'x11-mutter'), ('headed',), ('applog',), 'pass', ''),
+    Leg('toolkit_qt.sibling_hidden_window_survivor_clicks', 'Two same-title Qt windows of one process: after one hides, list-windows shows one and a headed click lands in it', 'Qt Twins', ('x11-openbox',), ('headed',), ('applog',), 'pass', ''),
     Leg('headed_actions.focus_reads_active_window', "The product's focus step makes the target the active window", 'Calculator', ('x11-openbox', 'x11-mutter'), ('headed',), ('atspi', 'x11'), 'pass', ''),
     Leg('headed_actions.type_text', 'Headed typing reaches the document', 'Text Editor', ('x11-openbox', 'x11-mutter'), ('headed',), ('atspi', 'x11'), 'pass', ''),
     Leg('pointer.drag_delivery_report', 'The drag delivery report agrees with the oracle delivered and undelivered', 'Text Editor', ('x11-openbox',), ('headed',), ('x11', 'atspi'), 'pass', ''),
@@ -138,20 +140,22 @@ REGISTRY: tuple[Leg, ...] = (
     Leg('pointer.mouse_click_delivery_report', 'The mouse-click delivery report agrees with the oracle delivered and undelivered', 'Calculator', ('x11-openbox',), ('headed',), ('x11', 'atspi'), 'pass', ''),
     Leg('occlusion.ordinary_cover_removed_click_lands', 'An ordinary cover is removed by focus preparation and the click lands', 'Calculator over Text Editor', ('x11-openbox', 'x11-mutter'), ('headed',), ('x11', 'atspi'), 'pass', ''),
     Leg('occlusion.above_cover_refused_no_effect', 'An above-layer cover is refused with no effect in either window', 'Calculator over Text Editor', ('x11-openbox',), ('headed',), ('x11', 'atspi'), 'asserted-refusal', "the leg asserts the product's refusal as its expected outcome"),
+    Leg('occlusion.popup_above_cover_named', 'An override-redirect popup above an above-layer cover is the interceptor the refusal names, with no effect in the editor', 'Popup over Calculator over Text Editor', ('x11-openbox',), ('headed',), ('x11', 'atspi'), 'asserted-refusal', "the leg asserts the product's refusal naming the popup as its expected outcome"),
     Leg('occlusion.above_flag_dropped_click_lands', 'Without the above flag the same click lands in the editor', 'Calculator over Text Editor', ('x11-openbox',), ('headed',), ('x11', 'atspi'), 'pass', ''),
     Leg('text_entry.typed_text_reaches_document', 'Typed text reaches the document', 'Text Editor', ('x11-openbox',), ('headed',), ('atspi', 'x11'), 'pass', ''),
     Leg('text_entry.held_key_released', 'A held key is not left pressed', 'Text Editor', ('x11-openbox', 'x11-mutter'), ('headed',), ('atspi', 'x11'), 'pass', ''),
     Leg('text_entry.press_combos_edit_document', 'press return inserts one newline, ctrl+a then backspace empties the document, and no modifier stays down', 'Text Editor', ('x11-openbox', 'x11-mutter'), ('headed',), ('atspi', 'x11'), 'pass', ''),
     Leg('non_interference.active_window_unchanged_by_semantic_click', 'A semantic click leaves the active window and the pointer as they were', 'Calculator', ('x11-openbox', 'x11-mutter'), ('headless',), ('x11', 'atspi'), 'pass', ''),
-    Leg('lifecycle.close_app_undelivered_report', 'close-app reports not delivered when the process stays', 'Calculator', ('x11-openbox', 'x11-mutter'), ('headless',), ('x11', 'proc'), 'pass', ''),
-    Leg('lifecycle.focus_window_active_reads', 'focus-window makes the target active by the X11 reads', 'Calculator', ('x11-openbox', 'x11-mutter'), ('headless',), ('x11', 'proc'), 'pass', ''),
-    Leg('lifecycle.minimize_restore', 'minimize and restore change the window state the oracle reads', 'Calculator', ('x11-openbox',), ('headless',), ('x11', 'proc'), 'pass', ''),
+    Leg('lifecycle.close_app_undelivered_report', 'close-app reports not delivered when the process stays', 'Calculator', ('x11-openbox', 'x11-mutter'), HEADED, ('x11', 'proc'), 'pass', ''),
+    Leg('lifecycle.focus_window_active_reads', 'focus-window makes the target active by the X11 reads', 'Calculator', ('x11-openbox', 'x11-mutter'), ('headed',), ('x11', 'proc'), 'pass', ''),
+    Leg('lifecycle.minimize_restore', 'minimize and restore change the window state the oracle reads', 'Calculator', ('x11-openbox',), ('headed',), ('x11', 'proc'), 'pass', ''),
     Leg('lifecycle.maximize_restore', 'maximize and restore change the window state the oracle reads', 'Calculator', ('x11-openbox',), ('headless',), ('x11', 'proc'), 'pass', ''),
-    Leg('lifecycle.window_operation_delivery_reports', 'move, resize and minimize reports agree with the oracle both ways', 'Calculator', ('x11-openbox',), ('headless',), ('x11', 'proc'), 'pass', ''),
-    Leg('clipboard.text_roundtrip', 'Text round trips against a foreign producer and reader', 'foreign client', ('x11-openbox', 'x11-mutter'), ('headless',), ('clipboard',), 'pass', ''),
-    Leg('clipboard.image_roundtrip', 'An image round trips against a foreign producer and reader', 'foreign client', ('x11-openbox', 'x11-mutter'), ('headless',), ('clipboard',), 'pass', ''),
-    Leg('clipboard.owner_outlives_setter', 'The selection owner outlives the setter process', 'foreign client', ('x11-openbox', 'x11-mutter'), ('headless',), ('clipboard',), 'pass', ''),
-    Leg('clipboard.clear_leaves_empty', 'clipboard-clear leaves the clipboard empty', 'foreign client', ('x11-openbox', 'x11-mutter'), ('headless',), ('clipboard',), 'pass', ''),
+    Leg('lifecycle.window_operation_delivery_reports', 'move, resize and minimize reports agree with the oracle both ways', 'Calculator', ('x11-openbox',), ('headed',), ('x11', 'proc'), 'pass', ''),
+    Leg('lifecycle.minimize_headless_refusal', 'a headless minimize of the focused window is refused by policy and leaves the window as it was', 'Calculator', ('x11-openbox',), ('headless',), ('x11', 'proc'), 'asserted-refusal', 'POLICY_DENIED, not_delivered; the window stays unminimized'),
+    Leg('clipboard.text_roundtrip', 'Text round trips against a foreign producer and reader', 'foreign client', ('x11-openbox', 'x11-mutter'), ('headed',), ('clipboard',), 'pass', ''),
+    Leg('clipboard.image_roundtrip', 'An image round trips against a foreign producer and reader', 'foreign client', ('x11-openbox', 'x11-mutter'), ('headed',), ('clipboard',), 'pass', ''),
+    Leg('clipboard.owner_outlives_setter', 'The selection owner outlives the setter process', 'foreign client', ('x11-openbox', 'x11-mutter'), ('headed',), ('clipboard',), 'pass', ''),
+    Leg('clipboard.clear_leaves_empty', 'clipboard-clear leaves the clipboard empty', 'foreign client', ('x11-openbox', 'x11-mutter'), ('headed',), ('clipboard',), 'pass', ''),
     Leg('events.window_opened_quiet', 'wait --event window-opened times out with no transition', 'Calculator, Text Editor, Files, Terminal', ('x11-openbox',), ('headless',), ('atspi', 'proc'), 'pass', ''),
     Leg('events.window_closed_transition', 'wait --event window-closed succeeds on a real transition', 'Calculator, Text Editor, Files, Terminal', ('x11-openbox',), ('headless',), ('atspi', 'proc'), 'pass', ''),
     Leg('events.window_closed_quiet', 'wait --event window-closed times out with no transition', 'Calculator, Text Editor, Files, Terminal', ('x11-openbox', 'x11-mutter'), ('headless',), ('atspi', 'proc'), 'pass', ''),
@@ -163,7 +167,7 @@ REGISTRY: tuple[Leg, ...] = (
     Leg('menus.wait_menu_opens_calculator', 'wait --menu succeeds on the Calculator main menu', 'Calculator, Terminal', ('x11-openbox', 'x11-mutter'), ('headless',), ('atspi',), 'pass', ''),
     Leg('menus.wait_menu_closes_calculator', 'wait --menu-closed succeeds on the Calculator main menu', 'Calculator, Terminal', ('x11-openbox', 'x11-mutter'), ('headless',), ('atspi',), 'pass', ''),
     Leg('menus.wait_menu_already_open', 'A menu predicate reads the already-open state at once', 'Calculator, Terminal', ('x11-openbox', 'x11-mutter'), ('headless',), ('atspi',), 'pass', ''),
-    Leg('menus.preferences_find_ref', 'A menu find ref opens a unique Preferences dialog observed through AT-SPI', 'Calculator', ('x11-mutter',), HEADLESS, ('atspi', 'x11'), 'pass'),
+    Leg('menus.preferences_find_ref', 'A menu find ref opens a unique Preferences dialog observed through AT-SPI', 'Calculator', ('x11-mutter',), HEADED, ('atspi', 'x11'), 'pass'),
     Leg('menus.hidden_bar_timeout_message', 'A hidden menu bar times out with the landed message', 'Calculator, Terminal', ('x11-openbox', 'x11-mutter'), ('headless',), ('atspi',), 'asserted-refusal', "the leg asserts the product's refusal as its expected outcome"),
     Leg('identity.restart_old_id_window_not_found', 'After a restart the old window id answers WINDOW_NOT_FOUND', 'Calculator', ('x11-openbox', 'x11-mutter'), ('headless',), ('atspi', 'proc'), 'pass', ''),
     Leg('identity.restart_new_id_resolves', 'After a restart the new window id resolves', 'Calculator', ('x11-openbox', 'x11-mutter'), ('headless',), ('atspi', 'proc'), 'pass', ''),
@@ -198,6 +202,21 @@ REGISTRY: tuple[Leg, ...] = (
     Leg('batch_contract.entry_failure_and_stop_on_error', 'A failed batch entry reports its own STALE_REF and later entries still run; --stop-on-error halts with stopped.reason and the failing index; the display shows exactly the entries that ran', 'Calculator', ('x11-openbox', 'x11-mutter'), ('headless',), ('atspi',), 'asserted-refusal', 'the failing entry answers STALE_REF inside an ok batch envelope; stopped.reason stop_on_error at index 1; display 78 without the flag and 7 with it'),
 )
 
+REGISTRY += (
+    Leg('pointer.scaled_gtk3_click_lands', 'A headed click on a GTK3 window drawn at GDK_SCALE=2 lands once on the button its ref names', 'Zoo GTK3 at GDK_SCALE=2', ('x11-openbox',), ('headed',), ('applog',), 'pass', ''),
+    Leg('pointer.scaled_qt_click_lands', 'A headed click on a Qt window drawn at QT_SCALE_FACTOR=1.5 lands once on the button its ref names', 'Qt window at QT_SCALE_FACTOR=1.5', ('x11-openbox',), ('headed',), ('applog',), 'pass', ''),
+)
+
+REGISTRY += (
+    Leg('wayland_wlr.press_reaches_the_focused_window', 'press and a modifier chord reach the focused GTK3 entry of a wlroots session through the virtual keyboard', 'Zoo GTK3', WLROOTS_ONLY, HEADED, ('atspi',), 'pass', ''),
+    Leg('wayland_wlr.press_into_an_unfocused_window_is_refused', 'press into a window another window has taken the focus from is refused with the Wayland session cause and types nothing', 'Zoo GTK3 and Zoo GTK4', WLROOTS_ONLY, HEADED, ('atspi',), 'asserted-refusal', 'ACTION_NOT_SUPPORTED, cause=wayland_session, not_delivered, entry unchanged'),
+    Leg('wayland_wlr.mouse_click_xy_lands_once', 'mouse-click at a screen point lands once on the button under it through the virtual pointer', 'Zoo GTK3', WLROOTS_ONLY, HEADED, ('applog', 'wlroots'), 'pass', ''),
+    Leg('wayland_wlr.ref_click_is_refused_for_a_native_surface', 'a headed ref click on a native Wayland GTK3 surface is refused with the display mapping reason and a private session suggestion, and the application log stays empty', 'Zoo GTK3', WLROOTS_ONLY, HEADED, ('applog',), 'asserted-refusal', 'ACTION_NOT_SUPPORTED, reason=display_mapping, suggestion names a private session, not_delivered'),
+    Leg('wayland_wlr.ref_drag_is_refused_for_a_native_surface', 'a headed drag between refs of a native Wayland GTK3 surface is refused with the display mapping reason and a drag between screen points still works', 'Zoo GTK3', WLROOTS_ONLY, HEADED, ('applog', 'wlroots'), 'asserted-refusal', 'ACTION_NOT_SUPPORTED, reason=display_mapping, not_delivered, application log empty; the screen-point drag is delivered'),
+    Leg('wayland_wlr.list_displays_match_outputs', 'list-displays on a wlroots session reports every output with the logical rectangle and scale the compositor holds, across a negative origin and a fractional scale', 'a headless wlroots compositor', WLROOTS_ONLY, HEADLESS, ('wlroots',), 'pass', ''),
+    Leg('wayland_wlr.clipboard_owner_lifetime', 'A clipboard set outlives the CLI and an independent wl-paste reads it; killing the detached owner leaves no content and clipboard-get reports not found', 'a headless wlroots compositor', WLROOTS_ONLY, HEADED, ('clipboard',), 'pass', ''),
+)
+
 RESTORED_MUTTER_EVENTS = (
     'gaps.event_window-opened_scoped_success.mutter_owner',
     'gaps.event_window-opened_scoped_quiet.mutter_owner',
@@ -220,6 +239,10 @@ REGISTRY += tuple(
         f"Zoo {label}", ALL_TIERS, HEADLESS, ("atspi", "applog"), "pass")
     for toolkit, label in (("gtk3", "GTK3"), ("gtk4", "GTK4"), ("qt", "Qt"))
     for suffix in ("", "_windows")
+)
+
+REGISTRY += (
+    Leg('ref_replacement.gtk4_recreated_button_and_twin', 'A ref to a unique GTK4 button is refused with STALE_REF and not_delivered while the button is destroyed, then reaches the button made again through the capture proof and reports a replacement; a ref that had a twin stays refused after one twin is deleted', 'Replace GTK4', ('x11-openbox',), ('headless',), ('atspi', 'applog'), 'pass', ''),
 )
 
 _BY_ID = {leg.id: leg for leg in REGISTRY}

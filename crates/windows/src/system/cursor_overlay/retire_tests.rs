@@ -13,11 +13,58 @@ fn root() -> &'static Path {
 
 const SESSION: &str = "s0000001";
 
-/// While the ledger holds only the live generation, there is no earlier renderer to
-/// clear and the sweep costs an enable nothing.
+/// The shipped ledger pins what the sweep clears: every generation before the live
+/// one, and never the live one.
 #[test]
-fn the_shipped_ledger_gives_the_sweep_nothing_to_do() {
-    assert!(retirement_targets(root(), SESSION, &PROTOCOL_GENERATIONS).is_empty());
+fn the_shipped_ledger_targets_every_earlier_generation_and_not_the_live_one() {
+    let targets = retirement_targets(root(), SESSION, None, &PROTOCOL_GENERATIONS, &[]);
+    let earlier = &PROTOCOL_GENERATIONS[..PROTOCOL_GENERATIONS.len() - 1];
+
+    assert_eq!(
+        targets,
+        earlier
+            .iter()
+            .map(|generation| pipe_name_for_generation(root(), SESSION, None, generation))
+            .collect::<Vec<_>>()
+    );
+    assert!(targets.contains(&pipe_name_for_generation(root(), SESSION, None, "w2")));
+    assert!(!targets.contains(&pipe_name(root(), SESSION, None)));
+}
+
+/// An agent's upgrade must clear that agent's pipe of every retired generation.
+/// The renderer behind it draws on its own, so a sweep that only cleared the
+/// agent-less pipes would leave a `w1` cursor on screen for the session's life.
+#[test]
+fn an_agent_upgrade_targets_that_agents_pipe_of_every_retired_generation() {
+    let targets = retirement_targets(root(), SESSION, Some("agent-a"), &PROTOCOL_GENERATIONS, &[]);
+    let earlier = &PROTOCOL_GENERATIONS[..PROTOCOL_GENERATIONS.len() - 1];
+    let mut expected = Vec::new();
+    for generation in earlier {
+        expected.push(pipe_name_for_generation(
+            root(),
+            SESSION,
+            Some("agent-a"),
+            generation,
+        ));
+        expected.push(pipe_name_for_generation(root(), SESSION, None, generation));
+    }
+
+    assert_eq!(targets, expected);
+    for generation in earlier {
+        assert!(
+            !targets.contains(&pipe_name_for_generation(
+                root(),
+                SESSION,
+                Some("agent-b"),
+                generation
+            )),
+            "another agent's renderer is not this agent's to retire"
+        );
+    }
+    assert!(
+        !targets.contains(&pipe_name(root(), SESSION, Some("agent-a"))),
+        "the live generation must never be a retirement target"
+    );
 }
 
 /// What a bump must produce: the displaced generation's name becomes a target,
@@ -26,7 +73,7 @@ fn the_shipped_ledger_gives_the_sweep_nothing_to_do() {
 /// to start, or end that renderer's process outright.
 #[test]
 fn a_bumped_ledger_targets_the_displaced_generation_and_never_the_live_one() {
-    let targets = retirement_targets(root(), SESSION, &["w1", "w2"]);
+    let targets = retirement_targets(root(), SESSION, None, &["w1", "w2"], &[]);
 
     assert_eq!(
         targets,
@@ -48,7 +95,7 @@ fn a_bumped_ledger_targets_the_displaced_generation_and_never_the_live_one() {
 /// question rather than a comparison of a value with itself.
 #[test]
 fn a_target_is_scoped_to_the_session_being_enabled() {
-    let targets = retirement_targets(root(), SESSION, &["x1", "x2"]);
+    let targets = retirement_targets(root(), SESSION, None, &["x1", "x2"], &[]);
 
     assert_eq!(
         targets,
@@ -62,4 +109,38 @@ fn a_target_is_scoped_to_the_session_being_enabled() {
         !targets.contains(&pipe_name(root(), SESSION, None)),
         "and neither is the name this build is about to serve on"
     );
+}
+
+#[test]
+fn a_session_sweep_covers_discovered_retired_per_agent_pipes() {
+    let discovered = vec![
+        pipe_name_for_generation(root(), SESSION, Some("agent-a"), "w1"),
+        pipe_name_for_generation(root(), SESSION, Some("agent-b"), "w1"),
+    ];
+
+    let targets = retirement_targets(root(), SESSION, None, &PROTOCOL_GENERATIONS, &discovered);
+
+    for name in &discovered {
+        assert!(targets.contains(name), "{name} missing from {targets:?}");
+    }
+}
+
+#[test]
+fn an_agent_scoped_sweep_ignores_discovered_other_agent_pipes() {
+    let discovered = vec![pipe_name_for_generation(
+        root(),
+        SESSION,
+        Some("agent-b"),
+        "w1",
+    )];
+
+    let targets = retirement_targets(
+        root(),
+        SESSION,
+        Some("agent-a"),
+        &PROTOCOL_GENERATIONS,
+        &discovered,
+    );
+
+    assert!(!targets.contains(&discovered[0]), "{targets:?}");
 }

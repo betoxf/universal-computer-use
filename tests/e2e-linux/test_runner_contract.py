@@ -15,7 +15,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 
-from runner import gate, legs, main, report
+from runner import gate, legs, main, report, session_base
 from runner.legs import REGISTRY, Leg
 
 
@@ -111,6 +111,31 @@ class GateTests(unittest.TestCase):
         self.assertTrue(any("missing tool: Xvfb" in m for m in missing))
         self.assertTrue(any("xdotool" in m for m in missing))
 
+    def test_a_missing_wlroots_tool_makes_the_tier_unavailable_without_aborting_the_run(self):
+        with tempfile.TemporaryDirectory() as root:
+            env = {
+                "AGENT_DESKTOP_SESSION_BASE": str(Path(root) / "sessions"),
+                "AGENT_DESKTOP_E2E_BIN": str(make_binary(Path(root), "exit 0")),
+            }
+            missing = gate.check_prerequisites(
+                ("wayland-wlr",), which=lambda tool: None, env=env, gi_probe=lambda: None, platform="linux"
+            )
+        self.assertFalse(any("wayland-wlr" in item or "sway" in item for item in missing))
+        unmet = gate.tier_unmet("wayland-wlr", which=lambda tool: None)
+        for tool in ("sway", "swaymsg", "wayland-info"):
+            self.assertTrue(any(f"missing tool for tier wayland-wlr: {tool}" in item for item in unmet), unmet)
+        self.assertEqual(gate.tier_unmet("x11-mutter", which=lambda tool: None), [])
+        wlr_legs = [leg for leg in REGISTRY if "wayland-wlr" in leg.tiers]
+        self.assertTrue(wlr_legs)
+        with mock.patch.object(gate, "tier_unmet", return_value=unmet), \
+                mock.patch("runner.session.start_tier", side_effect=AssertionError("the tier must not start")):
+            outcomes = main._run_tier("wayland-wlr", wlr_legs, {}, Path("/nonexistent"), False)
+        self.assertTrue(outcomes)
+        self.assertEqual({row.outcome for row in outcomes}, {report.TIER_UNAVAILABLE})
+        self.assertTrue(all("sway" in row.detail for row in outcomes))
+        self.assertEqual(report.count_failures(outcomes), len(outcomes))
+        self.assertEqual({row.leg_id for row in outcomes}, {leg.id for leg in wlr_legs})
+
     def test_all_tools_found_passes(self):
         with tempfile.TemporaryDirectory() as root:
             wm = Path(root) / "wm" / "usr" / "bin"
@@ -149,13 +174,13 @@ class GateTests(unittest.TestCase):
             ({"AGENT_DESKTOP_SESSION_BASE": "/custom"}, Path("/custom")),
         )
         for env, expected in cases:
-            with self.subTest(env=env), mock.patch.object(Path, "mkdir", autospec=True) as mkdir, \
-                    mock.patch.object(os, "getuid", return_value=1234):
+            with self.subTest(env=env), mock.patch.object(os, "geteuid", return_value=1234), \
+                    mock.patch.object(session_base, "ensure_private") as ensure:
                 gate.check_prerequisites(
                     ("x11-mutter",), env=env, platform="linux",
                     which=lambda tool: f"/usr/bin/{tool}", gi_probe=lambda: None,
                 )
-                mkdir.assert_called_once_with(expected, mode=0o700, parents=True, exist_ok=True)
+                ensure.assert_called_once_with(expected)
 
     def test_run_without_interaction_lease_exits_two_before_the_gate(self):
         environment = {name: value for name, value in os.environ.items()
@@ -200,6 +225,7 @@ class ReportTests(unittest.TestCase):
         accepted = [
             report.LegOutcome("a", "x11-openbox", "headless", report.PASS),
             report.LegOutcome("b", "x11-openbox", "headless", report.REFUSED),
+            report.LegOutcome("c", "wayland-wlr", "headed", report.SKIPPED, detail="no ext_data_control"),
         ]
         self.assertEqual(report.count_failures(accepted), 0)
         self.assertEqual(report.exit_code(report.count_failures(accepted), False), 0)
@@ -208,6 +234,15 @@ class ReportTests(unittest.TestCase):
                 report.LegOutcome("z", "x11-openbox", "headless", rejected)
             ]
             self.assertEqual(report.exit_code(report.count_failures(outcomes), False), 1)
+
+    def test_a_skipped_leg_is_named_with_its_reason_and_is_not_a_pass(self):
+        outcomes = [
+            report.LegOutcome("a", "wayland-wlr", "headed", report.PASS),
+            report.LegOutcome("b", "wayland-wlr", "headed", report.SKIPPED, detail="the compositor lacks the global"),
+        ]
+        text = report.render(outcomes)
+        self.assertIn("skipped          b  -- the compositor lacks the global", text)
+        self.assertIn("summary: pass 1, skipped 1", text)
 
     def test_render_groups_by_tier_and_mode(self):
         outcomes = [

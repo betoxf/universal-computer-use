@@ -98,7 +98,8 @@ fn run(
     }
     let token = random_token()?;
     let identity = super::clipboard_helper_identity::HelperIdentity::discover()?;
-    let mut command = Command::new(&identity.path);
+    let helper = super::clipboard_helper_stage::PreparedHelper::from_identity(identity)?;
+    let mut command = Command::new(helper.path());
     command
         .arg(operation)
         .args(args)
@@ -115,9 +116,8 @@ fn run(
             "AGENT_DESKTOP_MACOS_HELPER_DEADLINE_MS",
             deadline.remaining_ms().to_string(),
         );
-    let output =
-        super::clipboard_helper_process::run(&mut command, input, deadline, Some(&identity))
-            .map_err(|error| classify_mutation_failure(operation, error, false))?;
+    let output = super::clipboard_helper_process::run(&mut command, input, deadline, Some(&helper))
+        .map_err(|error| classify_mutation_failure(operation, error, false))?;
     let response = parse_output(&output, &token, operation)
         .map_err(|error| classify_mutation_failure(operation, error, true))?;
     if protocol::is_mutating(operation)

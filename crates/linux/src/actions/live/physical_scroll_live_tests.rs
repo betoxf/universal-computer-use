@@ -1,11 +1,10 @@
 use super::live_bench::Bench;
 use super::live_scroll_tests::read;
-use super::physical_receiver_world::ReceiverWorld;
 use super::physical_x11_oracle::{cover_above, cover_viewable, wait_for_free_keyboard_focus};
 use crate::input::physical::target_pointer::{scroll_steps, wheel_deltas};
 use crate::input::physical::target_world::LiveWorld;
 use crate::input::x11::live_tests::shell_stage_has_focus;
-use crate::tree::live::live_launch::{Launched, nonce};
+use crate::tree::test_support::live_launch::{Launched, nonce};
 use agent_desktop_core::{DeliverySemantics, InteractionPolicy, SystemOps};
 use std::time::Duration;
 
@@ -101,7 +100,7 @@ Gtk.main()
 "#;
 
 #[test]
-#[ignore = "drives GTK in scripts/private-session.sh --wm"]
+#[ignore = "drives GTK in tests/e2e-linux/session/private-session.sh --wm"]
 fn ref_wheel_refuses_a_covering_window_and_reaches_the_uncovered_target() {
     for mode in ["covered", "late"] {
         for direction in [
@@ -242,13 +241,8 @@ fn ref_wheel_refuses_a_covering_window_and_reaches_the_uncovered_target() {
                         });
                 }
             };
-            let world = ReceiverWorld::new(
-                LiveWorld {
-                    bus: bench.adapter().bus(),
-                    lease: &lease,
-                },
-                &await_cover,
-            );
+            let world =
+                LiveWorld::new(bench.adapter().bus(), &lease).before_each_check(&await_cover);
             let element = crate::tree::atspi_element(&target).unwrap();
             let deltas = wheel_deltas(&direction, 21);
             let error = scroll_steps(
@@ -303,7 +297,7 @@ fn ref_wheel_refuses_a_covering_window_and_reaches_the_uncovered_target() {
                 hit()
             );
             scroll_steps(
-                &world.live,
+                &world,
                 element,
                 deltas,
                 InteractionPolicy::headed(),

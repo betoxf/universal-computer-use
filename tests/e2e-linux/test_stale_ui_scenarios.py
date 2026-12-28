@@ -42,6 +42,17 @@ class StaleVerdictTests(unittest.TestCase):
                 problems = observation.stale_verdict(envelope, "", shown)
                 self.assertTrue(any(expected in problem for problem in problems), problems)
 
+    def test_a_closed_surface_is_stale_with_a_suggestion_and_no_recovery(self):
+        closed = {"details": {"retryable": False, "kind": "surface_closed"}, "recovery": None}
+        self.assertEqual(observation.stale_verdict(refusal(closed), "", ""), [])
+        for name, extra, expected in (
+            ("recovery kept", {"recovery": {"strategy": observation.STALE_RECOVERY}}, "no recovery"),
+            ("no suggestion", {"suggestion": None}, "a suggestion"),
+        ):
+            with self.subTest(name=name):
+                problems = observation.stale_verdict(refusal(dict(closed, **extra)), "", "")
+                self.assertTrue(any(expected in problem for problem in problems), problems)
+
     def test_the_expected_code_is_one_exact_value(self):
         self.assertIsInstance(observation.EXPECTED_STALE_CODE, str)
         self.assertEqual(observation.EXPECTED_STALE_CODE, "STALE_REF")

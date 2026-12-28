@@ -10,15 +10,18 @@ fn test_serialize_with_size_check_rejects_oversized() {
     }
 
     let err = map.serialize_with_size_check().unwrap_err();
-    assert_eq!(err.code(), "INTERNAL");
-    assert!(err.to_string().contains("1MB"), "got: {err}");
+    assert_eq!(err.code(), "TREE_TOO_LARGE");
+    assert!(err.to_string().contains("1048576"), "got: {err}");
     let suggestion = err.suggestion().unwrap_or_default();
     assert!(suggestion.contains("--skeleton") && suggestion.contains("find"));
 
     let payload = crate::response::output::ErrorPayload::from_app_error(&err);
-    assert_eq!(payload.code, "INTERNAL");
+    assert_eq!(payload.code, "TREE_TOO_LARGE");
     assert!(payload.recovery.is_none());
-    assert_eq!(payload.disposition, crate::DeliverySemantics::unknown());
+    assert_eq!(
+        payload.disposition,
+        crate::DeliverySemantics::not_delivered()
+    );
 }
 
 #[test]

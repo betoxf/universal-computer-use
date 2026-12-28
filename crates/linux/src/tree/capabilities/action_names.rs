@@ -1,9 +1,13 @@
 use agent_desktop_core::{Action, LocatorField, actions::capability};
 
-use super::capability_rules::{Facts, rule_tokens, scroll_tokens};
+use super::capability_rules::{Facts, pointer_checkable, rule_tokens, scroll_tokens_with};
+use crate::system::display::session_capabilities::SessionCapabilities;
 use crate::tree::RawNode;
-use crate::tree::vocabulary::role_numbers::{LIST_ITEM, is_menu_item};
-use crate::tree::vocabulary::state_bits::{CHECKABLE, SELECTABLE};
+use crate::tree::properties::toolkit_id::ToolkitId;
+use crate::tree::vocabulary::role_numbers::{
+    CHECK_BOX, LIST_ITEM, PAGE_TAB, RADIO_BUTTON, carries_checked, is_menu_item,
+};
+use crate::tree::vocabulary::states::{CHECKABLE, SELECTABLE};
 
 pub(crate) fn selection_verbs(
     role: Option<u32>,
@@ -12,6 +16,8 @@ pub(crate) fn selection_verbs(
 ) -> &'static [&'static str] {
     if role == Some(LIST_ITEM) && selectable == Some(true) && checkable == Some(false) {
         &["select", "toggle"]
+    } else if role == Some(PAGE_TAB) && selectable == Some(true) {
+        &["select", "click", "press", "activate"]
     } else {
         &["select"]
     }
@@ -63,7 +69,15 @@ fn push_new(tokens: &mut Vec<String>, token: &str) {
 /// names through the one table, then the tokens that need more than a name.
 /// The result is unknown when a read the tokens depend on failed: a list that
 /// might be missing a token must not read as a complete one.
+#[cfg(test)]
 pub(crate) fn capabilities(node: &RawNode) -> LocatorField<Vec<String>> {
+    capabilities_in(node, &SessionCapabilities::current())
+}
+
+pub(crate) fn capabilities_in(
+    node: &RawNode,
+    session: &SessionCapabilities,
+) -> LocatorField<Vec<String>> {
     let Some(facts) = Facts::of(node) else {
         return LocatorField::Unknown;
     };
@@ -86,7 +100,10 @@ pub(crate) fn capabilities(node: &RawNode) -> LocatorField<Vec<String>> {
     for token in rule_tokens(&facts) {
         push_new(&mut tokens, token);
     }
-    for token in scroll_tokens(node) {
+    if pointer_checkable(&facts, session) {
+        push_new(&mut tokens, capability::CLICK);
+    }
+    for token in scroll_tokens_with(node, session) {
         push_new(&mut tokens, token);
     }
     LocatorField::Known(tokens)
@@ -115,21 +132,74 @@ pub(crate) fn click_verbs(role: Option<u32>) -> &'static [&'static str] {
 
 /// L41-22: GTK4's entry Activate calls gtk_widget_activate without an activation signal
 /// and ignores its false result. Other advertised click verbs remain usable.
-pub(crate) fn unsupported_entry_activation(
+///
+/// `toolkit` is read only for a text role, so a caller that reads it over the
+/// bus pays nothing for any other role.
+pub(crate) fn unsupported_entry_activation<T: std::borrow::Borrow<ToolkitId>>(
     role: Option<u32>,
     names: &[String],
-    toolkit: &crate::system::process::toolkit_id::ToolkitId,
+    toolkit: impl FnOnce() -> T,
 ) -> bool {
     use crate::tree::properties::toolkit_trust::{ToolkitKind, kind};
-    use crate::tree::vocabulary::role_numbers::{ENTRY, PASSWORD_TEXT, TEXT};
-    matches!(role, Some(ENTRY | PASSWORD_TEXT | TEXT))
-        && kind(toolkit) == ToolkitKind::Gtk4
+    use crate::tree::vocabulary::role_numbers::is_text_input;
+    role.is_some_and(is_text_input)
+        && kind(toolkit().borrow()) == ToolkitKind::Gtk4
         && names
             .iter()
             .any(|name| name.eq_ignore_ascii_case("activate"))
         && !click_verbs(role).iter().any(|verb| {
             *verb != "activate" && names.iter().any(|name| name.eq_ignore_ascii_case(verb))
         })
+}
+
+/// Whether no advertised action is proven to flip a checked control. A role
+/// that carries a checked state needs a verb that toggles it. A GTK4 check box
+/// or radio button names click-class verbs that run without changing the
+/// state, so only a toggle-class verb proves a route there; other toolkits
+/// answer their own click-class verbs.
+///
+/// `toolkit` is read only for a checked role that names no toggle-class verb.
+pub(crate) fn unproven_toggle_route<T: std::borrow::Borrow<ToolkitId>>(
+    role: Option<u32>,
+    names: &[String],
+    toolkit: impl FnOnce() -> T,
+) -> bool {
+    use crate::actions::call::resolve_verb;
+    use crate::tree::properties::toolkit_trust::{ToolkitKind, kind};
+    const TOGGLE_CLASS: [&str; 4] = ["toggle", "switch", "check", "uncheck"];
+    let Some(role) = role.filter(|role| carries_checked(*role)) else {
+        return false;
+    };
+    let toolkit = kind(toolkit().borrow());
+    if resolve_verb(names, toggle_verbs(None)).is_none() {
+        return !(toolkit != ToolkitKind::Gtk4
+            && resolve_verb(names, click_verbs(Some(role))).is_some());
+    }
+    matches!(role, CHECK_BOX | RADIO_BUTTON)
+        && resolve_verb(names, &TOGGLE_CLASS).is_none()
+        && toolkit == ToolkitKind::Gtk4
+}
+
+/// The verbs a click uses on a checked role. A non-GTK4 toolkit's own click
+/// verb is the person's gesture and runs its handler, so it is preferred. A
+/// GTK4 click-class verb runs without changing the checked state, so GTK4 uses
+/// its toggle verb. A role with no click verb falls back to the toggle verb.
+pub(crate) fn checked_click_verbs<T: std::borrow::Borrow<ToolkitId>>(
+    role: Option<u32>,
+    names: &[String],
+    toolkit: impl FnOnce() -> T,
+) -> &'static [&'static str] {
+    use crate::tree::properties::toolkit_trust::{ToolkitKind, kind};
+    let verbs = click_verbs(role);
+    if role.is_some_and(carries_checked)
+        && let Some(index) = verbs
+            .iter()
+            .position(|verb| names.iter().any(|name| name.eq_ignore_ascii_case(verb)))
+        && kind(toolkit().borrow()) != ToolkitKind::Gtk4
+    {
+        return &verbs[index..=index];
+    }
+    toggle_verbs(None)
 }
 
 /// The action names a dispatch tries for `action`, in order.

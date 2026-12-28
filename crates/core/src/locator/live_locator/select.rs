@@ -10,6 +10,7 @@ pub(crate) fn selected_indices(
             limit: Some(0) | None,
         } => (matches.to_vec(), false),
         LocatorSelection::All { limit: Some(limit) } => take(matches, limit as usize),
+        LocatorSelection::Limit(limit) => take(matches, limit as usize),
         LocatorSelection::Count => (Vec::new(), false),
         LocatorSelection::First => take(matches, 1),
         LocatorSelection::Last => (

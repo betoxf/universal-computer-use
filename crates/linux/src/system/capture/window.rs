@@ -1,194 +1,136 @@
-use agent_desktop_core::{
-    AdapterError, Deadline, DeliverySemantics, ErrorCode, ImageBuffer, Rect, WindowInfo,
-};
+use std::sync::Arc;
 
-use super::display::scale_for;
-use super::pixels::MAX_PIXELS;
-use super::window_context::{WindowContext, grab_failure};
+use agent_desktop_core::{AdapterError, Deadline, DisplayInfo, ErrorCode, ImageBuffer, WindowInfo};
+
+use super::png_encode::encode_png;
 use super::window_obstruction::{Cover, cover};
-use super::window_unit::{Unit, choose};
-use super::window_xid::xid_or_error;
-use crate::system::capture::capture_env::CaptureEnv;
-use crate::system::x11::FrameExtents;
-use crate::system::x11::capture::grab_error::GrabError;
-use crate::system::x11::capture::grab_rect::GrabRect;
-use crate::system::x11::capture::map_state::MapState;
+use super::window_plan::{
+    Geometry, Route, changed, covered, geometry_of, grab_failure, needs_instance, plan_of,
+    route_of, scale_of, settled_grab, stopped,
+};
+use super::window_proof::{CoverAfter, Sight, Verdict, judge_after};
+use super::window_xid::{read_window, xid_or_error};
+use crate::system::SharedBus;
+use crate::system::display::list_displays_in;
+use crate::system::display::session_capabilities::SessionCapabilities;
+use crate::system::process::proc_stat;
+use crate::system::window::surface_state::{Owner, SurfaceState};
+use crate::system::x11::DisplayReader;
+use crate::system::x11::capture::grab::DisplayGrabber;
+use crate::system::x11::stacking::types::StackingSource;
 use crate::tree::Extents;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Geometry {
-    client: Extents,
-    inset: (i16, i16),
-    frame: Option<Extents>,
-    frame_id: Option<u32>,
+/// The display, the window manager and the accessibility bus one capture
+/// reads, all concrete: a test runs against a real X server and bus.
+pub(crate) struct Capturer<'a> {
+    pub(crate) grabber: DisplayGrabber<'a>,
+    pub(crate) reader: DisplayReader<'a>,
+    bus: &'a SharedBus,
+    caps: &'a Arc<SessionCapabilities>,
 }
 
-fn refusal(code: ErrorCode, message: &str, suggestion: &str) -> AdapterError {
-    AdapterError::new(code, message)
-        .with_suggestion(suggestion)
-        .with_disposition(DeliverySemantics::not_delivered())
-}
-
-fn not_viewable(compositing: bool) -> AdapterError {
-    let message = if compositing {
-        "The window is not viewable, so it has no pixels to capture"
-    } else {
-        "The window is not viewable and the window manager does not composite, so it has no pixels to capture"
-    };
-    refusal(
-        ErrorCode::InvalidArgs,
-        message,
-        "Restore the window with 'restore', then retry",
-    )
-}
-
-fn stopped(window: &WindowInfo) -> AdapterError {
-    AdapterError::app_unresponsive(&window.app).with_details(serde_json::json!({
-        "pid": window.pid,
-        "process_instance": window.process_instance,
-    }))
-}
-
-fn covered() -> AdapterError {
-    refusal(
-        ErrorCode::ActionFailed,
-        "Another window is drawn over this window and its own pixels could not be read",
-        "Raise the window with 'focus-window', or move what covers it, then retry",
-    )
-    .with_details(serde_json::json!({ "reason": "covered" }))
-}
-
-fn inside_shadow(rect: Extents, shadow: Option<FrameExtents>) -> (Extents, (i16, i16)) {
-    let inset = shadow.and_then(|shadow| {
-        let left = i32::try_from(shadow.left).ok()?;
-        let right = i32::try_from(shadow.right).ok()?;
-        let top = i32::try_from(shadow.top).ok()?;
-        let bottom = i32::try_from(shadow.bottom).ok()?;
-        let width = rect.width.checked_sub(left)?.checked_sub(right)?;
-        let height = rect.height.checked_sub(top)?.checked_sub(bottom)?;
-        let inset = (i16::try_from(left).ok()?, i16::try_from(top).ok()?);
-        (width > 0 && height > 0).then(|| {
-            (
-                Extents {
-                    x: rect.x + left,
-                    y: rect.y + top,
-                    width,
-                    height,
-                },
-                inset,
-            )
-        })
-    });
-    inset.unwrap_or((rect, (0, 0)))
-}
-
-fn survey(ctx: &WindowContext) -> Result<Geometry, AdapterError> {
-    let grabber = ctx.env.grabber;
-    let client = grabber
-        .describe(ctx.xid, ctx.deadline)
-        .map_err(|error| grab_failure(error, ctx.deadline))?;
-    if !matches!(client.map_state, MapState::Viewable) {
-        return Err(not_viewable(ctx.compositing));
+impl<'a> Capturer<'a> {
+    pub(crate) fn caps(&self) -> &SessionCapabilities {
+        self.caps
     }
-    let frame = match client.parent {
-        Some(parent) => {
-            let described = grabber
-                .describe(parent, ctx.deadline)
-                .map_err(|error| grab_failure(error, ctx.deadline))?;
-            Some((parent, described.rect))
+
+    pub(crate) fn new(caps: &'a Arc<SessionCapabilities>, bus: &'a SharedBus) -> Self {
+        Self {
+            grabber: DisplayGrabber::new(caps),
+            reader: DisplayReader::new(caps),
+            bus,
+            caps,
         }
+    }
+
+    pub(crate) fn displays(&self, deadline: Deadline) -> Result<Vec<DisplayInfo>, AdapterError> {
+        list_displays_in(self.caps, deadline)
+    }
+
+    fn window(
+        &self,
+        window: &WindowInfo,
+        deadline: Deadline,
+    ) -> Result<(WindowInfo, SurfaceState), AdapterError> {
+        read_window(self.bus, self.caps, window, deadline)
+    }
+}
+
+type Seen = Sight<(Extents, (i16, i16), Option<Extents>), Option<u32>>;
+
+fn sight_of(owner: Owner, client: u32, geometry: &Geometry) -> Seen {
+    Sight {
+        owner,
+        client,
+        placement: (geometry.client, geometry.inset, geometry.frame),
+        frame: geometry.frame_id,
+    }
+}
+
+fn survey(
+    cx: &Capturer,
+    xid: u32,
+    compositing: bool,
+    deadline: Deadline,
+) -> Result<Geometry, AdapterError> {
+    let client = cx
+        .grabber
+        .describe(xid, deadline)
+        .map_err(|error| grab_failure(error, deadline))?;
+    let frame = match client.parent {
+        Some(parent) => Some((
+            parent,
+            cx.grabber
+                .describe(parent, deadline)
+                .map_err(|error| grab_failure(error, deadline))?,
+        )),
         None => None,
     };
-    let (area, inset) = inside_shadow(client.rect, client.shadow);
-    Ok(Geometry {
-        client: area,
-        inset,
-        frame: frame.map(|(_, rect)| rect),
-        frame_id: frame.map(|(id, _)| id),
-    })
+    geometry_of(
+        &client,
+        frame.as_ref().map(|(id, described)| (*id, described)),
+        compositing,
+    )
 }
 
-fn unit_of(geometry: &Geometry, bounds: Option<Rect>, strict: bool) -> Result<Unit, AdapterError> {
-    let proven = choose(geometry.client, geometry.frame, bounds);
-    if proven == Unit::Unproven && strict {
-        return Err(refusal(
-            ErrorCode::ActionFailed,
-            "No drawable of the window matches the bounds the window reports",
-            "Capture the window with 'screenshot --window-id' instead",
-        ));
-    }
-    Ok(match (proven, geometry.frame.is_some()) {
-        (Unit::Unproven, true) => Unit::Frame,
-        (Unit::Unproven, false) => Unit::Client,
-        (unit, _) => unit,
-    })
+fn clear(cx: &Capturer, xid: u32, rect: Extents, compositing: bool, deadline: Deadline) -> bool {
+    compositing || cover(&cx.reader.read_within(xid, deadline), xid, rect) == Cover::Clear
 }
 
-fn target_of(geometry: &Geometry, unit: Unit, xid: u32) -> (u32, Extents, (i16, i16)) {
-    match (unit, geometry.frame_id, geometry.frame) {
-        (Unit::Frame, Some(id), Some(rect)) => (id, rect, (0, 0)),
-        _ => (xid, geometry.client, geometry.inset),
-    }
-}
-
-fn grab_rect_of(rect: Extents, inset: (i16, i16)) -> Result<GrabRect, AdapterError> {
-    let too_large = || {
-        refusal(
-            ErrorCode::ActionFailed,
-            "The window is too large to capture",
-            "Make the window smaller, then retry",
-        )
-    };
-    let width = u16::try_from(rect.width).map_err(|_| too_large())?;
-    let height = u16::try_from(rect.height).map_err(|_| too_large())?;
-    if width == 0 || height == 0 || u64::from(width) * u64::from(height) > MAX_PIXELS {
-        return Err(too_large());
-    }
-    Ok(GrabRect {
-        x: inset.0,
-        y: inset.1,
-        width,
-        height,
-    })
-}
-
-fn clear(ctx: &WindowContext, rect: Extents) -> bool {
-    if ctx.compositing {
-        return true;
-    }
-    let read = ctx.env.stacking.read_within(ctx.xid, ctx.deadline);
-    matches!(cover(&read, ctx.xid, rect), Cover::Clear)
-}
-
-fn changed() -> AdapterError {
-    AdapterError::stale_ref_because("The window changed while it was being captured")
-        .with_suggestion("Run 'list-windows' to refresh window identifiers, then retry")
+struct Captured {
+    xid: u32,
+    compositing: bool,
+    before: Seen,
 }
 
 fn recheck(
-    ctx: &WindowContext,
-    before: &Geometry,
+    cx: &Capturer,
+    window: &WindowInfo,
+    first: &Captured,
     plain_over: Option<Extents>,
+    deadline: Deadline,
 ) -> Result<(), AdapterError> {
-    ctx.deadline.ensure_remaining()?;
-    ctx.env.lookup.resolve(&ctx.window, ctx.deadline)?;
-    let xid = xid_or_error(ctx.env.lookup.xid(&ctx.window, ctx.deadline))?;
-    if xid != ctx.xid {
+    deadline.ensure_remaining()?;
+    let (_, state) = cx.window(window, deadline)?;
+    let owner = state.owner.clone();
+    let xid = xid_or_error(state.correlation)?;
+    if xid != first.xid {
         return Err(changed());
     }
-    match survey(ctx) {
-        Ok(after) if after == *before => {}
-        Ok(_) => return Err(changed()),
+    let geometry = match survey(cx, xid, first.compositing, deadline) {
+        Ok(after) => after,
         Err(error) if error.code == ErrorCode::InvalidArgs => return Err(changed()),
         Err(error) => return Err(error),
-    }
-    let Some(rect) = plain_over else {
-        return Ok(());
     };
-    if clear(ctx, rect) {
-        Ok(())
-    } else {
-        Err(covered())
+    let cover = match plain_over {
+        Some(rect) if clear(cx, xid, rect, first.compositing, deadline) => CoverAfter::Clear,
+        Some(_) => CoverAfter::Covered,
+        None => CoverAfter::NotChecked,
+    };
+    match judge_after(&first.before, &sight_of(owner, xid, &geometry), cover) {
+        Verdict::Image => Ok(()),
+        Verdict::Changed => Err(changed()),
+        Verdict::Covered => Err(covered()),
     }
 }
 
@@ -197,77 +139,62 @@ fn recheck(
 /// the pixels belong to the window that was asked for. `strict_unit` refuses a
 /// window whose drawables match no reported bounds.
 pub(crate) fn capture(
-    env: &CaptureEnv,
+    cx: &Capturer,
     window: &WindowInfo,
     strict_unit: bool,
     deadline: Deadline,
 ) -> Result<ImageBuffer, AdapterError> {
-    if window.process_instance.is_none() {
-        return Err(refusal(
-            ErrorCode::InvalidArgs,
-            "Exact window screenshot requires a process instance token",
-            "Refresh the target with 'list-windows', then retry",
-        ));
-    }
+    needs_instance(window)?;
     deadline.ensure_remaining()?;
-    if (env.stopped)(window.pid.get()) {
+    if proc_stat::is_stopped(window.pid.get()) {
         return Err(stopped(window));
     }
-    let resolved = env.lookup.resolve(window, deadline)?;
-    let xid = match xid_or_error(env.lookup.xid(&resolved, deadline)) {
-        Err(_) if (env.stopped)(window.pid.get()) => return Err(stopped(window)),
+    let (resolved, state) = cx.window(window, deadline)?;
+    let owner = state.owner.clone();
+    let xid = match xid_or_error(state.correlation) {
+        Err(_) if proc_stat::is_stopped(window.pid.get()) => return Err(stopped(window)),
         outcome => outcome?,
     };
     deadline.ensure_remaining()?;
-    let compositing = env
+    let compositing = cx
         .grabber
         .compositing(deadline)
         .map_err(|error| grab_failure(error, deadline))?;
-    let ctx = WindowContext {
-        env,
-        window: resolved,
+    let geometry = survey(cx, xid, compositing, deadline)?;
+    let plan = plan_of(&geometry, resolved.bounds, strict_unit, xid)?;
+    deadline.ensure_remaining()?;
+    let route = route_of(
+        compositing,
+        cover(&cx.reader.read_within(xid, deadline), xid, plan.rect),
+    );
+    let raw = match route {
+        Route::Plain => cx.grabber.grab(plan.drawable, plan.area, deadline),
+        Route::Redirect => cx
+            .grabber
+            .grab_redirected(plan.drawable, plan.area, deadline),
+    };
+    deadline.ensure_remaining()?;
+    let raw = settled_grab(route, raw, deadline)?;
+    let first = Captured {
         xid,
         compositing,
+        before: sight_of(owner, xid, &geometry),
+    };
+    recheck(
+        cx,
+        window,
+        &first,
+        (route == Route::Plain).then_some(plan.rect),
         deadline,
-    };
-    let before = survey(&ctx)?;
-    let unit = unit_of(&before, ctx.window.bounds, strict_unit)?;
-    let (drawable, rect, inset) = target_of(&before, unit, xid);
-    let area = grab_rect_of(rect, inset)?;
-    deadline.ensure_remaining()?;
-    let plain = clear(&ctx, rect);
-    let raw = if plain {
-        env.grabber.grab(drawable, area, deadline)
-    } else {
-        env.grabber.grab_redirected(drawable, area, deadline)
-    };
-    deadline.ensure_remaining()?;
-    let raw = match raw {
-        Ok(raw) => raw,
-        Err(GrabError::UnprovenPaint) if !plain => return Err(covered()),
-        Err(error) => return Err(grab_failure(error, deadline)),
-    };
-    recheck(&ctx, &before, plain.then_some(rect))?;
-    let displays = env.lookup.displays(deadline).unwrap_or_default();
-    let scale = scale_for(&displays, ctx.window.bounds.unwrap_or_else(|| rect.into()));
+    )?;
+    let displays = cx.displays(deadline).ok();
+    let scale = scale_of(displays.as_deref(), resolved.bounds, plan.rect);
     let (width, height) = (raw.width, raw.height);
-    let rgb = (env.decode)(&raw)?;
+    let rgb = super::pixels::to_rgb(&raw.format, &raw.data, raw.width, raw.height, raw.stride)?;
     drop(raw);
-    (env.encode)(&rgb, width, height, scale)
+    encode_png(&rgb, width, height, scale)
 }
 
 #[cfg(test)]
-#[path = "window_world_tests.rs"]
-mod world;
-
-#[cfg(test)]
-#[path = "window_fakes_tests.rs"]
-pub(crate) mod fakes;
-
-#[cfg(test)]
-#[path = "window_tests.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "window_guard_tests.rs"]
-mod guard_tests;
+#[path = "window_seam_tests.rs"]
+mod seam_tests;

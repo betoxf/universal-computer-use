@@ -475,7 +475,8 @@ def seed_policy():
 
 
 def build_engine():
-    """Build agent-desktop and install it, or say why not. A rustup install has no `cargo` on PATH of its own."""
+    """Build agent-desktop and install it, or say why not. A rustup install has no `cargo` on PATH of its own.
+    The `ucu` feature leaves to UCU what its helper does already: see FORK.md."""
     env = dict(os.environ)
     cargo = tool("cargo")
     if not cargo and tool("rustup"):
@@ -485,8 +486,8 @@ def build_engine():
             env["PATH"] = os.pathsep.join([str(Path(cargo).parent), env.get("PATH", "")])
     if not cargo:
         return "cargo was not found; install Rust with rustup"
-    result = subprocess.run([cargo, "build", "--release", "-p", "agent-desktop"], capture_output=True, text=True,
-                            cwd=str(WORKSPACE), env=env)
+    result = subprocess.run([cargo, "build", "--release", "-p", "agent-desktop", "--features", "ucu"],
+                            capture_output=True, text=True, cwd=str(WORKSPACE), env=env)
     if result.returncode != 0:
         return f"could not build the engine: {(result.stderr or result.stdout).strip()[-300:]}"
     proxy.ENGINE.parent.mkdir(parents=True, exist_ok=True)

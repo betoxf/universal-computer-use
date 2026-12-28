@@ -3,7 +3,7 @@ use std::cell::Cell;
 use agent_desktop_core::{Action, DeliverySemantics, ErrorCode};
 
 use super::*;
-use crate::tree::vocabulary::role_numbers::{CHECK_BOX, PUSH_BUTTON, TOGGLE_BUTTON};
+use crate::tree::vocabulary::role_numbers::{CHECK_BOX, PUSH_BUTTON, SWITCH, TOGGLE_BUTTON};
 
 fn counted_drive(
     wanted: bool,
@@ -96,6 +96,13 @@ fn a_push_button_cannot_carry_checked() {
         let error = guard_role(Some(PUSH_BUTTON), &action).expect_err("refused");
         assert_eq!(error.code, ErrorCode::ActionNotSupported);
         assert_eq!(error.disposition, DeliverySemantics::not_delivered());
+    }
+}
+
+#[test]
+fn a_switch_carries_checked() {
+    for action in [Action::Toggle, Action::Check, Action::Uncheck] {
+        assert!(guard_role(Some(SWITCH), &action).is_ok());
     }
 }
 

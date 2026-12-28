@@ -1,7 +1,7 @@
 use crate::tree::vocabulary::role_numbers::{
     ALERT, COLOR_CHOOSER, DIALOG, FILE_CHOOSER, FONT_CHOOSER, MENU, MENU_BAR, POPUP_MENU,
 };
-use crate::tree::vocabulary::state_bits::{SHOWING, StateBits};
+use crate::tree::vocabulary::states::SHOWING;
 use crate::tree::{COMPONENT_INTERFACE, Field, RawNode};
 
 /// Application-root children implementing Component are top levels: their roles
@@ -9,9 +9,7 @@ use crate::tree::{COMPONENT_INTERFACE, Field, RawNode};
 /// because GTK3 and Chromium expose them as root children (L41-2, L18-7).
 /// Closed husks are removed by their states downstream.
 pub(crate) fn is_top_level(interfaces: &Field<Vec<String>>) -> bool {
-    interfaces
-        .present()
-        .is_some_and(|list| list.iter().any(|name| name == COMPONENT_INTERFACE))
+    interfaces.lists(COMPONENT_INTERFACE)
 }
 
 /// The AT-SPI dialog roles measured from libatspi's Atspi.Role (L41-4).
@@ -28,8 +26,8 @@ pub(crate) fn is_popup_menu_candidate(node: &RawNode) -> bool {
         && node
             .traits
             .states
-            .present()
-            .is_some_and(|words| StateBits::new(words).has(SHOWING))
+            .state_bits()
+            .is_some_and(|bits| bits.has(SHOWING))
 }
 
 /// GTK3 context menus and Chromium menus are blank showing top-levels with

@@ -95,9 +95,31 @@ def command_delivered_mechanism():
     print(delivered[0])
 
 
+def find_node_by_identifier(node, identifier):
+    native = node.get("native_id") or {}
+    if native.get("value") == identifier:
+        return node
+    for child in node.get("children", []):
+        found = find_node_by_identifier(child, identifier)
+        if found is not None:
+            return found
+    return None
+
+
 def command_tree(name, mode):
-    data = read_json()
-    node = find_node(data.get("data", {}).get("tree", {}), name)
+    render_node(find_node(read_json().get("data", {}).get("tree", {}), name), mode)
+
+
+def command_identifier(identifier, mode):
+    render_node(
+        find_node_by_identifier(
+            read_json().get("data", {}).get("tree", {}), identifier
+        ),
+        mode,
+    )
+
+
+def render_node(node, mode):
     if node is None:
         raise SystemExit(2)
     if mode == "ref":
@@ -151,9 +173,11 @@ def command_run(output_path, command):
         command,
         inherit_interaction_lease=os.environ.get(INHERIT_INTERACTION_LEASE_ENV) == "1",
     )
-    payload = result.stdout if result.stdout.strip() else result.stderr
+    stdout_selected = bool(result.stdout.strip())
     with open(output_path, "w", encoding="utf-8") as output:
-        output.write(payload)
+        output.write(result.stdout if stdout_selected else result.stderr)
+    if stdout_selected and result.stderr:
+        sys.stderr.write(result.stderr)
     print(f"{result.returncode}\t{result.wall_ms:.1f}")
 
 
@@ -189,6 +213,8 @@ def main():
         command_delivered_mechanism()
     elif command == "tree":
         command_tree(sys.argv[2], sys.argv[3])
+    elif command == "identifier":
+        command_identifier(sys.argv[2], sys.argv[3])
     elif command == "duplicate-ids":
         command_duplicate_ids(sys.argv[2])
     elif command == "drill-anchor":

@@ -1,5 +1,3 @@
-#[cfg(not(target_os = "macos"))]
-use agent_desktop_core::DragParams;
 use agent_desktop_core::{
     AdapterError, Deadline, ErrorCode, Modifier, MouseButton, MouseEvent, MouseEventKind, Point,
 };
@@ -16,11 +14,11 @@ mod imp {
     pub(crate) fn event_flags(modifiers: &[Modifier]) -> CGEventFlags {
         modifiers.iter().fold(CGEventFlags::empty(), |flags, m| {
             flags
-                | match m {
-                    Modifier::Meta => CGEventFlags::CGEventFlagCommand,
+                | match m.generic() {
                     Modifier::Shift => CGEventFlags::CGEventFlagShift,
                     Modifier::Alt => CGEventFlags::CGEventFlagAlternate,
                     Modifier::Ctrl => CGEventFlags::CGEventFlagControl,
+                    _ => CGEventFlags::CGEventFlagCommand,
                 }
         })
     }
@@ -89,6 +87,7 @@ mod imp {
         .with_suggestion(
             "Use atomic 'mouse-click' or 'drag'; spanning holds require a daemon-owned session that can release buttons after disconnect",
         )
+        .unsent()
     }
 
     pub(crate) fn validate_point(point: &Point) -> Result<(), AdapterError> {
@@ -231,7 +230,7 @@ mod imp {
         ensure_budget(deadline, *delivery)
     }
 
-    fn to_cg_button(button: &MouseButton) -> CGMouseButton {
+    pub(crate) fn to_cg_button(button: &MouseButton) -> CGMouseButton {
         match button {
             MouseButton::Left => CGMouseButton::Left,
             MouseButton::Right => CGMouseButton::Right,
@@ -239,7 +238,7 @@ mod imp {
         }
     }
 
-    fn down_type(button: &MouseButton) -> CGEventType {
+    pub(crate) fn down_type(button: &MouseButton) -> CGEventType {
         match button {
             MouseButton::Left => CGEventType::LeftMouseDown,
             MouseButton::Right => CGEventType::RightMouseDown,
@@ -247,7 +246,7 @@ mod imp {
         }
     }
 
-    fn up_type(button: &MouseButton) -> CGEventType {
+    pub(crate) fn up_type(button: &MouseButton) -> CGEventType {
         match button {
             MouseButton::Left => CGEventType::LeftMouseUp,
             MouseButton::Right => CGEventType::RightMouseUp,
@@ -286,39 +285,15 @@ mod imp {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
-mod imp {
-    use super::*;
-
-    pub fn synthesize_mouse(_event: MouseEvent, _deadline: Deadline) -> Result<(), AdapterError> {
-        Err(AdapterError::not_supported("mouse_event"))
-    }
-
-    pub(crate) fn synthesize_mouse_after(
-        _event: MouseEvent,
-        _deadline: Deadline,
-        _verify_target: &mut dyn FnMut() -> Result<(), AdapterError>,
-    ) -> Result<(), AdapterError> {
-        Err(AdapterError::not_supported("mouse_event"))
-    }
-
-    pub fn synthesize_drag(_params: DragParams, _deadline: Deadline) -> Result<(), AdapterError> {
-        Err(AdapterError::not_supported("drag"))
-    }
-}
-
 pub(crate) use imp::{synthesize_mouse, synthesize_mouse_after};
 
 #[cfg(target_os = "macos")]
 pub(crate) use crate::input::mouse::mouse_drag::synthesize_drag;
 
-#[cfg(not(target_os = "macos"))]
-pub(crate) use imp::synthesize_drag;
-
 #[cfg(target_os = "macos")]
 pub(crate) use imp::{
-    create_event_with_source, ensure_budget, event_flags, event_source, post_event_with_source,
-    sleep_bounded, validate_point,
+    create_event_with_source, down_type, ensure_budget, event_flags, event_source,
+    post_event_with_source, sleep_bounded, to_cg_button, up_type, validate_point,
 };
 
 #[cfg(all(test, target_os = "macos", feature = "interactive-tests"))]
@@ -328,7 +303,6 @@ pub(crate) use imp::{create_event, standalone_state_error, wheel_lines_to_i32};
 pub(crate) use imp::{standalone_state_error, wheel_lines_to_i32};
 
 #[cfg(target_os = "macos")]
-pub(crate) mod mouse_background;
 pub(super) mod mouse_drag;
 #[cfg(target_os = "macos")]
 pub(super) mod mouse_drag_state;
@@ -337,3 +311,6 @@ pub(crate) mod mouse_scroll;
 #[cfg(all(test, target_os = "macos"))]
 #[path = "mouse_tests.rs"]
 mod tests;
+
+#[cfg(target_os = "macos")]
+pub(crate) mod window_click_pid;

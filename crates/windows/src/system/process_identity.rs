@@ -25,6 +25,37 @@ pub(crate) fn wide_buffer_to_string(buffer: &[u16]) -> String {
     String::from_utf16_lossy(&buffer[..end])
 }
 
+#[cfg(target_os = "windows")]
+pub(crate) fn package_family_name(pid: ProcessId) -> Option<String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS};
+    use windows_sys::Win32::Storage::Packaging::Appx::GetPackageFamilyName;
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, u32::from(pid)) };
+    if handle.is_null() {
+        return None;
+    }
+    let mut length = 0u32;
+    let status = unsafe { GetPackageFamilyName(handle, &mut length, std::ptr::null_mut()) };
+    if status != ERROR_INSUFFICIENT_BUFFER || length == 0 {
+        unsafe { CloseHandle(handle) };
+        return None;
+    }
+    let mut buffer = vec![0u16; length as usize];
+    let status = unsafe { GetPackageFamilyName(handle, &mut length, buffer.as_mut_ptr()) };
+    unsafe { CloseHandle(handle) };
+    if status == ERROR_SUCCESS {
+        Some(wide_buffer_to_string(&buffer)).filter(|family| !family.is_empty())
+    } else {
+        None
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn package_family_name(_pid: ProcessId) -> Option<String> {
+    None
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ProcessIdentity {
     pid: ProcessId,
@@ -75,6 +106,20 @@ impl ProcessIdentity {
     #[cfg(not(target_os = "windows"))]
     pub(crate) fn capture(_pid: ProcessId) -> Result<Option<Self>, AdapterError> {
         Ok(None)
+    }
+
+    /// The creation time in 100-nanosecond ticks since 1601.
+    pub(crate) fn created_ticks(self) -> u64 {
+        self.creation_seconds * TICKS_PER_SECOND + self.creation_subtick
+    }
+
+    /// When the process started, in milliseconds since the Unix epoch.
+    pub(crate) fn started_unix_ms(self) -> u64 {
+        const UNIX_EPOCH_SECONDS_SINCE_1601: u64 = 11_644_473_600;
+        let seconds = self
+            .creation_seconds
+            .saturating_sub(UNIX_EPOCH_SECONDS_SINCE_1601);
+        seconds * 1_000 + self.creation_subtick / (TICKS_PER_SECOND / 1_000)
     }
 
     pub(crate) fn token(self) -> String {
@@ -150,50 +195,14 @@ pub(crate) fn wait_for_exit(_pid: ProcessId, _window: std::time::Duration) -> bo
     false
 }
 
-/// The image name (executable filename) of the process at `pid`, read from
-/// the ToolHelp process table.
+/// The image name (executable filename) of the process at `pid`.
 ///
-/// `CreateToolhelp32Snapshot` reports failure as `INVALID_HANDLE_VALUE`
-/// (`-1`), never as a null handle, so an `is_null` guard can never fire and
-/// a failed call would read as an empty enumeration rather than an error.
-///
-/// The single walk both window identity checks corroborate `app` against:
-/// `window_ops.rs` and `window_identity.rs` each carried their own verbatim
-/// copy of this loop before it was pulled out from underneath them.
-#[cfg(target_os = "windows")]
+/// Inside a listing scope the shared table answers when it can prove the pid
+/// was not recycled since the table was read. Otherwise a complete table is
+/// read for this one question, so a truncated walk never reads as absence.
 pub(crate) fn process_image_name(pid: ProcessId) -> Option<String> {
-    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
-    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
-        TH32CS_SNAPPROCESS,
-    };
-
-    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
-    if snapshot == INVALID_HANDLE_VALUE {
-        return None;
-    }
-    let mut entry = PROCESSENTRY32W {
-        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
-        ..Default::default()
-    };
-    let mut found = None;
-    let mut ok = unsafe { Process32FirstW(snapshot, &mut entry) };
-    while ok != 0 {
-        if entry.th32ProcessID == u32::from(pid) {
-            found = Some(wide_buffer_to_string(&entry.szExeFile));
-            break;
-        }
-        ok = unsafe { Process32NextW(snapshot, &mut entry) };
-    }
-    unsafe {
-        windows_sys::Win32::Foundation::CloseHandle(snapshot);
-    }
-    found
-}
-
-#[cfg(not(target_os = "windows"))]
-pub(crate) fn process_image_name(_pid: ProcessId) -> Option<String> {
-    None
+    super::process_table_scope::scoped_image_name(pid)
+        .or_else(|| super::process_table::live_image_name(pid))
 }
 
 /// Verifies a stored token against the process's current generation.

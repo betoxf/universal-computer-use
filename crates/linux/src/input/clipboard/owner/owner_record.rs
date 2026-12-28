@@ -15,9 +15,11 @@ pub(crate) struct OwnerRecord {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Outcome {
+pub(crate) enum Handshake {
     Ready(OwnerRecord),
     Failed(String),
+    Exited(String),
+    TimedOut,
 }
 
 const FILE_PREFIX: &str = "owner-";
@@ -84,13 +86,13 @@ impl OwnerRecord {
     }
 }
 
-pub(crate) fn outcome_of(bytes: &[u8]) -> Option<Outcome> {
+pub(crate) fn handshake_of(bytes: &[u8]) -> Option<Handshake> {
     if let Some(record) = OwnerRecord::from_bytes(bytes) {
-        return Some(Outcome::Ready(record));
+        return Some(Handshake::Ready(record));
     }
     let value: Value = serde_json::from_slice(bytes).ok()?;
     value.get("nonce")?.as_str()?;
-    Some(Outcome::Failed(value.get("error")?.as_str()?.to_owned()))
+    Some(Handshake::Failed(value.get("error")?.as_str()?.to_owned()))
 }
 
 pub(crate) fn publish(dir: &Path, record: &OwnerRecord) -> std::io::Result<()> {
@@ -135,9 +137,9 @@ pub(crate) fn remove_own(dir: &Path, record: &OwnerRecord) {
     }
 }
 
-pub(crate) fn read_outcome(dir: &Path, display: &str, nonce: &str) -> Option<Outcome> {
+pub(crate) fn read_handshake(dir: &Path, display: &str, nonce: &str) -> Option<Handshake> {
     let name = file_name(display, nonce)?;
-    outcome_of(&owner_files::read_named(dir, &name).ok()?)
+    handshake_of(&owner_files::read_named(dir, &name).ok()?)
 }
 
 pub(crate) fn records_in(
@@ -146,13 +148,8 @@ pub(crate) fn records_in(
     deadline: agent_desktop_core::Deadline,
 ) -> std::io::Result<Vec<OwnerRecord>> {
     let wanted = normalise_display(display);
-    let retain = |bytes: &[u8]| {
-        let Some(record) = OwnerRecord::from_bytes(bytes) else {
-            return false;
-        };
-        if record.display != wanted {
-            return false;
-        }
+    let live_record = |bytes: &[u8]| {
+        let record = OwnerRecord::from_bytes(bytes).filter(|record| record.display == wanted)?;
         let stale = match start_ticks_of(record.pid) {
             Some(ticks) => ticks != record.start_ticks,
             None => std::fs::metadata(format!("/proc/{}", record.pid))
@@ -160,25 +157,24 @@ pub(crate) fn records_in(
         };
         if stale {
             remove_own(dir, &record);
+            return None;
         }
-        !stale
+        Some(record)
     };
-    Ok(owner_files::read_matching(
+    owner_files::read_matching(
         dir,
         &format!("{FILE_PREFIX}{wanted}-"),
         FILE_SUFFIX,
         deadline,
-        retain,
-    )?
-    .into_iter()
-    .filter_map(|bytes| OwnerRecord::from_bytes(&bytes))
-    .filter(|record| record.display == wanted)
-    .collect())
+        live_record,
+    )
 }
 
 pub(crate) fn start_ticks_of(pid: u32) -> Option<u64> {
-    proc_stat::parse(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
-        .map(|parsed| parsed.start_time)
+    proc_stat::read_stat(pid)
+        .ok()
+        .flatten()
+        .map(|stat| stat.start_time)
 }
 
 #[cfg(test)]

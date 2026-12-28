@@ -55,42 +55,66 @@ fn has_recent_activity(store: &RefStore, manifest: Option<&SessionManifest>) -> 
 
 pub fn gc(options: GcOptions) -> Result<GcReport, AppError> {
     let mut removed = Vec::new();
-    for manifest in list_sessions()? {
-        let activity_counts = !(options.ended_only && manifest.ended_at.is_some());
-        if is_live_by(&manifest.id, activity_counts)? {
-            continue;
-        }
-        if options.ended_only && manifest.ended_at.is_none() {
-            continue;
-        }
-        if let Some(older_than) = options.older_than {
-            let age_reference = manifest.ended_at.unwrap_or(manifest.created_at);
-            let age_ms = now_millis().saturating_sub(age_reference);
-            if Duration::from_millis(age_ms) < older_than {
-                continue;
-            }
-        } else if manifest.ended_at.is_none() {
-            continue;
-        }
-        let store = RefStore::for_session(Some(&manifest.id))?;
-        let dir = store.base_dir().to_path_buf();
-        let lock = match RefStoreLock::acquire(&dir.join("refstore.lock")) {
-            Ok(lock) => lock,
-            Err(_) => continue,
-        };
-        if super::liveness::any_held(&dir)
-            || (activity_counts && has_recent_activity(&store, Some(&manifest)))
-        {
-            drop(lock);
-            continue;
-        }
-        let did_remove = remove_session_dir(&dir)?;
-        drop(lock);
-        if did_remove {
-            removed.push(manifest.id);
+    for listed in list_sessions()? {
+        if pre_screen(&listed, &options)? && reap_locked(&listed.id, &options)? {
+            removed.push(listed.id);
         }
     }
     Ok(GcReport { removed })
+}
+
+/// Whether a session still matches the options, judged from `manifest` alone.
+///
+/// The manifest read at listing time goes stale the moment `session end` runs,
+/// so a removal decision is only valid on a manifest read under the session's
+/// `refstore.lock`.
+fn selects(manifest: &SessionManifest, options: &GcOptions) -> bool {
+    if options.ended_only && manifest.ended_at.is_none() {
+        return false;
+    }
+    match options.older_than {
+        Some(older_than) => {
+            let age_reference = manifest.ended_at.unwrap_or(manifest.created_at);
+            let age_ms = now_millis().saturating_sub(age_reference);
+            Duration::from_millis(age_ms) >= older_than
+        }
+        None => manifest.ended_at.is_some(),
+    }
+}
+
+fn activity_counts(manifest: &SessionManifest, options: &GcOptions) -> bool {
+    !(options.ended_only && manifest.ended_at.is_some())
+}
+
+/// The cheap, unlocked first pass over a listed session. A session that passes
+/// is only a candidate: `reap_locked` decides again under the lock.
+pub(super) fn pre_screen(listed: &SessionManifest, options: &GcOptions) -> Result<bool, AppError> {
+    if is_live_by(&listed.id, activity_counts(listed, options))? {
+        return Ok(false);
+    }
+    Ok(selects(listed, options))
+}
+
+/// Removes the session when, under its `refstore.lock`, the manifest read now
+/// still matches the options and nothing holds or recently used the session.
+pub(super) fn reap_locked(session_id: &str, options: &GcOptions) -> Result<bool, AppError> {
+    let store = RefStore::for_session(Some(session_id))?;
+    let dir = store.base_dir().to_path_buf();
+    let Ok(lock) = RefStoreLock::acquire(&dir.join("refstore.lock")) else {
+        return Ok(false);
+    };
+    let Some(current) = read_manifest(session_id)? else {
+        return Ok(false);
+    };
+    if !selects(&current, options)
+        || super::liveness::any_held(&dir)
+        || (activity_counts(&current, options) && has_recent_activity(&store, Some(&current)))
+    {
+        return Ok(false);
+    }
+    let did_remove = remove_session_dir(&dir)?;
+    drop(lock);
+    Ok(did_remove)
 }
 
 fn path_recently_modified(path: &Path) -> bool {

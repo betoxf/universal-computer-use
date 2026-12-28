@@ -1,10 +1,10 @@
+use crate::tree::test_support::helpers::p2p_pair;
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
 
 use agent_desktop_core::Deadline;
-use zbus::connection::Builder;
 use zbus::zvariant::OwnedObjectPath;
 
 use super::{RootRead, read_frames};
@@ -34,7 +34,7 @@ impl Frame {
         if self.failed_state {
             Err(zbus::fdo::Error::AccessDenied("state unavailable".into()))
         } else {
-            Ok(vec![1 << crate::tree::vocabulary::state_bits::ACTIVE])
+            Ok(vec![1 << crate::tree::vocabulary::states::ACTIVE])
         }
     }
 
@@ -69,13 +69,8 @@ impl Component {
 fn frame_inventory_ignores_stalled_snapshot_payload_but_preserves_failed_state() {
     for failed_state in [false, true] {
         let unused_reads = Arc::new(AtomicUsize::new(0));
-        let (client, server) = std::os::unix::net::UnixStream::pair().unwrap();
-        let (client, server) = zbus::block_on(futures_lite::future::zip(
-            Builder::async_io_unix_stream(client).p2p().build(),
-            Builder::async_io_unix_stream(server)
-                .server(zbus::Guid::generate())
-                .unwrap()
-                .p2p()
+        let (client, server) = p2p_pair(|builder| {
+            builder
                 .serve_at("/root", Root)
                 .unwrap()
                 .serve_at(
@@ -88,10 +83,9 @@ fn frame_inventory_ignores_stalled_snapshot_payload_but_preserves_failed_state()
                 .unwrap()
                 .serve_at("/frame", Component)
                 .unwrap()
-                .build(),
-        ));
-        let _server = server.unwrap();
-        let bus = crate::system::bus::tests::connected(client.unwrap());
+        });
+        let _server = server;
+        let bus = crate::system::bus::tests::connected(client);
         let root = AtspiElement::new(":1.1", "/root", std::process::id());
         let reads = read_frames(&bus, &[root], Deadline::after(2_000).unwrap()).unwrap();
         assert_eq!(reads.len(), 1);

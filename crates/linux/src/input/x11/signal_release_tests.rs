@@ -1,11 +1,11 @@
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc::channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use super::release_before;
-use crate::input::x11::fake_sink::deadline;
 use crate::input::x11::progress::Progress;
+use crate::input::x11::seam_log_tests::deadline;
 use crate::input::x11::worker_slot::WorkerSlot;
 
 fn worker_that_releases_after_cancel(
@@ -32,13 +32,10 @@ fn the_signal_waits_for_the_worker_to_release_before_the_default_action_runs() {
     let progress = Arc::new(Progress::default());
     let released = Arc::new(AtomicBool::new(false));
     let worker = worker_that_releases_after_cancel(&slot, &progress, &released);
-    let (seen, observed) = channel();
 
-    release_before(&progress, &slot, Duration::from_secs(5), || {
-        seen.send(released.load(Ordering::SeqCst)).expect("send");
-    });
+    release_before(&progress, &slot, Duration::from_secs(5));
 
-    assert!(observed.recv().expect("the follow-up ran"));
+    assert!(released.load(Ordering::SeqCst));
     worker.join().expect("the worker ends");
 }
 
@@ -51,7 +48,7 @@ fn a_worker_that_never_finishes_holds_the_signal_back_only_for_the_wait() {
         .expect("a claim that is never freed");
     let started = Instant::now();
 
-    release_before(&progress, &slot, Duration::from_millis(200), || {});
+    release_before(&progress, &slot, Duration::from_millis(200));
 
     assert!(progress.is_cancelled());
     assert!(started.elapsed() < Duration::from_secs(2));

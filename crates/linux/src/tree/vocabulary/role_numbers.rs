@@ -8,6 +8,7 @@ pub(crate) const DIALOG: u32 = 16;
 pub(crate) const FILE_CHOOSER: u32 = 19;
 pub(crate) const FILLER: u32 = 20;
 pub(crate) const FONT_CHOOSER: u32 = 22;
+#[cfg(test)]
 pub(crate) const FRAME: u32 = 23;
 pub(crate) const PANEL: u32 = 39;
 pub(crate) const PROGRESS_BAR: u32 = 42;
@@ -16,8 +17,10 @@ pub(crate) const SCROLL_PANE: u32 = 49;
 pub(crate) const SLIDER: u32 = 51;
 pub(crate) const SPIN_BUTTON: u32 = 52;
 pub(crate) const TABLE: u32 = 55;
+pub(crate) const TABLE_CELL: u32 = 56;
 pub(crate) const TREE: u32 = 65;
 pub(crate) const TREE_TABLE: u32 = 66;
+#[cfg(test)]
 pub(crate) const WINDOW: u32 = 69;
 pub(crate) const SECTION: u32 = 85;
 pub(crate) const LEVEL_BAR: u32 = 103;
@@ -44,11 +47,27 @@ pub(crate) const DOCUMENT_WEB: u32 = 95;
 pub(crate) const NOTIFICATION: u32 = 101;
 pub(crate) const LANDMARK: u32 = 110;
 pub(crate) const PUSH_BUTTON_MENU: u32 = 129;
+pub(crate) const SWITCH: u32 = 130;
 
 /// Whether a numeric role is a menu item: a plain row in a menu, a check or
 /// radio row, all of which open their own submenu or run their own action.
 pub(crate) fn is_menu_item(role: u32) -> bool {
     matches!(role, MENU_ITEM | CHECK_MENU_ITEM | RADIO_MENU_ITEM)
+}
+
+pub(crate) fn carries_checked(role: u32) -> bool {
+    matches!(
+        role,
+        CHECK_BOX | RADIO_BUTTON | CHECK_MENU_ITEM | RADIO_MENU_ITEM | TOGGLE_BUTTON | SWITCH
+    )
+}
+
+pub(crate) fn is_text_input(role: u32) -> bool {
+    matches!(role, PASSWORD_TEXT | TEXT | ENTRY)
+}
+
+pub(crate) fn is_numeric_control(role: u32) -> bool {
+    matches!(role, SLIDER | SPIN_BUTTON | DIAL | SCROLL_BAR)
 }
 
 /// Whether a numeric role is a list, table or tree: a container of many rows.

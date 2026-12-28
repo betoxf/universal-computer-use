@@ -2,8 +2,8 @@ use agent_desktop_core::{AdapterError, DeliveryDisposition, ErrorCode, RetryDisp
 
 use super::*;
 use crate::system::{NAME_HAS_NO_OWNER, SERVICE_UNKNOWN};
-use crate::tree::live::test_support::{client_timeout, method_error};
 use crate::tree::properties::absence::{UNKNOWN_INTERFACE, UNKNOWN_METHOD, UNKNOWN_OBJECT};
+use crate::tree::test_support::helpers::{client_timeout, method_error};
 
 const FAILED: &str = "org.freedesktop.DBus.Error.Failed";
 const UNMAPPED: &str = "org.gtk.GDBus.UnmappedGError.Quark._g_2dio_2derror_2dquark.Code99";
@@ -139,14 +139,14 @@ fn each_write_error_row_carries_its_code_and_disposition() {
 }
 
 #[test]
-fn a_spent_deadline_is_uncertain_only_once_the_message_was_sent() {
-    let before = deadline_error(AdapterError::timeout("spent"), false);
+fn a_spent_deadline_is_uncertain_only_in_flight() {
+    let before = deadline_error(AdapterError::timeout("spent"), Phase::BeforeSend);
     assert_eq!(before.code, ErrorCode::Timeout);
     assert_eq!(
         delivery(&before),
         (DeliveryDisposition::NotDelivered, RetryDisposition::Safe)
     );
-    let after = deadline_error(AdapterError::timeout("spent"), true);
+    let after = deadline_error(AdapterError::timeout("spent"), Phase::InFlight);
     assert_eq!(after.code, ErrorCode::Timeout);
     assert_eq!(
         delivery(&after),

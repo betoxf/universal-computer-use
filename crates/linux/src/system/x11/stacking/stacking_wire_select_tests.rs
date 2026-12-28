@@ -16,6 +16,7 @@ fn an_override_target_uses_root_siblings_and_keeps_managed_covers_and_input_over
         bounds: vec![rect(300)],
         receiving: vec![(91, rect(300))],
         names: vec![(91, "input overlay".to_owned())],
+        windows: vec![(91, rect(300))],
     };
     let selected = select_override_target(
         42,

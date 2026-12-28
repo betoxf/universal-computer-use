@@ -13,3 +13,7 @@ bac395b342dbd39b7022adde08612c88bdfdc22a:ucu/native/ucu-island.swift:ad-personal
 bac395b342dbd39b7022adde08612c88bdfdc22a:ucu/tests/test_island_vault.py:ad-personal-email:38
 bac395b342dbd39b7022adde08612c88bdfdc22a:ucu/tests/test_island_vault.py:ad-personal-email:344
 bac395b342dbd39b7022adde08612c88bdfdc22a:ucu/tests/test_island_vault.py:ad-personal-email:362
+
+# The Docker guide's container user `agent`, not an operator account. The current tree no longer names its home path.
+837673e3572f3cbae0ae1c7974d581a70e0d3a66:apps/docs/content/docs/guides/docker-container.mdx:ad-home-directory-path:61
+837673e3572f3cbae0ae1c7974d581a70e0d3a66:apps/docs/content/docs/guides/docker-container.mdx:ad-home-directory-path:148

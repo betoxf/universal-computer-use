@@ -1,6 +1,8 @@
 use agent_desktop_core::{AdapterError, DeliverySemantics, ErrorCode};
 use serde_json::json;
 
+use crate::system::window::toplevel_hint::HintMatch;
+
 /// Why `focus_window` ended without the window being active. Every cause
 /// but a post-send one is decided before anything is sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -9,6 +11,7 @@ pub(crate) enum Cause {
     NoDisplay,
     NoWindowManager,
     X11Unavailable,
+    ManagerEvidenceMissing,
     WindowMinimized,
     WindowHidden,
     WindowNotMapped,
@@ -28,6 +31,7 @@ impl Cause {
             Self::NoDisplay => "no_display",
             Self::NoWindowManager => "no_window_manager",
             Self::X11Unavailable => "x11_unavailable",
+            Self::ManagerEvidenceMissing => "manager_evidence_missing",
             Self::WindowMinimized => "window_minimized",
             Self::WindowHidden => "window_hidden",
             Self::WindowNotMapped => "window_not_mapped",
@@ -51,6 +55,9 @@ impl Cause {
                 "No window manager is running, so nothing can activate the window"
             }
             Self::X11Unavailable => "The display server did not describe the window in time",
+            Self::ManagerEvidenceMissing => {
+                "The display server answered, but the window manager did not publish the window state this check needs"
+            }
             Self::WindowMinimized => "The window is minimized and the window manager kept it so",
             Self::WindowHidden => "The window manager reports the window hidden and kept it so",
             Self::WindowNotMapped => "The window is not mapped on the display",
@@ -78,6 +85,9 @@ impl Cause {
                 "The window manager granted no activation and no cause could be read; close any overview or lock screen, then retry, or focus the window yourself"
             }
             Self::OverviewOpen => "Close the Activities Overview (press Escape), then retry",
+            Self::ManagerEvidenceMissing => {
+                "Retrying gives the same answer until the window manager publishes its client lists; bring the window to the front yourself, then retry"
+            }
             Self::WaylandSession | Self::NoDisplay | Self::NoWindowManager => {
                 "Run the desktop session on X11 with a window manager, or focus the window yourself"
             }
@@ -91,10 +101,6 @@ fn manager_hint(manager: &str) -> String {
     if lower.contains("openbox") {
         format!(
             "{manager} lists minimized windows in the client list menu on a middle click of the desktop; choose the window there, then retry"
-        )
-    } else if lower.contains("gnome") || lower.contains("mutter") {
-        format!(
-            "{manager} shows minimized windows in the Activities Overview; choose the window there, then retry"
         )
     } else {
         format!(
@@ -144,6 +150,16 @@ pub(crate) fn modal_refusal(dialog: &str) -> AdapterError {
     .with_disposition(DeliverySemantics::not_delivered())
 }
 
+/// A modal dialog found only after the activation request went out: the
+/// request may have moved the focus, so the focus outcome is uncertain.
+pub(crate) fn modal_after_write(dialog: &str) -> AdapterError {
+    let mut error = modal_refusal(dialog);
+    if let Some(details) = error.details.as_mut() {
+        details["focus_outcome"] = json!("uncertain");
+    }
+    error.with_disposition(DeliverySemantics::delivered_unverified())
+}
+
 pub(crate) fn refusal(cause: Cause) -> AdapterError {
     use crate::system::display::display_error::{DisplayCause, display_cause_error};
     let display_cause = match cause {
@@ -167,4 +183,27 @@ pub(crate) fn refusal(cause: Cause) -> AdapterError {
             "cause": cause.as_str(),
         }))
         .with_disposition(DeliverySemantics::not_delivered())
+}
+
+/// The refusal of a headless press on a session that cannot activate a
+/// window: only the target's own accessibility state would say where the keys
+/// go, and that state is the target's to speak.
+pub(crate) fn headless_press_refusal() -> AdapterError {
+    let mut error = refusal(Cause::WaylandSession);
+    error.message =
+        "A headless press cannot prove which window this session routes its keys to".to_owned();
+    error.suggestion = Some(agent_desktop_core::headed_mode_suggestion(
+        "sends a scoped press to the window the compositor reports focused",
+    ));
+    error
+}
+
+/// The refusal of a window activation on a native Wayland window, naming how
+/// far a toplevel handle ties to the window.
+pub(super) fn wayland_refusal(hint: HintMatch) -> AdapterError {
+    let mut error = refusal(Cause::WaylandSession);
+    if let Some(serde_json::Value::Object(details)) = error.details.as_mut() {
+        details.extend(hint.refusal_details());
+    }
+    error
 }

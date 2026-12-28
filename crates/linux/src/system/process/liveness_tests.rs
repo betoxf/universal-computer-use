@@ -38,6 +38,72 @@ fn process_liveness_and_identity_cover_every_proc_stat_verdict() {
     }
 }
 
+fn known(boot: &str, start: u64) -> String {
+    crate::system::process::process_instance::ProcessInstance::from_boot(boot, start).render()
+}
+
+const BOOT_A: &str = "10e75f56-7acd-43a7-bd90-22951064ee2f";
+const BOOT_B: &str = "20e75f56-7acd-43a7-bd90-22951064ee2f";
+
+/// P16-4 measured that two unknown-boot tokens with one start time still named one process.
+#[test]
+fn only_a_contradiction_reads_a_process_as_replaced_or_gone() {
+    let sleeping = |start_time| ProcStat {
+        state: ProcState::Sleeping,
+        parent: 1,
+        start_time,
+    };
+    for (token, expected, alive, identity) in [
+        (
+            "unknown:9",
+            "unknown:9",
+            Liveness::Alive,
+            Identity::Unreadable,
+        ),
+        (
+            &known(BOOT_A, 9),
+            "unknown:9",
+            Liveness::Alive,
+            Identity::Unreadable,
+        ),
+        (
+            "unknown:9",
+            &known(BOOT_A, 9),
+            Liveness::Alive,
+            Identity::Unreadable,
+        ),
+        (
+            &known(BOOT_A, 9),
+            &known(BOOT_A, 9),
+            Liveness::Alive,
+            Identity::Same,
+        ),
+        (
+            "unknown:9",
+            "unknown:10",
+            Liveness::Gone,
+            Identity::Replaced,
+        ),
+        (
+            &known(BOOT_A, 9),
+            &known(BOOT_B, 9),
+            Liveness::Gone,
+            Identity::Replaced,
+        ),
+    ] {
+        assert_eq!(
+            super::verdict_against(Some(sleeping(9)), token, expected),
+            alive,
+            "{token} {expected}"
+        );
+        assert_eq!(
+            super::identity_against(Ok(Some(sleeping(9))), token, expected),
+            identity,
+            "{token} {expected}"
+        );
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod live {
     use std::process::{Child, Command, Stdio};

@@ -1,6 +1,10 @@
 use super::*;
 
-fn add_other_application(windows: &mut Vec<ListedWindow>, state: &mut X11State, active: bool) {
+fn add_other_application(
+    windows: &mut Vec<ListedWindow>,
+    state: &mut X11Read<ClientList>,
+    active: bool,
+) {
     let mut other = windows[0].clone();
     other.app = 1;
     other.active = active;
@@ -8,7 +12,7 @@ fn add_other_application(windows: &mut Vec<ListedWindow>, state: &mut X11State, 
     other.info.pid = 2.into();
     other.info.app = "beta".into();
     other.info.id = "w-1.2-other".into();
-    let X11State::Ready { clients, .. } = state else {
+    let X11Read::Ready(ClientList { clients, .. }) = state else {
         panic!("the desktop has a window manager");
     };
     let mut client = clients[0].clone();

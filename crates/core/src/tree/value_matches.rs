@@ -33,7 +33,7 @@ pub fn value_matches(role: &str, expected: &str, observed: Option<&str>) -> bool
     }
 }
 
-fn normalize_text(value: &str) -> std::borrow::Cow<'_, str> {
+pub(crate) fn normalize_text(value: &str) -> std::borrow::Cow<'_, str> {
     if !value.contains('\r') {
         return std::borrow::Cow::Borrowed(value);
     }

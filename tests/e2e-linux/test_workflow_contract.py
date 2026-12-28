@@ -24,11 +24,15 @@ class WorkflowTests(unittest.TestCase):
 
 class SourceRuleTests(unittest.TestCase):
     def test_harness_cleanup_does_not_depend_on_a_trash_command(self):
-        names = ("private-session.sh", "private-wayland-shell.sh",
-                 "test-private-session.sh", "check-elf-glibc-floor-selftest.sh",
-                 "ci-ffi-helper-discovery-smoke.sh")
         trash = re.compile(r"\btrash\b")
-        paths = [REPO / "scripts" / name for name in names]
+        paths = [
+            ROOT / "session" / "private-session.sh",
+            ROOT / "session" / "private-wayland-shell.sh",
+            ROOT / "session" / "private-wlroots-shell.sh",
+            ROOT / "session" / "test-private-session.sh",
+            REPO / "scripts" / "check-elf-glibc-floor-selftest.sh",
+            REPO / "scripts" / "ci-ffi-helper-discovery-smoke.sh",
+        ]
         paths += sorted((ROOT / "runner").glob("*.py")) + sorted((ROOT / "scenarios").glob("*.py"))
         paths += sorted((REPO / "tests" / "linux-dist").glob("run-*.sh"))
         paths = [path for path in paths if path.exists()]

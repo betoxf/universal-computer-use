@@ -77,6 +77,7 @@ fn ordinary_session_routes_agent_actions_to_the_default_socket() {
         &context(false, "agent-a"),
         click_event(),
         true,
+        None,
         &lease(),
     )
     .expect("dispatch succeeds");
@@ -98,6 +99,7 @@ fn multi_agent_session_routes_agent_actions_to_the_per_agent_socket() {
         &context(true, "agent-a"),
         click_event(),
         true,
+        None,
         &lease(),
     )
     .expect("dispatch succeeds");
@@ -160,6 +162,7 @@ fn without_a_pointer_image_travel_never_carries_the_pointer_flag() {
         &context(false, "agent-a"),
         click_event(),
         true,
+        None,
         &lease(),
     )
     .expect("dispatch succeeds");
@@ -195,6 +198,7 @@ fn a_coordinate_click_arrives_as_the_pointer_and_a_move_as_the_arrow() {
             &context_with_pointer_image(),
             click_event(),
             click,
+            None,
             &lease(),
         )
         .expect("dispatch succeeds");
@@ -216,7 +220,7 @@ fn the_pointer_flag_is_omitted_from_json_unless_set() {
     let config = CursorOverlayConfig::enabled(None, 6).expect("valid config");
     let arrow = CursorOverlayInstruction::new(Point { x: 1.0, y: 2.0 }, &config, false).unwrap();
     assert!(!serde_json::to_string(&arrow).unwrap().contains("pointer"));
-    let pointer = arrow.with_pointer(true);
+    let pointer = arrow.with_arrival(crate::CursorArrival::new(true, None));
     let json = serde_json::to_string(&pointer).unwrap();
     assert!(json.contains(r#""pointer":true"#));
     let parsed: CursorOverlayInstruction = serde_json::from_str(&json).unwrap();

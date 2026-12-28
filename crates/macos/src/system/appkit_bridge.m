@@ -123,6 +123,29 @@ static NSString *agent_desktop_application_name(NSRunningApplication *app) {
     return name;
 }
 
+static NSDictionary *agent_desktop_processless_record(
+    NSRunningApplication *app,
+    int32_t pid,
+    NSUInteger index
+) {
+    NSMutableDictionary *record = [@{
+        @"pid": @(pid), @"field": @"pid", @"index": @(index),
+    } mutableCopy];
+    NSDictionary *identity = @{
+        @"name": agent_desktop_application_name(app) ?: [NSNull null],
+        @"bundle_id": agent_desktop_non_blank(app.bundleIdentifier) ?: [NSNull null],
+        @"executable": agent_desktop_non_blank(app.executableURL.lastPathComponent) ?: [NSNull null],
+    };
+    for (NSString *key in identity) {
+        NSString *value = identity[key];
+        if ([value isKindOfClass:[NSString class]] &&
+            [value lengthOfBytesUsingEncoding:NSUTF8StringEncoding] <= 16384) {
+            record[key] = value;
+        }
+    }
+    return record;
+}
+
 AgentDesktopBytesResult agent_desktop_copy_workspace_snapshot_json(uint8_t frontmostOnly) {
     AgentDesktopBytesResult result = {
         .status = 5, .failureField = NULL, .failureIndex = -1,
@@ -178,7 +201,9 @@ AgentDesktopBytesResult agent_desktop_copy_workspace_snapshot_json(uint8_t front
                 }
                 int32_t pid = app.processIdentifier;
                 if (pid <= 0) {
-                    [skipped addObject:@{@"pid": @(pid), @"field": @"pid", @"index": @(index)}];
+                    if (!app.terminated) {
+                        [skipped addObject:agent_desktop_processless_record(app, pid, index)];
+                    }
                     continue;
                 }
                 NSApplicationActivationPolicy policy = app.activationPolicy;

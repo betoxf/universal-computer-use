@@ -20,5 +20,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Live harness (the gate exits 2 without a session)
         run: bash tests/e2e-linux/run.sh
+      - name: Ignored Linux action live tests (actions::live)
+        run: python3 tests/e2e-linux/live_gate.py --jobs 3 --ignored-only --module actions::live --output "$RUNNER_TEMP/live-gate-actions"
       - name: Private session checks
-        run: bash scripts/test-private-session.sh
+        run: bash tests/e2e-linux/session/test-private-session.sh

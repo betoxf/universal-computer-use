@@ -2,20 +2,24 @@ use agent_desktop_core::{AdapterError, Deadline, Rect, WindowInfo, WindowState};
 use zbus::Connection;
 
 use crate::system::bus::bus_slice::within_slice;
-use crate::system::registry::frame_read::FrameRead;
 use crate::system::registry::registry_frames::CHILDREN_SLICE;
+use crate::system::registry::registry_frames::FrameRead;
 use crate::system::{ACCESSIBLE_INTERFACE, SharedBus, within};
 
-use super::window_filter::frame_state;
-use super::window_id;
+use super::surface_mapping::{clients_of, display_hidden};
+use super::surface_state::{Mapping, Placement, SurfaceState, frame_state};
+use crate::system::bus::window_id;
+use crate::system::registry::Registry;
 use crate::system::registry::listed_window::ListedWindow;
 use crate::system::registry::registry_app::RegistryApp;
 use crate::system::x11::FrameFacts;
+use crate::system::x11::{ClientList, X11Read};
 use crate::tree::properties::toolkit_trust::reports_global_position;
 use crate::tree::surfaces::top_level::{
     is_dialog_role, is_popup_menu_candidate, is_popup_menu_surface, is_top_level,
 };
 use crate::tree::{AtspiElement, RawNode, call, list_children};
+use std::collections::HashSet;
 
 fn listed(
     index: usize,
@@ -52,7 +56,7 @@ fn listed(
         modal: state.modal == Some(true),
         dialog: is_dialog_role(node.traits.role.present()),
         frame: FrameFacts {
-            size_identity: super::frame_identity::permits_size_match(
+            size_identity: super::frame_match::permits_size_match(
                 node,
                 siblings,
                 &app.toolkit,
@@ -64,6 +68,7 @@ fn listed(
             global_position,
         },
         sheet: crate::tree::surfaces::is_sheet(node),
+        alert: crate::tree::surfaces::is_surface(node, agent_desktop_core::SnapshotSurface::Alert),
         unshown: state.visible == Some(false) && state.minimized == Some(false),
     })
 }
@@ -150,6 +155,109 @@ pub(crate) fn read_frames(
     Ok(frames)
 }
 
+/// The windows of the selected applications whose process is stopped, read
+/// from the display server's client list because the applications cannot be
+/// asked. Each is reported as not accessible, and its id is the application's
+/// bus name with the window's X11 id, unless the window was listed before the
+/// stop: then it keeps that id, so a command that names it reaches the
+/// process and finds it stopped.
+pub(crate) fn of_stopped_apps(
+    registry: &Registry,
+    select: impl Fn(&RegistryApp) -> bool,
+    is_stopped: impl Fn(u32, &str) -> bool,
+    state: &X11Read<ClientList>,
+    known_id: impl Fn(u32, &str) -> Option<String>,
+) -> Vec<ListedWindow> {
+    let X11Read::Ready(ClientList { clients, active }) = state else {
+        return Vec::new();
+    };
+    let mut seen = HashSet::new();
+    let mut found = Vec::new();
+    for (index, app) in registry.apps.iter().enumerate() {
+        let pid = app.root.pid();
+        if app.answered || !select(app) || !is_stopped(pid, &app.facts.instance) {
+            continue;
+        }
+        for client in clients.iter().filter(|client| client.pid == Some(pid)) {
+            let path = format!("/stopped/x{:x}", client.id);
+            let Some(id) = known_id(client.id, &app.facts.instance)
+                .or_else(|| window_id::encode(app.root.bus_name(), &path))
+            else {
+                continue;
+            };
+            if !seen.insert(client.id) {
+                continue;
+            }
+            found.push(ListedWindow {
+                alert: false,
+                app: index,
+                info: WindowInfo {
+                    id,
+                    title: client.title.display().to_owned(),
+                    app: app.name.clone(),
+                    pid: pid.into(),
+                    process_instance: Some(app.facts.instance.clone()),
+                    bounds: client.bounds.map(Rect::from),
+                    state: WindowState {
+                        is_focused: false,
+                        accessible: false,
+                        minimized: Some(client.hidden),
+                        visible: Some(!client.hidden),
+                    },
+                },
+                active: *active == Some(client.id),
+                modal: false,
+                dialog: false,
+                frame: FrameFacts {
+                    size_identity: false,
+                    pid,
+                    title: client.title.display().to_owned(),
+                    extents: client.bounds,
+                    global_position: false,
+                },
+                sheet: false,
+                unshown: false,
+            });
+        }
+    }
+    found
+}
+
+pub(in crate::system) const IDS_DIR: &str = "agent-desktop-window-ids";
+
+/// Writes the states into the reported windows: a hidden client is minimized,
+/// another desktop is not visible, and the rectangle is the visible one.
+pub(crate) fn project(
+    windows: &mut [ListedWindow],
+    states: &[SurfaceState],
+    native: &X11Read<ClientList>,
+) {
+    for (window, state) in windows.iter_mut().zip(states) {
+        let ids = match &state.correlation {
+            X11Read::Ready(verdict) => clients_of(verdict),
+            _ => &[],
+        };
+        match state.placement {
+            Placement::Known { visible, .. } => window.info.bounds = Some(Rect::from(visible)),
+            Placement::Unknown(_) => window.info.bounds = None,
+        }
+        if display_hidden(ids, native) == Some(true) {
+            window.info.state.minimized = Some(true);
+            window.info.state.visible = Some(false);
+        } else if state.mapping == Mapping::OtherDesktop {
+            window.info.state.visible = Some(false);
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "window_listing_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "window_listing_stopped_tests.rs"]
+mod stopped_tests;
+
+#[cfg(test)]
+#[path = "window_listing_ids_tests.rs"]
+mod ids_tests;

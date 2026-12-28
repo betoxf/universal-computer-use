@@ -14,23 +14,35 @@ fn facts(instance: &str) -> Lookup {
 }
 
 fn expected() -> ProcessIdentity {
-    ProcessIdentity::new(1000u32, "boot:77")
+    ProcessIdentity::new(1000u32, "0123456789abcdef0123456789abcdef:77")
 }
 
 #[test]
 fn a_frame_of_the_expected_process_instance_passes() {
-    assert!(judge_frame(&expected(), 1000, &facts("boot:77")).is_ok());
+    assert!(
+        judge_frame(
+            &expected(),
+            1000,
+            &facts("0123456789abcdef0123456789abcdef:77")
+        )
+        .is_ok()
+    );
 }
 
 #[test]
 fn a_frame_with_another_pid_is_stale() {
-    let error = judge_frame(&expected(), 1001, &facts("boot:77")).expect_err("pid differs");
+    let error = judge_frame(
+        &expected(),
+        1001,
+        &facts("0123456789abcdef0123456789abcdef:77"),
+    )
+    .expect_err("pid differs");
     assert_eq!(error.code, ErrorCode::StaleRef);
 }
 
 #[test]
 fn a_restarted_or_gone_process_is_stale() {
-    for live in [facts("boot:78"), Lookup::Gone] {
+    for live in [facts("0123456789abcdef0123456789abcdef:78"), Lookup::Gone] {
         let error = judge_frame(&expected(), 1000, &live).expect_err("not the same process");
         assert_eq!(error.code, ErrorCode::StaleRef);
     }

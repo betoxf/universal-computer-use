@@ -129,3 +129,17 @@ fn ad_wait_command_error_writes_error_envelope_into_out() {
         ad_free_string(out);
     });
 }
+
+#[test]
+fn ad_wait_refuses_an_app_scope_on_a_duration_wait() {
+    with_adapter(|adapter| unsafe {
+        let mut args = wait_args(Some(1), std::ptr::null(), 500);
+        args.scope.app = c"Finder".as_ptr();
+        let mut out: *mut std::os::raw::c_char = std::ptr::null_mut();
+        let rc = ad_wait(adapter, &args, &mut out);
+        if !out.is_null() {
+            ad_free_string(out);
+        }
+        assert_eq!(rc, AdResult::ErrInvalidArgs);
+    });
+}

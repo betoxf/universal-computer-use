@@ -1,5 +1,5 @@
 use super::*;
-use crate::tree::live::test_support::read_of;
+use crate::tree::test_support::helpers::read_of;
 
 fn node(x: i32, y: i32, children: Vec<WalkedNode<ObservedRead>>) -> WalkedNode<ObservedRead> {
     let mut payload = read_of(1, "n", &[]);
@@ -23,6 +23,7 @@ fn gtk4() -> ToolkitId {
     ToolkitId {
         name: Some("GTK".to_owned()),
         version: Some("4.14.5".to_owned()),
+        ..Default::default()
     }
 }
 
@@ -53,6 +54,7 @@ fn moved_to(x: i32, y: i32) -> Option<FramePlace> {
     Some(FramePlace {
         origin: (x, y),
         drawn: None,
+        scale: Quarter::UNIT,
     })
 }
 
@@ -65,6 +67,7 @@ fn drawn_at(x: i32, y: i32, width: i32, height: i32) -> Option<FramePlace> {
             width,
             height,
         }),
+        scale: Quarter::UNIT,
     })
 }
 
@@ -324,31 +327,10 @@ fn failed_window_geometry_remains_unknown_after_placement() {
     let evidence = crate::tree::observe::node_evidence::evidence_for(
         &root.payload,
         &root.payload.node.element,
+        "",
     );
     assert!(evidence.ref_evidence.window_bounds.is_unknown());
     assert!(evidence.ref_evidence.bounds.is_unknown());
-}
-
-#[test]
-fn a_placement_timeout_cannot_authorize_or_refute_raw_coordinate_evidence() {
-    use crate::tree::live::test_support::{rect, ref_entry};
-    use crate::tree::resolve::resolve_identity::admit_node;
-    use crate::tree::walk::admission::Admission;
-    let bus = SharedBus::default();
-    let deadline = Deadline::standard()
-        .unwrap()
-        .capped(std::time::Duration::ZERO);
-    let mut read = read_of(crate::tree::vocabulary::role_numbers::PUSH_BUTTON, "", &[]);
-    place_single(&bus, &mut read, deadline).unwrap();
-    let evidence = crate::tree::observe::node_evidence::evidence_for(&read, &read.node.element);
-    assert!(evidence.ref_evidence.bounds.is_unknown());
-    assert!(evidence.ref_evidence.window_bounds.is_unknown());
-    for space in [BoundsSpace::Window, BoundsSpace::Screen] {
-        let mut entry = ref_entry("button");
-        entry.geometry.bounds = Some(rect(0.0, 0.0, 10.0, 10.0));
-        entry.geometry.bounds_space = Some(space);
-        assert_eq!(admit_node(&entry, &evidence), Admission::Unread);
-    }
 }
 
 #[test]
@@ -369,5 +351,46 @@ fn only_sentinel_positions_are_not_placed() {
             height,
         });
         assert_eq!(!placed_elements(&mut root).is_empty(), expected);
+    }
+}
+
+#[test]
+fn a_scaled_frame_places_a_logical_window_rectangle_at_its_physical_pixels() {
+    let screen = Extents {
+        x: 16,
+        y: 16,
+        width: 75,
+        height: 44,
+    };
+    let logical = Extents {
+        x: 16,
+        y: 16,
+        width: 75,
+        height: 44,
+    };
+    for (scale, expected) in [(1, (136, 80, 75, 44)), (2, (152, 96, 150, 88))] {
+        let place = Some(FramePlace {
+            origin: (120, 64),
+            drawn: None,
+            scale: Quarter::new(scale * 4).expect("a step"),
+        });
+        let mut read = read_of(1, "button", &[]);
+        read.node.extents = Field::Present(screen);
+        place_read_bounds(&mut read, &gtk4(), place, Some(logical));
+        assert_eq!(
+            read.node.extents,
+            Field::Present(Extents {
+                x: expected.0,
+                y: expected.1,
+                width: expected.2,
+                height: expected.3,
+            }),
+            "scale {scale}"
+        );
+        assert_eq!(
+            read.evidence_bounds,
+            Some((logical, BoundsSpace::Window)),
+            "the window evidence stays in window coordinates at scale {scale}"
+        );
     }
 }

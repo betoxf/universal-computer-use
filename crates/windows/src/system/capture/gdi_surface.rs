@@ -74,6 +74,19 @@ pub(in crate::system) fn top_down_bgra_bitmap_info(width: i32, height: i32) -> B
     }
 }
 
+/// Marks every BGRA pixel opaque without touching its colour.
+///
+/// GDI writes no alpha. `BitBlt` and `PrintWindow` leave each pixel's fourth
+/// byte as the target surface held it, which is zero when the source is not
+/// DWM-composited, as in a Windows session without DWM. Both Legacy read paths
+/// call this before PNG encoding, which keeps the alpha byte, so such a capture
+/// is not a fully transparent image.
+pub(in crate::system) fn mark_opaque(pixels: &mut [u8]) {
+    for pixel in pixels.chunks_exact_mut(4) {
+        pixel[3] = u8::MAX;
+    }
+}
+
 /// The screen DC and its paired compatible memory DC, released together.
 ///
 /// Owns exactly the two GDI objects every Legacy capture surface opens

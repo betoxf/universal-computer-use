@@ -11,7 +11,6 @@
 //! The result is verified against the field as the last keystroke left it, and
 //! a `--wait-for` condition is waited on once, after the last keystroke.
 
-use std::cell::Cell;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -20,10 +19,12 @@ use crate::{
     AdapterError, AppError, DeliverySemantics,
     actions::action::Action,
     adapter::PlatformAdapter,
-    commands::helpers::{RefArgs, execute_ref_action_dispatching},
+    commands::helpers::{RefArgs, execute_ref_action_landing},
     commands::type_text::{TypeArgs, default_timeout_ms},
     context::CommandContext,
 };
+
+pub(crate) use crate::typing::keystroke_units;
 
 pub(crate) fn execute(
     args: TypeArgs,
@@ -48,13 +49,20 @@ pub(crate) fn execute(
     let mut burst: Option<Burst> = None;
     for (index, unit) in units.iter().enumerate() {
         let slot = clock.wait();
-        let request = context.request_base(Action::TypeText(unit.clone()));
+        let request = context
+            .request_base(Action::TypeText(unit.clone()))
+            .with_typing_mode(crate::actions::TypingMode::FixedIntervalUnit);
         let mut landed = None;
         let delivered = match &burst {
             Some(burst) => deliver(adapter, burst, request, budget(unit)).map(|_| {
-                crate::ref_action::presentation::move_caret(adapter, context, &burst.handle);
+                crate::ref_action::presentation::move_caret(
+                    adapter,
+                    context,
+                    &burst.handle,
+                    burst.entry.process.pid,
+                );
             }),
-            None => execute_landing(
+            None => execute_ref_action_landing(
                 RefArgs {
                     ref_id: args.ref_id.clone(),
                     timeout_ms: waits.then(|| budget(unit)),
@@ -63,21 +71,21 @@ pub(crate) fn execute(
                 request,
                 &per_keystroke,
             )
-            .map(|(value, handle)| {
+            .map(|(value, handle, entry)| {
                 last = value;
-                landed = Some(handle);
+                landed = Some((handle, entry));
             }),
         };
         delivered.map_err(|error| after_partial_delivery(error, index, units.len()))?;
         clock.delivered(slot);
-        if let Some(handle) = landed.filter(|_| index + 1 < units.len()) {
-            burst = Some(
-                burst_around(handle, &args.ref_id, context)
-                    .map_err(|error| after_partial_delivery(error, index + 1, units.len()))?,
-            );
+        if let Some((handle, entry)) = landed {
+            burst = Some(burst_around(handle, entry));
         }
     }
-    if let Some(burst) = &burst {
+    let Some(burst) = burst else {
+        return Ok(with_keystrokes(last, units.len(), interval_ms));
+    };
+    if units.len() > 1 {
         let expected = expected_final_value(&last, &units);
         super::type_text_interval_verify::verify_burst(
             &mut last,
@@ -90,8 +98,7 @@ pub(crate) fn execute(
     if context.wait_selector().is_none() {
         return Ok(value);
     }
-    let entry = crate::commands::helpers::load_ref_entry(&args.ref_id, context)?;
-    crate::commands::helpers::apply_post_action_wait(value, Some(&entry), adapter, context)
+    crate::commands::helpers::apply_post_action_wait(value, Some(&burst.entry), adapter, context)
 }
 
 /// What the field should read once every keystroke has landed, when the first
@@ -118,17 +125,17 @@ impl Clock {
     /// out in. The first keystroke goes at once.
     fn wait(&mut self) -> Instant {
         let Some(due) = self.due else {
-            return Instant::now();
+            return crate::wait::deadline::now();
         };
-        if let Some(wait) = due.checked_duration_since(Instant::now()) {
-            std::thread::sleep(wait);
+        if let Some(wait) = due.checked_duration_since(crate::wait::deadline::now()) {
+            crate::wait::deadline::sleep(wait);
         }
         due
     }
 
     /// Schedules the next keystroke once the one sent in `slot` has landed.
     fn delivered(&mut self, slot: Instant) {
-        self.due = Some(next_due(slot, Instant::now(), self.interval));
+        self.due = Some(next_due(slot, crate::wait::deadline::now(), self.interval));
     }
 }
 
@@ -147,51 +154,18 @@ struct Burst {
     process: Option<crate::ProcessIdentity>,
 }
 
-/// Runs the first unit as a full ref action and returns the element it landed
-/// on beside its result, so the burst keeps that element instead of resolving
-/// it again.
-fn execute_landing(
-    args: RefArgs,
-    adapter: &dyn PlatformAdapter,
-    request: crate::ActionRequest,
-    context: &CommandContext,
-) -> Result<(Value, crate::NativeHandle), AppError> {
-    let landed = Cell::new(None);
-    let value = execute_ref_action_dispatching(
-        args,
-        adapter,
-        request,
-        context,
-        |target, request, lease| {
-            let (result, handle) =
-                crate::ref_action::dispatch_resolved_landing(target, request, lease)?;
-            landed.set(Some(handle));
-            Ok(result)
-        },
-    )?;
-    let handle = landed
-        .take()
-        .ok_or_else(|| AdapterError::internal("the ref action landed no element"))?;
-    Ok((value, handle))
-}
-
-fn burst_around(
-    handle: crate::NativeHandle,
-    ref_id: &str,
-    context: &CommandContext,
-) -> Result<Burst, AppError> {
-    let entry = crate::commands::helpers::load_ref_entry(ref_id, context)?;
+fn burst_around(handle: crate::NativeHandle, entry: crate::RefEntry) -> Burst {
     let process = entry
         .process
         .process_instance
         .as_deref()
         .filter(|instance| !instance.is_empty())
         .map(|instance| crate::ProcessIdentity::new(entry.process.pid, instance));
-    Ok(Burst {
+    Burst {
         entry,
         handle,
         process,
-    })
+    }
 }
 
 fn deliver(
@@ -231,40 +205,6 @@ fn confirm_target(
         crate::actionability::StabilityExpectation::permissive(burst.entry.geometry.bounds_hash),
     )?;
     Ok(())
-}
-
-/// Splits text into the units one keystroke produces: a character together
-/// with the combining marks, variation selectors, emoji modifiers and
-/// zero-width-joined characters that render with it, and CR LF as one unit.
-pub(crate) fn keystroke_units(text: &str) -> Vec<String> {
-    let mut units: Vec<String> = Vec::new();
-    let mut joining = false;
-    for character in text.chars() {
-        let attaches = joining
-            || extends_previous(character)
-            || (character == '\n' && units.last().is_some_and(|unit| unit == "\r"));
-        match units.last_mut() {
-            Some(unit) if attaches => unit.push(character),
-            _ => units.push(character.to_string()),
-        }
-        joining = character == '\u{200D}';
-    }
-    units
-}
-
-fn extends_previous(character: char) -> bool {
-    matches!(
-        u32::from(character),
-        0x0300..=0x036F
-            | 0x1AB0..=0x1AFF
-            | 0x1DC0..=0x1DFF
-            | 0x20D0..=0x20FF
-            | 0xFE00..=0xFE0F
-            | 0xFE20..=0xFE2F
-            | 0x200D
-            | 0x1F3FB..=0x1F3FF
-            | 0xE0020..=0xE007F
-    )
 }
 
 fn after_partial_delivery(error: AppError, typed: usize, total: usize) -> AppError {

@@ -3,27 +3,12 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
-pub(super) const PROTOCOL_VERSION: &str = "v2";
+pub(super) const PROTOCOL_VERSION: &str = "v4";
 
 pub(super) fn path(session_id: &str, agent_id: Option<&str>) -> Result<PathBuf, AdapterError> {
     let root = session::agent_desktop_dir()
         .map_err(|error| AdapterError::new(ErrorCode::InvalidArgs, error.to_string()))?;
     let path = path_for_root(&root, session_id, agent_id);
-    ensure_socket_parent(&path)?;
-    validate_socket_path(&path)?;
-    Ok(path)
-}
-
-pub(super) fn legacy_path(session_id: &str) -> Result<PathBuf, AdapterError> {
-    let root = session::agent_desktop_dir()
-        .map_err(|error| AdapterError::new(ErrorCode::InvalidArgs, error.to_string()))?;
-    let path = socket_for_name(
-        &root,
-        format!(
-            ".cursor-overlay-{:016x}.sock",
-            endpoint_hash(&root, session_id, None)
-        ),
-    );
     ensure_socket_parent(&path)?;
     validate_socket_path(&path)?;
     Ok(path)
@@ -36,15 +21,26 @@ pub(super) fn lock_path() -> Result<PathBuf, AdapterError> {
 }
 
 fn path_for_root(root: &Path, session_id: &str, agent_id: Option<&str>) -> PathBuf {
+    path_for_version(root, session_id, agent_id, Some(PROTOCOL_VERSION))
+}
+
+/// The socket path one protocol version answers on, so a retired version's
+/// path is derived by the same naming rule rather than by a second copy of it.
+pub(super) fn path_for_version(
+    root: &Path,
+    session_id: &str,
+    agent_id: Option<&str>,
+    version: Option<&str>,
+) -> PathBuf {
     let name = match agent_id {
         Some(agent_id) => format!(
             ".cursor-overlay-{:016x}-{:016x}.sock",
-            endpoint_hash(root, session_id, Some(PROTOCOL_VERSION)),
+            endpoint_hash(root, session_id, version),
             endpoint_hash(root, agent_id, Some("agent")),
         ),
         None => format!(
             ".cursor-overlay-{:016x}.sock",
-            endpoint_hash(root, session_id, Some(PROTOCOL_VERSION))
+            endpoint_hash(root, session_id, version)
         ),
     };
     socket_for_name(root, name)
@@ -63,7 +59,7 @@ fn private_fallback_root() -> PathBuf {
     PathBuf::from("/tmp").join(format!("agent-desktop-{}", unsafe { libc::geteuid() }))
 }
 
-fn ensure_socket_parent(path: &Path) -> Result<(), AdapterError> {
+pub(super) fn ensure_socket_parent(path: &Path) -> Result<(), AdapterError> {
     let Some(parent) = path.parent() else {
         return Ok(());
     };
@@ -116,10 +112,10 @@ fn validate_private_directory(parent: &Path) -> Result<bool, AdapterError> {
     Ok(true)
 }
 
-fn validate_socket_path(path: &Path) -> Result<(), AdapterError> {
+pub(super) fn validate_socket_path(path: &Path) -> Result<bool, AdapterError> {
     match std::fs::symlink_metadata(path) {
         Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(error) => {
             return Err(
                 AdapterError::internal("Could not verify the cursor overlay socket")
@@ -132,7 +128,7 @@ fn validate_socket_path(path: &Path) -> Result<(), AdapterError> {
             "Cursor overlay socket is not owned by the current user",
         ));
     }
-    Ok(())
+    Ok(true)
 }
 
 fn is_private_socket(path: &Path) -> bool {
@@ -149,35 +145,62 @@ pub(super) fn discover(
 ) -> Result<(Vec<PathBuf>, Option<AdapterError>), AdapterError> {
     let root = session::agent_desktop_dir()
         .map_err(|error| AdapterError::new(ErrorCode::InvalidArgs, error.to_string()))?;
-    let prefix = format!(
-        ".cursor-overlay-{:016x}-",
-        endpoint_hash(&root, session_id, Some(PROTOCOL_VERSION))
-    );
+    discover_for_root(&root, session_id)
+}
+
+/// Lists every private socket a live renderer for the session can be behind,
+/// including the sockets retired protocol versions may still answer on. Only
+/// teardown calls this.
+fn discover_for_root(
+    root: &Path,
+    session_id: &str,
+) -> Result<(Vec<PathBuf>, Option<AdapterError>), AdapterError> {
+    let prefixes = super::retire::session_prefixes(root, session_id);
     let fallback = private_fallback_root();
-    let expected = path_for_root(&root, session_id, None);
-    ensure_socket_parent(&expected)?;
-    let mut paths = [expected, legacy_path(session_id)?]
-        .into_iter()
-        .filter(|path| is_private_socket(path))
-        .collect::<Vec<_>>();
+    let mut first_error = None;
+    let mut paths = Vec::new();
+    let expected = path_for_root(root, session_id, None);
+    match ensure_socket_parent(&expected).and_then(|()| validate_socket_path(&expected)) {
+        Ok(true) => paths.push(expected),
+        Ok(false) => {}
+        Err(error) => {
+            first_error.get_or_insert(error);
+        }
+    }
+    let (retired, retired_error) = super::retire::validated_paths(root, session_id, None);
+    paths.extend(retired);
+    first_error = first_error.or(retired_error);
     let needs_fallback =
-        path_for_root(&root, session_id, Some("agent")).parent() == Some(fallback.as_path());
-    let directories = if needs_fallback && validate_private_directory(&fallback)? {
-        vec![root.clone(), fallback]
+        path_for_root(root, session_id, Some("agent")).parent() == Some(fallback.as_path());
+    let directories = if needs_fallback {
+        match validate_private_directory(&fallback) {
+            Ok(true) => vec![root.to_path_buf(), fallback],
+            Ok(false) => vec![root.to_path_buf()],
+            Err(error) => {
+                first_error.get_or_insert(error);
+                vec![root.to_path_buf()]
+            }
+        }
     } else {
-        vec![root.clone()]
+        vec![root.to_path_buf()]
     };
-    let (mut scanned, listing_error) = collect_session_sockets(&directories, &prefix);
-    paths.append(&mut scanned);
+    let mut listing_error = None;
+    for prefix in &prefixes {
+        let (mut scanned, error) = collect_session_sockets(&directories, prefix);
+        paths.append(&mut scanned);
+        listing_error = listing_error.or(error);
+    }
     paths.sort();
     paths.dedup();
-    let listing_error = listing_error.map(|detail| {
-        AdapterError::internal(
-            "Cursor overlay socket directory could not be fully listed; teardown was not confirmed",
-        )
-        .with_platform_detail(detail)
-    });
-    Ok((paths, listing_error))
+    if let Some(detail) = listing_error {
+        first_error.get_or_insert_with(|| {
+            AdapterError::internal(
+                "Cursor overlay socket directory could not be fully listed; teardown was not confirmed",
+            )
+            .with_platform_detail(detail)
+        });
+    }
+    Ok((paths, first_error))
 }
 
 fn collect_session_sockets(
@@ -226,7 +249,7 @@ fn collect_session_sockets(
     (paths, listing_error)
 }
 
-fn endpoint_hash(root: &Path, session_id: &str, protocol: Option<&str>) -> u64 {
+pub(super) fn endpoint_hash(root: &Path, session_id: &str, protocol: Option<&str>) -> u64 {
     let mut hash = 0xcbf29ce484222325_u64;
     for byte in root
         .as_os_str()
@@ -242,134 +265,5 @@ fn endpoint_hash(root: &Path, session_id: &str, protocol: Option<&str>) -> u64 {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::os::unix::fs::PermissionsExt;
-
-    #[test]
-    fn long_state_root_uses_a_short_deterministic_socket_path() {
-        let root = Path::new("/private/tmp").join("deep".repeat(40));
-        let first = path_for_root(&root, "run-1", None);
-        let second = path_for_root(&root, "run-1", None);
-
-        assert_eq!(first, second);
-        assert_eq!(first.parent(), Some(private_fallback_root().as_path()));
-        assert!(first.as_os_str().as_bytes().len() < 100);
-    }
-
-    #[test]
-    fn private_directory_is_owner_matched_and_mode_restricted() {
-        let directory = std::env::temp_dir().join(format!(
-            "agent-desktop-endpoint-test-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir(&directory);
-        std::fs::create_dir(&directory).expect("create test directory");
-        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o755))
-            .expect("make test directory permissive");
-        assert!(ensure_private_directory(&directory).is_err());
-        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))
-            .expect("protect test directory");
-
-        ensure_private_directory(&directory).expect("restrict test directory");
-        let metadata = std::fs::symlink_metadata(&directory).expect("read test directory");
-        assert!(metadata.file_type().is_dir());
-        assert_eq!(metadata.uid(), unsafe { libc::geteuid() });
-        assert_eq!(metadata.mode() & 0o777, 0o700);
-        std::fs::remove_dir(&directory).expect("remove test directory");
-    }
-
-    #[test]
-    fn protocol_generation_uses_a_distinct_socket() {
-        let root = Path::new("/private/tmp/state");
-
-        assert_ne!(
-            path_for_root(root, "run-1", None),
-            path_for_root(root, "run-1", Some("agent-a"))
-        );
-    }
-
-    #[test]
-    fn named_endpoints_are_distinct_and_session_prefixed() {
-        let root = Path::new("/private/tmp/state");
-        let first = path_for_root(root, "run-1", Some("agent-a"));
-        let second = path_for_root(root, "run-1", Some("agent-b"));
-        assert_ne!(first, second);
-        let session_prefix = format!(
-            ".cursor-overlay-{:016x}-",
-            endpoint_hash(root, "run-1", Some(PROTOCOL_VERSION))
-        );
-        for endpoint in [&first, &second] {
-            let name = endpoint.file_name().unwrap().to_string_lossy();
-            assert!(name.starts_with(&session_prefix), "{name}");
-        }
-    }
-
-    #[test]
-    fn v2_is_a_valid_agent_id_without_colliding_with_default() {
-        let root = Path::new("/private/tmp/state");
-        assert_ne!(
-            path_for_root(root, "run-1", None),
-            path_for_root(root, "run-1", Some("v2"))
-        );
-    }
-
-    fn bind_private_socket(path: &Path) -> std::os::unix::net::UnixListener {
-        let listener = std::os::unix::net::UnixListener::bind(path).expect("bind test socket");
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-            .expect("protect test socket");
-        listener
-    }
-
-    #[test]
-    fn socket_validation_uses_the_shared_ownership_predicate() {
-        let directory = std::env::temp_dir().join(format!("ae-p{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&directory);
-        std::fs::create_dir(&directory).expect("create predicate directory");
-        let missing = directory.join("missing.sock");
-        let regular = directory.join("regular.sock");
-        std::fs::write(&regular, "probe").expect("write probe file");
-        let link = directory.join("link.sock");
-        std::os::unix::fs::symlink(&regular, &link).expect("link probe file");
-        let socket = directory.join("live.sock");
-        let listener = bind_private_socket(&socket);
-        assert!(!is_private_socket(&missing));
-        assert!(validate_socket_path(&missing).is_ok());
-        for path in [&regular, &link, &directory] {
-            assert!(!is_private_socket(path));
-            assert!(validate_socket_path(path).is_err());
-        }
-        assert!(is_private_socket(&socket));
-        assert!(validate_socket_path(&socket).is_ok());
-        drop(listener);
-        std::fs::remove_dir_all(&directory).expect("remove predicate directory");
-    }
-
-    #[test]
-    fn partial_listing_keeps_sockets_but_reports_unconfirmed_teardown() {
-        if unsafe { libc::geteuid() } == 0 {
-            return;
-        }
-        let directory = std::env::temp_dir().join(format!("ae-s{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&directory);
-        let listed = directory.join("l");
-        let blocked = directory.join("b");
-        std::fs::create_dir_all(&listed).expect("create listed directory");
-        std::fs::create_dir_all(&blocked).expect("create blocked directory");
-        let prefix = ".co-0123abcd-";
-        let socket = listed.join(format!("{prefix}0011223344556677.sock"));
-        let listener = bind_private_socket(&socket);
-        let decoy = listed.join(format!("{prefix}aabbccddeeff0011.sock"));
-        std::fs::write(&decoy, "probe").expect("write decoy file");
-        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o000))
-            .expect("block directory listing");
-        let (paths, error) = collect_session_sockets(&[listed, blocked.clone()], prefix);
-        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o700))
-            .expect("restore blocked directory");
-        assert!(!paths.contains(&decoy));
-        assert_eq!(paths, vec![socket]);
-        assert!(error.is_some());
-        drop(listener);
-        std::fs::remove_dir_all(&directory).expect("remove scan directory");
-    }
-}
+#[path = "endpoint_tests.rs"]
+mod tests;
