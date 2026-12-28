@@ -134,6 +134,9 @@ class Proxy:
     def batched(self):
         return [entry for call in self.engine_calls("batch") for entry in json.loads(call[1])]
 
+    def next_batch(self, *results, **details):
+        self.engine_log.with_name("next-batch").write_text(json.dumps({"results": results, **details}))
+
     def wait_until(self, predicate):
         deadline = time.monotonic() + 10
         while not predicate():
@@ -274,6 +277,48 @@ class ServerTest(unittest.TestCase):
         self.assertFalse(reply["result"]["isError"], self.server.text(reply))
         self.assertEqual([entry["args"]["ref_id"] for entry in self.server.batched()],
                          ["@s1:e71", "@s1:e1", "@s1:e72", "@s1:e1"])
+
+    def test_partial_typing_never_replays_the_string_or_sends_the_next_step(self):
+        self.server.look()
+        self.server.next_batch({"ok": False, "error": {
+            "code": "TEXT_DROPPED", "message": "Only part arrived",
+            "disposition": {"delivery": "delivered_unverified", "retry": "unsafe"},
+            "details": {"confirmed_units": 1, "requested_units": 3}}})
+        result = self.server.act({"do": "type", "name": "Note", "text": "abc"}, {"do": "press", "keys": "Return"})
+        self.assertTrue(result["result"]["isError"])
+        self.assertIn("missing text", self.server.text(result))
+        self.assertEqual([step["command"] for step in self.server.batched()], ["type"])
+        self.assertGreater(len(self.server.engine_calls("snapshot")), 1)
+
+    def test_a_name_or_a_stale_ref_never_overrides_uncertain_delivery(self):
+        for disposition in ({}, {"delivery": "delivery_uncertain", "retry": "unsafe"},
+                            {"delivery": "unknown", "retry": "unknown"},
+                            {"delivery": "delivered_verified", "retry": "safe"}):
+            with self.subTest(disposition=disposition):
+                before = len(self.server.batched())
+                self.server.next_batch({"ok": False, "error": {
+                    "code": "STALE_REF", "message": "Window changed", "disposition": disposition}})
+                result = self.server.act({"do": "click", "name": "Add"})
+                self.assertTrue(result["result"]["isError"])
+                self.assertEqual(len(self.server.batched()), before + 1)
+
+    def test_never_falls_back_to_coordinates_after_uncertain_delivery(self):
+        self.server.next_batch({"ok": False, "error": {
+            "code": "ACTION_NOT_SUPPORTED", "message": "Cannot click",
+            "disposition": {"delivery": "delivery_uncertain", "retry": "unsafe"},
+            "details": {"checks": [{"check": "supported_action", "status": "fail",
+                                    "reason": "physical fallback is denied"}]}}})
+        result = self.server.act({"do": "double-click", "on": 1})
+        self.assertTrue(result["result"]["isError"])
+        self.assertEqual([step["command"] for step in self.server.batched()], ["double-click"])
+
+    def test_a_short_batch_reports_the_first_missing_step_without_repeating_anything(self):
+        self.server.next_batch({"ok": True, "index": 0}, stopped={"reason": "deadline", "after_index": 0},
+                               total_entries=2, completed_entries=1, not_started_entries=1)
+        result = self.server.act({"do": "click", "name": "Add"}, {"do": "click", "name": "Add"})
+        self.assertTrue(result["result"]["isError"])
+        self.assertIn("Step 2 failed", self.server.text(result))
+        self.assertEqual(len(self.server.engine_calls("batch")), 1)
 
     def test_asks_which_one_when_a_name_fits_several(self):
         reply = self.server.act({"do": "click", "name": "Add"}, app="Twins")

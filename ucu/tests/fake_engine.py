@@ -22,6 +22,7 @@ from pathlib import Path
 
 LOG = Path(os.environ["FAKE_ENGINE_LOG"])
 COUNT = LOG.with_name("clicks")
+NOT_SENT = {"delivery": "not_delivered", "retry": "safe"}
 
 
 def log(entry):
@@ -86,6 +87,11 @@ def main():
         entry["stdin"] = stdin_text
     log(entry)
     command = arguments[0]
+    response = LOG.with_name("next-batch")
+    if command == "batch" and response.exists():
+        reply(json.loads(response.read_text()))
+        response.unlink()
+        return
     if command == "session":
         reply({"activation": {"environment": "AGENT_DESKTOP_SESSION", "value": "run-1"}})
     elif command in ("set-value", "type") and "--stdin" in arguments:
@@ -126,7 +132,8 @@ def main():
         reply([{"id": "w-1", "title": "One"}, {"id": "w-2", "title": "Two"}])
     elif command == "batch" and any(str(entry["args"].get("app", "")).startswith("Dated")
                                     and "window_id" in entry["args"] for entry in json.loads(arguments[1])):
-        reply(error={"code": "INVALID_ARGS", "suggestion": "Use the same argument names as the matching CLI command",
+        reply(error={"code": "INVALID_ARGS", "disposition": NOT_SENT,
+                     "suggestion": "Use the same argument names as the matching CLI command",
                      "message": "Batch entry 0 ('mouse-click') failed validation: Invalid batch args for "
                                 "'mouse-click': unknown field `window_id`, expected one of `xy`, `button`, `count`, "
                                 "`modifiers`, `app`"})
@@ -137,23 +144,25 @@ def main():
             if gone.exists() and str(entry["args"].get("window_id", "")).startswith("w-95"):
                 gone.unlink()
                 results.append({"ok": False, "command": entry["command"],
-                                "error": {"code": "ELEMENT_NOT_FOUND", "message": "No window with that id"}})
+                                "error": {"code": "ELEMENT_NOT_FOUND", "message": "No window with that id",
+                                          "disposition": NOT_SENT}})
                 break
             if str(entry["args"].get("ref_id", "")).endswith(("e99", "e88")):
                 results.append({"ok": False, "command": entry["command"],
-                                "error": {"code": "STALE_REF", "message": "That ref is stale"}})
+                                "error": {"code": "STALE_REF", "message": "That ref is stale", "disposition": NOT_SENT}})
                 break
             if entry["args"].get("ref_id") == "@s1:e71":  # as the real engine says it of an element that is gone
                 results.append({"ok": False, "command": entry["command"], "error": {
                     "code": "APP_UNRESPONSIVE", "message": "Accessibility surface read failed for AXRole",
                     "suggestion": "Retry after the application finishes updating its accessibility surfaces",
-                    "details": {"ax_error": -25202}}})
+                    "details": {"ax_error": -25202}, "disposition": NOT_SENT}})
                 break
             if entry["command"] in ("expand", "double-click"):
                 reason = {"expand": "Expand is not available",
                           "double-click": "semantic gesture is unavailable and physical fallback is denied"}
                 results.append({"ok": False, "command": entry["command"], "error": {
                     "code": "ACTION_NOT_SUPPORTED", "message": "Target is not actionable: supported_action",
+                    "disposition": NOT_SENT,
                     "suggestion": "Target an element that advertises the action (check available_actions in a "
                                   "fresh snapshot).",
                     "details": {"checks": [{"check": "enabled", "status": "pass"}, {

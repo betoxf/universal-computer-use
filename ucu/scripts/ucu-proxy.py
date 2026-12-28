@@ -312,7 +312,7 @@ TAKEN_NOTE = ("[ucu: The user brought {} to their screen to see it. Keep working
 # have, so that is passed on only when it names none.
 ENGINE_WORDS = {"APP_NOT_FOUND": "{} Use the name the app shows in its menu bar, or its bundle id.",
                 "WINDOW_NOT_FOUND": "That window is gone. list_windows shows the ones there are.",
-                "APP_UNRESPONSIVE": "The app didn't answer. Try again in a moment.",
+                "APP_UNRESPONSIVE": "The app didn't answer.",
                 "TIMEOUT": "The app didn't answer in time.",
                 "PERM_DENIED": "{} It is the user's to grant: tell them that `ucu doctor` shows what is missing."}
 ENGINE_TALK = re.compile(r"--\w|'[\w-]+'|snapshot|list-\w|focus-window|agent-desktop|available_actions|\bref\b|locator")
@@ -2947,6 +2947,8 @@ class ToolError(Exception):
     has `at`, the step that it stopped, and `on`, that step's element."""
     code = raw = at = on = None
     needs_place = False
+    retry_safe = False
+    check_result = False
 
 
 class Gone(ToolError):
@@ -3007,12 +3009,16 @@ class Engine:
     def failure(error):
         """An engine error as a ToolError in ucu's words. "It" is the element, which an act names in its place."""
         code, details = error.get("code"), error.get("details") or {}
+        disposition = error.get("disposition") or {}
+        safe = disposition.get("retry") == "safe" and disposition.get("delivery") == "not_delivered"
         message, advice = str(error.get("message") or code or "The action failed."), str(error.get("suggestion") or "")
         checks = ((details.get("last_report") or {}).get("report") or details).get("checks") or []
         failed = {check.get("check"): str(check.get("reason") or "") for check in checks
                   if check.get("status") == "fail"}
         reasons = [reason for reason in failed.values() if reason and "fallback" not in reason]
-        if code in GONE_CODES or details.get("ax_error") == INVALID_ELEMENT:
+        if code == "TEXT_DROPPED":
+            problem = ToolError("Typing stopped early. Check the field and add only the missing text.")
+        elif code in GONE_CODES or details.get("ax_error") == INVALID_ELEMENT:
             problem = Gone("It is no longer in the window.")
         elif "enabled" in failed:
             problem = ToolError("It is disabled.")
@@ -3021,9 +3027,11 @@ class Engine:
         elif code in ENGINE_WORDS:
             problem = ToolError(ENGINE_WORDS[code].format(message.rstrip(".") + "."))
         else:
-            keep = advice and not ENGINE_TALK.search(advice)
+            keep = safe and advice and not ENGINE_TALK.search(advice)
             problem = ToolError(message + (("" if message[-1:] in ".!?" else ".") + f" {advice}" if keep else ""))
         problem.code, problem.raw = code, message
+        problem.retry_safe = safe and code != "TEXT_DROPPED"
+        problem.check_result = not problem.retry_safe
         problem.needs_place = any("physical fallback" in reason for reason in failed.values())
         return problem
 
@@ -3032,9 +3040,18 @@ class Engine:
         """Run commands in one engine run, in order; return how many ran, and the ToolError that stopped them.
         `headed` uses the real pointer, for an app that is in front for these steps."""
         data = cls.run("batch", json.dumps(entries), "--stop-on-error", *(["--headed"] if headed else []))
-        for index, result in enumerate(data.get("results") or []):
-            if not result.get("ok"):
+        results = data.get("results") or []
+        for index, result in enumerate(results):
+            if index >= len(entries) or result.get("index", index) != index:
+                return 0, ToolError("The engine returned inconsistent step numbers. Check the window before continuing.")
+            if result.get("ok") is not True:
                 return index, cls.failure(result.get("error") or {})
+            if result.get("execution", "completed") != "completed":
+                return index, ToolError("The engine didn't complete this step. Check the window before continuing.")
+        if len(results) < len(entries):
+            return len(results), ToolError("The engine stopped before reporting this step. Check the window.")
+        if data.get("completed_entries", len(entries)) != len(entries) or data.get("not_started_entries", 0):
+            return 0, ToolError("The engine couldn't confirm all the steps. Check the window before continuing.")
         return len(entries), None
 
 
@@ -4518,7 +4535,7 @@ class Server:
         try:
             self.point_click(workspace.app, row["at"], {"do": "click"}, f"w-{opened['window']}")
         except ToolError as error:
-            if isinstance(error, Gone) or getattr(error, "code", None) == "WINDOW_NOT_FOUND":
+            if error.retry_safe and (isinstance(error, Gone) or error.code == "WINDOW_NOT_FOUND"):
                 return False
             raise
         return True
@@ -5325,6 +5342,8 @@ class Server:
                 elif step.get("do") != "wait" and self.at_work(app, view.window, steps[index:max(index + 1, ending)]):
                     raise ToolError(f"The user is working in {app}. Leave their input alone and try again later.")
                 if ending > index:
+                    # Inspect a typing result before sending a following step such as Return.
+                    ending = next((at + 1 for at in range(index, ending) if steps[at]["do"] == "type"), ending)
                     view, index = self.run_steps(app, window, before, view, steps, index, ending)
                     continue
                 if self.is_shortcut(step):
@@ -5585,7 +5604,9 @@ class Server:
         if on and said.startswith("It "):
             said = f"{on} {said[3:]}"
         said = f"Step {at + 1} failed: {said}" + (f" The {at} before it ran." if at else "")
-        if at or isinstance(error, Gone):
+        if error.check_result and error.code != "TEXT_DROPPED":
+            said += " Check what changed before repeating this step."
+        if at or isinstance(error, Gone) or error.check_result:
             try:
                 now = self.settled(app, window, key, before, whole=seen is None)
                 if isinstance(error, Gone) and now.startswith("No change"):
@@ -5750,6 +5771,8 @@ class Server:
         ran, failure = Engine.batch(entries)
         at, on = index + ran, self.words(view, numbers[ran]) if failure else None
         try:
+            if failure and not failure.retry_safe:
+                raise failure
             if failure and at != tried and (at in named or isinstance(failure, Gone)):
                 self.calls.retries += 1
                 return self.run_steps(app, window, seen, self.read(app, window), steps, at, ending, tried=at)
@@ -5895,7 +5918,7 @@ class Server:
         except ToolError as error:
             # An engine from before it took a window says so. It clicks the right one where the app has no other
             # window at that place, and where it has, nothing tells which of them it would click.
-            if not aimed or getattr(error, "code", None) != "INVALID_ARGS" or "window_id" not in str(error.raw):
+            if not aimed or not error.retry_safe or error.code != "INVALID_ARGS" or "window_id" not in str(error.raw):
                 raise
             if self.browser_of(app_key(app)) or self.shares_place(app, window, point):
                 raise ToolError(OLD_ENGINE_CLICK.format(app)) from None
