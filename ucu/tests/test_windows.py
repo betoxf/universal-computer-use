@@ -291,6 +291,13 @@ class WatchTest(unittest.TestCase):
         self.assertFalse(result["result"]["isError"], proxy.text(result))
         self.assertEqual(proxy.batched()[0], {"command": "press", "args": {"combo": "cmd+j", "app": "Missing"}})
 
+    def test_an_uncertain_menu_press_does_not_repeat_the_shortcut(self):
+        proxy = WatchingProxy(self)
+        proxy.look("Uncertain")
+        result = proxy.act({"do": "press", "keys": "cmd+j"}, app="Uncertain")
+        self.assertTrue(result["result"]["isError"])
+        self.assertEqual(proxy.batched(), [])
+
     def test_says_when_neither_the_menu_nor_keys_take_a_shortcut(self):
         proxy = WatchingProxy(self)
         proxy.look("Missing")
@@ -1665,11 +1672,19 @@ class RenderTest(unittest.TestCase):
     def test_says_how_much_of_a_long_list_it_holds_and_not_what_every_element_is_called(self):
         rows = [{"role": "treeitem", "name": name, "ref_id": f"@s:e{at}", "states": ["collapsed", "selected"]}
                 for at, name in enumerate(("kernel", "launchd"), 2)]
-        outline = {"role": "outline", "ref_id": "@s:e1", "states": ["focused"], "children": rows, "children_count": 1482}
+        outline = {"role": "outline", "ref_id": "@s:e1", "states": ["focused"], "children": rows, "row_count": 1482}
         lines = self.proxy.render({"tree": outline})[0]
         self.assertEqual(lines, ["1 outline (focused), 2 of 1482 rows listed", "\t2 treeitem (selected) kernel",
                                  "\t3 treeitem (selected) launchd"])
-        self.assertEqual(self.proxy.render({"tree": {**outline, "children_count": 2}})[0][0], "1 outline (focused)")
+        self.assertEqual(self.proxy.render({"tree": {**outline, "row_count": 2}})[0][0], "1 outline (focused)")
+
+    def test_table_counts_exclude_columns_and_headers(self):
+        table = {"role": "table", "name": "Cases", "children_count": 12032, "subtree_truncated": True,
+                 "children": [{"role": "row"}, {"role": "row"}, {"role": "column"}, {"role": "header"}]}
+        self.assertEqual(self.proxy.describe({**table, "row_count": 12031}), "table Cases, 2 of 12031 rows listed")
+        self.assertEqual(self.proxy.describe(table), "table Cases, 2 rows listed (partial)")
+        whole = {**table, "row_count": 2, "children_count": 4, "subtree_truncated": False}
+        self.assertEqual(self.proxy.describe(whole), "table Cases")
 
     def test_keeps_the_lines_a_found_line_is_inside_of(self):
         lines = ["window W", "\tgroup A", "\t\t1 button Save", "\tgroup B", "\t\t2 button Open", "\t3 button Save as"]

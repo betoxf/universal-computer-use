@@ -81,7 +81,7 @@ def full_left(app):
 
 def main():
     arguments = sys.argv[1:]
-    stdin_text = sys.stdin.read() if "--stdin" in arguments else None
+    stdin_text = sys.stdin.read() if "--stdin" in arguments or arguments[:2] == ["batch", "-"] else None
     entry = {"args": arguments, "session": os.environ.get("AGENT_DESKTOP_SESSION")}
     if stdin_text is not None:
         entry["stdin"] = stdin_text
@@ -92,6 +92,8 @@ def main():
         reply(json.loads(response.read_text()))
         response.unlink()
         return
+    if command == "batch":
+        entries = json.loads(stdin_text)  # fail the test if a batch went through argv
     if command == "session":
         reply({"activation": {"environment": "AGENT_DESKTOP_SESSION", "value": "run-1"}})
     elif command in ("set-value", "type") and "--stdin" in arguments:
@@ -130,8 +132,16 @@ def main():
         reply([{"id": "w-7", "title": app}] if full_left(app) else [])
     elif command == "list-windows":  # the real engine's data is the list itself
         reply([{"id": "w-1", "title": "One"}, {"id": "w-2", "title": "Two"}])
+    elif command == "wait":
+        kind = arguments[arguments.index("--surface") + 1]
+        if kind in ("popover", "alert"):
+            reply(error={"code": "TIMEOUT", "disposition": NOT_SENT,
+                         "details": {"predicate": "surface", "surface": kind,
+                                     "last_observed": [], "unread": kind == "alert"}})
+        else:
+            reply({"found": True, "surface": {"type": "sheet" if kind == "any" or "Other surface" in arguments else kind}})
     elif command == "batch" and any(str(entry["args"].get("app", "")).startswith("Dated")
-                                    and "window_id" in entry["args"] for entry in json.loads(arguments[1])):
+                                    and "window_id" in entry["args"] for entry in entries):
         reply(error={"code": "INVALID_ARGS", "disposition": NOT_SENT,
                      "suggestion": "Use the same argument names as the matching CLI command",
                      "message": "Batch entry 0 ('mouse-click') failed validation: Invalid batch args for "
@@ -140,7 +150,7 @@ def main():
     elif command == "batch":
         results = []
         gone = Path(os.environ["HOME"]) / "list-gone"  # a list of saved accounts the browser took down just now
-        for entry in json.loads(arguments[1]):
+        for entry in entries:
             if gone.exists() and str(entry["args"].get("window_id", "")).startswith("w-95"):
                 gone.unlink()
                 results.append({"ok": False, "command": entry["command"],
