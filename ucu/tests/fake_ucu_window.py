@@ -8,6 +8,9 @@ and "Google Chrome" are active, as if the user were in them. On `rest` it exits,
 starts with "Busy" (the user is working), "Front" (it is in front already) or "Left" (the user leaves it meanwhile).
 In an app whose name starts with "Typing" the user is typing whenever it is asked, and one whose name starts with
 "Covered" has another window over every place in its own. "Interrupted" means the user moved the pointer.
+Asked whether a click at a place reaches the window a step is for, it says yes unless another window is over it. Over
+every place in an app whose name starts with "Dialog" is a window of another app, above the usual level. For an app
+with "Silent" in its name it is a helper from before it could say: it names the window on top at the usual level.
 An app whose name starts with "Under" has a sheet over its window, which can't be the app's main window. One whose
 name starts with "Elsewhere" comes to the front with the user in another of its windows.
 In an app whose name starts with "Keys" the user presses a key once its first step is made. While $HOME/user-typing
@@ -269,11 +272,15 @@ def answer(command):
         lent.clear()
     elif "front" in command:  # an app called "Left…" is one the user leaves while the agent works in it
         name = lent[-1] if lent else ""
-        top = {"top": 0 if name.startswith("Covered") else 1} if "at" in command and name != "No Top" else {}
+        reaches = {}
+        if "at" in command and "for" in command:  # the place, and the window the step is for
+            reaches = {"reaches": not name.startswith(("Covered", "Dialog"))}  # unless another window is there
+            if "Silent" in name:
+                reaches = {"top": command["for"]}
         fronts.append(command)  # a click at a place asks twice: for the step, then for the place
         send({"id": command["id"], "front": "Mail" if name.startswith("Left") else name,
               "typed": name.startswith("Keys") and len(fronts) > 2, "held": name != "No Loan",
-              "interrupted": name.startswith("Interrupted") and len(fronts) > 1, **top})
+              "interrupted": name.startswith("Interrupted") and len(fronts) > 1, **reaches})
     elif "fields" in command:
         if touch_plan() == "old":  # a helper from before it could read a page's fields says nothing
             return

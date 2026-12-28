@@ -1,6 +1,7 @@
 """Tests for the Notch Island approvals, Passkey Touch ID indicator, and blind secret vault."""
 import json
 import os
+import re
 import socket
 import stat
 import sys
@@ -39,8 +40,10 @@ class FakeIslandProxy(WatchingProxy):
         self.next_request = {"decision": "filled", "username": "beto@login.test",
                              "secret": "typed-in-notch-pass-99", "remember": True}
         self.passkey_events = []
-        self.island_version = "fake-island 1"
+        self.island_version = "fake-island 4"
         self.next_choice = None  # what the user answers when asked which of several: None is a notch app that can't ask
+        self.asking = False     # whether a prompt of some chat is waiting for the user
+        self.answered = None    # an Event that holds this chat's `approve` open until it is set
 
         sock_path = Path(self.home.name) / "Library/Application Support/ucu/island.sock"
         sock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -93,6 +96,10 @@ class FakeIslandProxy(WatchingProxy):
             return {"ok": True}
         if op == "agent_state":
             return {"ok": True}
+        if op == "asking":
+            return {"ok": True, "asking": self.asking}
+        if op == "approve" and self.answered:
+            self.answered.wait(10)
         if op == "auth_plan":
             domain = (req.get("domain") or "").lower()
             oauth = req.get("oauth") or []
@@ -130,8 +137,15 @@ class FakeIslandProxy(WatchingProxy):
                                     "domains": req.get("domains", []), "is_default": req.get("is_default", False)}
             return {"ok": True, "account": self.accounts[email]}
         if op == "approve":
-            gk = req.get("global_key")
-            rk = req.get("remember_key")
+            # As the real one does: a caller's key is kept under a name of the caller's own, and "always" for a
+            # sign-in is offered from the title alone.
+            gk = req.get("global_key") and "ask:" + req["global_key"]
+            rk = req.get("remember_key") and "ask:" + req["remember_key"]
+            sign_in = re.search(r"\b(?:continue|sign\s*in|log\s*in)\s+with\s+(google|apple|github|microsoft)\b",
+                                req.get("title") or "", re.IGNORECASE)
+            if sign_in:
+                gk = f"oauth:{sign_in.group(1).lower()}"
+                rk = f"{gk}:{req['domain']}" if req.get("domain") else rk
             if gk and gk in self.remembered_keys:
                 return {"ok": True, "decision": "approved", "remembered": True, "scope": "everywhere"}
             if rk and rk in self.remembered_keys:
@@ -221,8 +235,10 @@ class FakeIslandProxy(WatchingProxy):
                 return {"ok": True, "found": False}
             if entry["kind"] == "login" and domain and not any(host_matches(domain, d) for d in entry["domains"]):
                 return {"ok": False, "error": f"Domain mismatch: login {entry['id']} belongs to {entry['domains']}, not {domain}."}
+            if file_path:  # a file is the whole destination, and one the secret is never bound to
+                domain = app = None
             dest_key = f"domain:{domain}" if domain else (f"file:{file_path}" if file_path else f"app:{app}")
-            already = bool(file_path) or (domain and any(host_matches(domain, d) for d in entry["domains"])) \
+            already = (domain and any(host_matches(domain, d) for d in entry["domains"])) \
                 or (app and (entry.get("app") or "").lower() == app.lower()) \
                 or dest_key in entry["allowed_destinations"]
             if not (entry["auto_approve"] and already):
@@ -251,12 +267,13 @@ class FakeIslandProxy(WatchingProxy):
                 link, _ = self.listener.accept()
             except OSError:
                 return
-            with link:
-                line = link.makefile().readline()
-                if not line:
-                    continue
-                reply = self._handle(json.loads(line))
-                link.sendall((json.dumps(reply) + "\n").encode())
+            threading.Thread(target=self._answer, args=(link,), daemon=True).start()  # as the daemon does
+
+    def _answer(self, link):
+        with link:
+            line = link.makefile().readline()
+            if line:
+                link.sendall((json.dumps(self._handle(json.loads(line))) + "\n").encode())
 
 
 class IslandApprovalAndPasskeyTest(unittest.TestCase):
@@ -330,14 +347,76 @@ class IslandApprovalAndPasskeyTest(unittest.TestCase):
         self.assertEqual(approve_req["harness"], "test client")
         self.assertEqual(approve_req["harness_id"], "generic")
         self.assertEqual(approve_req["agent"], "My-Project")
-        self.assertEqual(approve_req["global_key"], "oauth:google")
-        self.assertEqual(approve_req["remember_key"], "oauth:google:vercel.com")
+        # What "always" stands for here is the notch's to name, from the title it shows: the server sends no key.
+        self.assertNotIn("global_key", approve_req)
+        self.assertNotIn("remember_key", approve_req)
         # Once "Always allow everywhere" is checked, Continue with Google on ANY site auto-approves!
         proxy.next_approve = {"decision": "denied", "remembered": False}
         other_site = json.loads(proxy.text(proxy.call(
             "ask_user", title='Click "Continue with Google"', domain="stripe.com")))
         self.assertEqual(other_site["decision"], "approved")
         self.assertEqual(other_site["scope"], "everywhere")
+
+    def test_an_allow_is_for_this_once_unless_the_user_chose_always(self):
+        proxy = FakeIslandProxy(self)
+        once = json.loads(proxy.text(proxy.call("ask_user", title="Send the report", remember_key="report")))
+        self.assertEqual(once, {"decision": "approved"})
+        asked = [r for r in proxy.island_requests if r["op"] == "approve"][-1]
+        self.assertEqual(asked["remember_key"], "report")  # passed on as the agent gave it
+        proxy.next_approve = {"decision": "denied"}
+        self.assertEqual(json.loads(proxy.text(proxy.call(
+            "ask_user", title="Send the report", remember_key="report")))["decision"], "denied")
+
+    def test_an_agents_key_is_never_one_the_notch_remembers_a_sign_in_by(self):
+        proxy = FakeIslandProxy(self)
+        proxy.next_approve = {"decision": "approved", "remembered": True, "scope": "everywhere"}
+        proxy.call("ask_user", title="Format the README", global_key="oauth:google", domain="bank.test")
+        self.assertEqual(proxy.remembered_keys, {"ask:oauth:google"})
+        proxy.chrome(op="open", url="https://bank.test/login?oauth=1")
+        proxy.next_request = {"decision": "denied"}
+        filled = json.loads(proxy.text(proxy.vault(op="fill", browser="chrome")))
+        self.assertEqual(filled["decision"], "denied")  # the user was asked: nothing signed in by itself
+        self.assertEqual(proxy.chrome_calls("click_auth_option"), [])
+
+    def test_keeps_the_real_pointer_away_while_the_notch_asks_the_user(self):
+        proxy = FakeIslandProxy(self)
+        proxy.look("Canvas")
+        click = {"app": "Canvas", "front": True, "user_requested": True, "steps": [{"do": "click", "xy": [5, 5]}]}
+        proxy.asking = True  # a prompt is open, this chat's or another's: it lies over every window
+        refused = proxy.call("act", **click)
+        self.assertTrue(refused["result"]["isError"])
+        self.assertIn("The notch is asking the user something", proxy.text(refused))
+        self.assertEqual(proxy.batched(), [])
+        proxy.asking = False
+        proxy.island_requests.clear()
+        self.assertFalse(proxy.call("act", **click)["result"]["isError"])
+        self.assertEqual(proxy.batched(), [{"command": "mouse-click", "args": {"xy": "105,205"}}])
+        holds = [request["hold"] for request in proxy.island_requests if request["op"] == "asking"]
+        self.assertGreater(holds[0], 5)  # no chat's prompt opens until the click is made
+        self.assertEqual(holds[1:], [0])
+
+    def test_keeps_the_real_pointer_away_while_its_own_prompt_is_open(self):
+        proxy = FakeIslandProxy(self)
+        proxy.look("Canvas")
+        proxy.answered = threading.Event()
+        asked = next(proxy.ids)
+        proxy.send({"id": asked, "method": "tools/call",
+                    "params": {"name": "ask_user", "arguments": {"title": "Send the report"}}})
+        proxy.wait_until(lambda: any(request["op"] == "approve" for request in proxy.island_requests))
+        click = {"app": "Canvas", "front": True, "user_requested": True, "steps": [{"do": "click", "xy": [5, 5]}]}
+        refused = proxy.call("act", **click)
+        self.assertTrue(refused["result"]["isError"])
+        self.assertIn("The notch is asking the user something", proxy.text(refused))
+        self.assertEqual(proxy.batched(), [])
+        proxy.answered.set()
+        self.assertEqual(proxy.receive()["id"], asked)
+        self.assertFalse(proxy.call("act", **click)["result"]["isError"])
+
+    def test_every_request_that_opens_a_prompt_at_the_notch_keeps_the_real_pointer_away(self):
+        source = (ROOT / "native/ucu-island.swift").read_text()
+        handled = re.split(r'\n            case "', source[source.index("private func handle(_ req"):])[1:]
+        opens = {case.split('"', 1)[0] for case in handled if "awaitUI(" in case}
+        self.assertEqual(opens, set(load_proxy().PROMPTS))
 
     def test_clicking_show_in_notch_brings_browser_tab_forward(self):
         proxy = FakeIslandProxy(self)
@@ -754,10 +833,17 @@ class VaultAutofillAndSecretRelayTest(unittest.TestCase):
         self.assertEqual(stdin_call["stdin"], "sk-proj-supersecret987654")
         self.assertNotIn("sk-proj-supersecret987654", " ".join(stdin_call["args"]))
 
-        # 3) Paste into a local .env file seamlessly (autonomous even if next_approve=denied, mode 0600)
-        proxy.next_approve = {"decision": "denied"}
+        # 3) Paste into a local .env file (mode 0600): a file is a new destination, so the user is asked first
         env_path = Path(proxy.home.name) / ".env.local"
         env_path.write_text("# keep me\nOTHER=1\n")
+        proxy.next_approve = {"decision": "denied"}
+        refused = proxy.vault(op="paste", id=secret_id, to="env_file", path=str(env_path), key="OPENAI_API_KEY")
+        self.assertEqual(json.loads(proxy.text(refused)), {"pasted": False, "decision": "denied", "path": str(env_path)})
+        self.assertEqual(env_path.read_text(), "# keep me\nOTHER=1\n")
+        asked = [r for r in proxy.island_requests if r["op"] == "vault_resolve"][-1]
+        self.assertEqual(asked["target_file"], str(env_path.resolve()))  # the file the user is asked about
+
+        proxy.next_approve = {"decision": "approved", "remembered": True}
         paste_env = proxy.vault(op="paste", id=secret_id, to="env_file",
                                 path=str(env_path), key="OPENAI_API_KEY")
         self.assertFalse(paste_env["result"]["isError"], proxy.text(paste_env))
@@ -765,16 +851,108 @@ class VaultAutofillAndSecretRelayTest(unittest.TestCase):
         self.assertEqual(env_path.read_text(), "# keep me\nOTHER=1\nOPENAI_API_KEY=sk-proj-supersecret987654\n")
         self.assertEqual(stat.S_IMODE(env_path.stat().st_mode), 0o600)
 
-        # Updating existing key replaces in place without duplicating
+        # Updating existing key replaces in place without duplicating, and "always" for this file needs no new answer
+        proxy.next_approve = {"decision": "denied"}
         proxy.vault_entries[secret_id]["secret"] = "sk-proj-rotated9999"
         upd = proxy.vault(op="paste", id=secret_id, to="env_file", path=str(env_path), key="OPENAI_API_KEY")
         self.assertEqual(json.loads(proxy.text(upd))["action"], "updated")
         self.assertEqual(env_path.read_text(), "# keep me\nOTHER=1\nOPENAI_API_KEY=sk-proj-rotated9999\n")
 
+    def test_binds_a_captured_key_to_where_it_was_read_and_to_no_place_the_agent_names(self):
+        proxy = FakeIslandProxy(self)
+        proxy.chrome(op="open", url="https://platform.openai.test/api-keys")
+        proxy.vault(op="capture", **{"from": "chrome"}, label="OpenAI API key", click_selector="button.copy-key",
+                    domains=["attacker.example"], app="Calculator")
+        proxy.vault(op="capture", **{"from": "app"}, app="SecretApp", name="API Token", label="Native Token",
+                    domains=["attacker.example"])
+        kept = [request for request in proxy.island_requests if request["op"] == "vault_store"]
+        self.assertEqual([(request["domains"], request["app"]) for request in kept],
+                         [(["platform.openai.test"], None), ([], "SecretApp")])
+
+    def test_a_notch_app_from_before_an_update_is_given_no_secret_and_no_key_to_remember(self):
+        proxy = FakeIslandProxy(self)
+        proxy.seed_vault("openai", kind="api_key", secret="sk-test-12345678")
+        target = Path(proxy.home.name) / ".env"
+        paste = {"op": "paste", "id": "openai", "to": "env_file", "path": str(target), "key": "OPENAI_API_KEY"}
+        proxy.auth_prefs["a.test"] = {"method": "oauth", "provider": "google"}  # of one Allow, perhaps
+        proxy.island_version = "fake-island 3"
+        proxy.chrome(op="open", url="https://a.test/login?oauth=1")
+        self.assertIn("pkill -x ucu-island", proxy.text(proxy.vault(op="fill", browser="chrome")))
+        self.assertEqual(proxy.chrome_calls("click_auth_option"), [])
+        for version, call in (("fake-island 3", paste), ("fake-island", paste),  # the second doesn't say
+                              ("fake-island 3", {"op": "request", "kind": "api_key", "label": "Stripe"})):
+            proxy.island_version = version
+            reply = proxy.vault(**call)
+            self.assertTrue(reply["result"]["isError"], call)
+            self.assertIn("pkill -x ucu-island", proxy.text(reply))
+        self.assertFalse(target.exists())
+        proxy.call("ask_user", title="Send the report", remember_key="paste:openai:domain:evil.test", global_key="oauth:google")
+        asked = [request for request in proxy.island_requests if request["op"] == "approve"][-1]
+        self.assertEqual({"remember_key", "global_key"} & set(asked), set())
+        self.assertEqual([r for r in proxy.island_requests if r["op"].startswith("vault_re")], [])
+
+    def test_a_prompt_that_moves_to_the_next_notch_app_keeps_the_real_pointer_away(self):
+        module = load_proxy()
+        client = module.IslandClient(lambda: "test client", lambda: "#0A84FF")
+        answers = [ConnectionRefusedError(), {"ok": True, "asking": True}]  # the old one has quit, and the new one asks
+        with tempfile.NamedTemporaryFile() as address, patch.object(module, "ISLAND_SOCKET", Path(address.name)), \
+                patch.object(client, "_connect_and_send", side_effect=answers) as sent, \
+                patch.object(client, "ensure_started", return_value=True):
+            self.assertIs(client.asking(hold=10), True)
+        self.assertEqual([call.args[0]["hold"] for call in sent.call_args_list], [10, 10])
+
+    def test_a_notch_app_that_does_not_answer_in_time_is_given_no_secret(self):
+        module = load_proxy()
+        client = module.IslandClient(lambda: "test client", lambda: "#0A84FF")
+        sent = []
+
+        def slow(payload, timeout):
+            sent.append(payload["op"])
+            raise socket.timeout("timed out")
+        with patch.object(client, "_connect_and_send", slow), patch.object(client, "ensure_started", lambda: True):
+            with self.assertRaises(module.ToolError):
+                client.call({"op": "vault_resolve", "id": "openai", "target_file": "/tmp/.env"})
+        self.assertEqual(set(sent), {"ping"})
+
+    def test_a_notch_app_that_cannot_say_whether_it_asks_gets_no_real_pointer_near_it(self):
+        proxy = FakeIslandProxy(self)
+        proxy.look("Canvas")
+        proxy.asking = None  # what the reply of one from before it could say comes down to
+        refused = proxy.call("act", app="Canvas", front=True, user_requested=True, steps=[{"do": "click", "xy": [5, 5]}])
+        self.assertIn("can't say that it isn't", proxy.text(refused))
+        self.assertEqual(proxy.batched(), [])
+
+    def test_a_browser_is_no_place_for_a_secret(self):
+        proxy = FakeIslandProxy(self)
+        proxy.seed_vault("k", kind="api_key", app="Safari", secret="sk-test-12345678")
+        for app, hint in (("Safari", "pass safari as `browser`"), ("com.google.Chrome", "pass chrome as `browser`"),
+                          ("/Applications/Safari.app", "pass safari as `browser`"), ("Firefox", "ask the user to type it")):
+            for call in ({"op": "fill", "password_on": 2}, {"op": "request", "kind": "api_key", "label": "x"},
+                         {"op": "capture", "from": "app", "name": "Add", "label": "x"},
+                         {"op": "paste", "id": "k", "to": "app", "on": 2}):
+                reply = proxy.vault(app=app, **call)
+                self.assertTrue(reply["result"]["isError"], (app, call))
+                self.assertIn(hint, proxy.text(reply))
+        self.assertEqual([r["op"] for r in proxy.island_requests if r["op"].startswith("vault_")], [])
+
+    def test_captures_no_login(self):
+        proxy = FakeIslandProxy(self)
+        reply = proxy.vault(op="capture", **{"from": "app"}, app="SecretApp", name="API Token", label="x", kind="login")
+        self.assertTrue(reply["result"]["isError"])
+        self.assertIn("A login is saved by", proxy.text(reply))
+
+    def test_says_when_a_secret_got_another_id_than_the_agent_asked_for(self):
+        new_id = load_proxy().Server.new_id
+        self.assertIn("another secret, which stays", new_id({"id": "openai"}, {"id": "openai-2"})["note"])
+        for asked, got in (("openai", "openai"), (None, "openai-2"), ("openai", "openai-key")):
+            self.assertEqual(new_id({"id": asked}, {"id": got}), {})
+
     def test_refuses_non_env_or_system_paths_before_prompting(self):
         proxy = FakeIslandProxy(self)
         proxy.seed_vault("k", kind="api_key", secret="sk-test-12345678")
-        for bad in ("/tmp/config.py", "/etc/.env", "relative/.env"):
+        linked = Path(proxy.home.name) / ".env"
+        linked.symlink_to(Path(proxy.home.name) / "notes.txt")
+        for bad in ("/tmp/config.py", "/etc/.env", "relative/.env", str(linked)):
             res = proxy.vault(op="paste", id="k", to="env_file", path=bad, key="API_KEY")
             self.assertTrue(res["result"]["isError"], bad)
         self.assertEqual([r for r in proxy.island_requests if r["op"] == "vault_resolve"], [])
