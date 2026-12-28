@@ -161,10 +161,10 @@ fn a_terminal_selection_write_failure_is_never_masked_by_the_policy() {
 }
 
 #[test]
-fn a_headless_collection_never_presses_a_candidate_it_could_not_select() {
+fn a_headless_collection_can_press_an_unselected_candidate_only_with_a_front_guard() {
     for kind in [None, Some("shows_menu")] {
         let presses = Cell::new(0);
-        let error = deliver_collection_candidate(
+        let result = deliver_collection_candidate(
             InteractionPolicy::headless(),
             || Ok(DeliveryOutcome::NotDelivered),
             || {
@@ -177,9 +177,16 @@ fn a_headless_collection_never_presses_a_candidate_it_could_not_select() {
                 presses.set(presses.get() + 1);
                 Ok(true)
             },
-        )
-        .unwrap_err();
-
+        );
+        if cfg!(feature = "ucu") {
+            assert_eq!(
+                result.unwrap(),
+                DeliveryOutcome::Delivered(DeliveryObservation::Unverified)
+            );
+            assert_eq!(presses.get(), 1);
+            continue;
+        }
+        let error = result.unwrap_err();
         assert_eq!(error.code, ErrorCode::PolicyDenied);
         assert_eq!(
             error.details.expect("details")["kind"],

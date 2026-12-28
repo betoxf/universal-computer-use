@@ -65,6 +65,7 @@ pub(crate) fn child_indices(
     }
 }
 
+/// Return the native row total separately. AXChildren also counts headers and columns.
 #[cfg(target_os = "macos")]
 pub(crate) fn read(
     element: &AXElement,
@@ -72,7 +73,7 @@ pub(crate) fn read(
     budget: ChildReadBudget,
     enabled: bool,
     deadline: Deadline,
-) -> Option<ChildRead> {
+) -> Option<(ChildRead, usize)> {
     use super::child_source_availability::ChildSourceAvailability::Available;
     if !enabled || budget.max_elements == 0 || !role.is_some_and(|r| ROW_CONTAINERS.contains(&r)) {
         return None;
@@ -157,7 +158,7 @@ pub(crate) fn read(
     }
     shown.total_count = total_count;
     shown.status.attempts += rows.status.attempts + children.status.attempts + 2;
-    Some(shown)
+    Some((shown, rows.total_count))
 }
 
 /// What the longer of the first and the last shown row holds, itself included:
@@ -193,7 +194,7 @@ pub(crate) fn read(
     _budget: ChildReadBudget,
     _enabled: bool,
     _deadline: Deadline,
-) -> Option<ChildRead> {
+) -> Option<(ChildRead, usize)> {
     None
 }
 

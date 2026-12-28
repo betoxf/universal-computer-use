@@ -129,21 +129,25 @@ pub(crate) fn read_node(
     let wants_child_label = (requirements.name || requirements.description)
         && crate::tree::child_labels::should_read_child_label(&role, &attrs.name_evidence);
     let budget = child_plan.max_elements(wrapper_candidate, wants_child_label);
-    let child_read = crate::tree::query::visible_rows::read(
+    let child_read = if let Some((shown, rows)) = crate::tree::query::visible_rows::read(
         element,
         attrs.role.as_deref(),
         budget,
         child_plan.visible_rows,
         deadline,
-    )
-    .unwrap_or_else(|| {
+    ) {
+        if requirements.identifiers && descriptors.row_count.is_none() {
+            descriptors.row_count = u32::try_from(rows).ok();
+        }
+        shown
+    } else {
         crate::tree::query::child_read::read_children(
             element,
             attrs.role.as_deref(),
             budget,
             deadline,
         )
-    });
+    };
     stats.reads.counts.child_reads += child_read.status.attempts;
     stats.reads.health.cannot_complete += child_read.status.health.cannot_complete;
     stats.reads.health.native_read_failures += child_read.status.health.native_read_failures;

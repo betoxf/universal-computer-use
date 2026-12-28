@@ -203,10 +203,13 @@ fn a_surface_probe_timeout_falls_back_only_while_the_caller_deadline_remains() {
 }
 
 #[test]
-fn a_command_chord_to_a_background_app_is_refused_before_sending() {
+fn a_background_command_chord_requires_the_caller_to_handle_menu_shortcuts() {
     let headless = agent_desktop_core::InteractionPolicy::headless();
     let chord = key("s", vec![Modifier::Meta]);
-    assert!(chord_needs_frontmost(&chord, headless));
+    assert_eq!(
+        chord_needs_frontmost(&chord, headless),
+        !cfg!(feature = "ucu")
+    );
     let refusal = background_chord_refusal(&chord, false).expect("refused");
     assert_eq!(refusal.code, ErrorCode::ActionFailed);
     assert_eq!(refusal.disposition, DeliverySemantics::not_delivered());

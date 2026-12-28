@@ -123,7 +123,7 @@ fn an_unreadable_status_item_placement_counts_as_a_surface() {
 }
 
 #[test]
-fn a_press_fallback_refuses_the_effect_it_predicts_then_the_activation() {
+fn a_headless_press_fallback_requires_a_caller_that_keeps_the_front() {
     let declared = |kind| {
         Some(DeclaredEffect {
             effect: Effect::FocusSteal,
@@ -131,8 +131,12 @@ fn a_press_fallback_refuses_the_effect_it_predicts_then_the_activation() {
         })
     };
     for kind in ["shows_menu", "opens_dialog", "popover_command"] {
-        let refusal =
-            authorize_press_fallback(InteractionPolicy::headless(), declared(kind)).unwrap_err();
+        let result = authorize_press_fallback(InteractionPolicy::headless(), declared(kind));
+        if cfg!(feature = "ucu") {
+            assert!(result.is_ok(), "{kind}");
+            continue;
+        }
+        let refusal = result.unwrap_err();
         assert_eq!(refusal.code, ErrorCode::PolicyDenied);
         assert_eq!(refusal.disposition, DeliverySemantics::not_delivered());
         let details = refusal.details.expect("details");
@@ -141,7 +145,12 @@ fn a_press_fallback_refuses_the_effect_it_predicts_then_the_activation() {
         assert_eq!(details["foreground_effect"], true);
         assert_eq!(details["mechanisms"], serde_json::json!(["AXPress"]));
     }
-    let activation = authorize_press_fallback(InteractionPolicy::headless(), None).unwrap_err();
+    let result = authorize_press_fallback(InteractionPolicy::headless(), None);
+    if cfg!(feature = "ucu") {
+        assert!(result.is_ok());
+        return;
+    }
+    let activation = result.unwrap_err();
     assert_eq!(activation.code, ErrorCode::PolicyDenied);
     assert_eq!(activation.disposition, DeliverySemantics::not_delivered());
     let details = activation.details.expect("details");

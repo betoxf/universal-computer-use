@@ -10,6 +10,8 @@ agent_pid=
 watcher_pid=
 cleanup() {
   kill $peer_pid $agent_pid $watcher_pid 2>/dev/null || true
+  # chmod -RN opens the test FIFO on macOS and waits for a writer.
+  rm -f "$tmp/fifo/Library/Application Support/agent-desktop-guest/key"
   chmod -RN "$tmp" 2>/dev/null || true
   rm -rf "$tmp"
 }

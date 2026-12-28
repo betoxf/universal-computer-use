@@ -151,7 +151,7 @@ mod tests {
     }
 
     #[test]
-    fn completed_combobox_write_with_verify_miss_opens_the_menu_only_when_headed() {
+    fn combobox_fallback_requires_foreground_permission_or_a_caller_that_keeps_the_front() {
         let error = AdapterError::new(
             ErrorCode::ActionFailed,
             "Selection write completed but the exact requested value was not observed",
@@ -161,10 +161,13 @@ mod tests {
         }));
         let headed = agent_desktop_core::InteractionPolicy::headed();
         assert!(should_fallback_after_value_verification(&error, headed));
-        assert!(!should_fallback_after_value_verification(
-            &error,
-            agent_desktop_core::InteractionPolicy::headless()
-        ));
+        assert_eq!(
+            should_fallback_after_value_verification(
+                &error,
+                agent_desktop_core::InteractionPolicy::headless()
+            ),
+            cfg!(feature = "ucu")
+        );
         assert!(!should_fallback_after_value_verification(
             &AdapterError::timeout("verification timed out"),
             headed
