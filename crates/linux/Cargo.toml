@@ -11,7 +11,7 @@ serde_json.workspace         = true
 libc.workspace               = true
 async-io                     = "=2.6.0"
 futures-lite                 = "=2.7.0"
-zbus                         = "=5.19.0"
+zbus                         = "=5.19.1"
 futures-util                 = { version = "=0.3.34", default-features = false, features = ["alloc"] }
 png                          = { version = "=0.18.1", default-features = false }
 reis                         = "=0.7.1"
@@ -26,7 +26,7 @@ x11rb                        = { version = "=0.14.0", default-features = false, 
 workspace = true
 
 [dev-dependencies]
-zbus = { version = "=5.19.0", features = ["p2p"] }
+zbus = { version = "=5.19.1", features = ["p2p"] }
 
 [[bin]]
 name = "agent-desktop-linux-clipboard-owner"
