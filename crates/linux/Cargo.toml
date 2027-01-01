@@ -9,13 +9,13 @@ publish = false
 agent-desktop-core.workspace = true
 serde_json.workspace         = true
 libc.workspace               = true
-async-io                     = "=2.6.0"
+async-io                     = "=2.7.0"
 futures-lite                 = "=2.7.0"
-zbus                         = "=5.19.1"
+zbus                         = "=5.19.3"
 futures-util                 = { version = "=0.3.34", default-features = false, features = ["alloc"] }
 png                          = { version = "=0.18.1", default-features = false }
 reis                         = "=0.7.1"
-rustix                       = { version = "=1.1.6", default-features = false, features = ["std", "process", "fs", "event", "net"] }
+rustix                       = { version = "=1.1.7", default-features = false, features = ["std", "process", "fs", "event", "net"] }
 wayland-client               = "=0.31.15"
 wayland-protocols            = { version = "=0.32.13", default-features = false, features = ["client", "unstable", "staging"] }
 wayland-protocols-wlr          = { version = "=0.3.12", default-features = false, features = ["client"] }
@@ -26,7 +26,7 @@ x11rb                        = { version = "=0.14.0", default-features = false, 
 workspace = true
 
 [dev-dependencies]
-zbus = { version = "=5.19.1", features = ["p2p"] }
+zbus = { version = "=5.19.3", features = ["p2p"] }
 
 [[bin]]
 name = "agent-desktop-linux-clipboard-owner"
